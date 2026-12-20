@@ -1,0 +1,99 @@
+name: Build Mixar 4.5.10 Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - release/v4.5.10
+    paths-ignore:
+      - "**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mixar-v4.5.10-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Windows x64 Release
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    env:
+      MIXAR_ENV: Prod
+      MIXAR_BACKEND_URL: https://api.mixar.app
+      MIXAR_FRONTEND_URL: https://www.mixar.app
+      MIXAR_CUDA: "0"
+      MIXAR_CUDA_BINARIES: "0"
+      BUILD_CORES: "4"
+      ROBOCOPY_THREADS: "8"
+
+    steps:
+      - name: Checkout Mixar 4.5.10
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: true
+          submodules: false
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          git --version
+          git lfs version
+          cmake --version
+          python --version
+          Write-Host "Branch: ${{ github.ref_name }}"
+          Write-Host "Commit: ${{ github.sha }}"
+
+      - name: Configure production build
+        shell: pwsh
+        run: |
+          @"
+          MIXAR_ENV=Prod
+          MIXAR_BACKEND_URL=https://api.mixar.app
+          MIXAR_FRONTEND_URL=https://www.mixar.app
+          MIXAR_LOG_LEVEL=INFO
+          MIXAR_CUDA=0
+          MIXAR_CUDA_BINARIES=0
+          "@ | Set-Content -Path .env -Encoding ascii
+          Get-Content .env
+
+      - name: Initialize Blender 5.3 source and Windows libraries
+        shell: cmd
+        run: scripts\windows\init.bat
+
+      - name: Verify initialized Blender checkout
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "upstream/CMakeLists.txt")) {
+            throw "Blender source checkout is missing."
+          }
+          if (-not (Test-Path "upstream/lib/windows_x64")) {
+            throw "Blender Windows x64 platform libraries are missing."
+          }
+          git -C upstream submodule status --recursive
+
+      - name: Build Mixar 4.5.10
+        shell: cmd
+        run: scripts\windows\build.bat
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = "build/Prod/bin/mixar.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected executable not found: $exe"
+          }
+          Get-Item $exe | Format-List FullName,Length,LastWriteTime
+
+      - name: Upload Mixar 4.5.10 Windows x64
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mixar-4.5.10-Windows-x64
+          path: build/Prod/bin/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
