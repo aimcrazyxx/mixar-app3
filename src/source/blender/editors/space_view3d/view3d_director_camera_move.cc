@@ -11,7 +11,7 @@
  */
 
 #include "BLI_math_vector.hh"
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 
 #include "BKE_context.hh"
 
@@ -71,6 +71,20 @@ Object *director_move_camera(Scene *scene, bool *r_locked)
   /* One resolver for every native camera writer (nudge, aerial map, its
    * placement modal), so they can never disagree on which object moves. */
   return view3d_director_shot_camera(scene, r_locked);
+}
+
+Object *director_follow_move_camera(Scene *scene, Object *&camera, float4x4 &matrix)
+{
+  bool locked = false;
+  Object *directed = director_move_camera(scene, &locked);
+  if (directed == nullptr || locked) {
+    return nullptr;
+  }
+  if (directed != camera) {
+    camera = directed;
+    matrix = directed->object_to_world();
+  }
+  return directed;
 }
 
 float director_walk_speed()
@@ -161,12 +175,16 @@ bool director_pointer_on_stage(bContext *C, const wmEvent *event)
   if (ED_area_find_region_xy_visual(area, RGN_TYPE_ANY, event->xy) != region) {
     return false;
   }
-  const int x = event->xy[0] - region->winrct.xmin;
-  const int y = event->xy[1] - region->winrct.ymin;
-  const rcti point = {x, x + 1, y, y + 1};
+  /* Native button queries convert WINDOW pixels to block coordinates. Passing
+   * region-local pixels here misses compact controls whenever the viewport is
+   * offset by the Scenes drawer or timeline, so the walk steals their clicks. */
+  const rcti point = {event->xy[0], event->xy[0] + 1, event->xy[1], event->xy[1] + 1};
   if (ui::region_but_find_rect_over(region, &point) != nullptr) {
     return false;
   }
+  /* Cinema's own painted records, unlike native button queries, are local. */
+  const int x = event->xy[0] - region->winrct.xmin;
+  const int y = event->xy[1] - region->winrct.ymin;
   const float fx = float(x);
   const float fy = float(y);
   for (const CinemaQARecord &record : cinema_qa_records()) {

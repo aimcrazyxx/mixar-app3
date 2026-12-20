@@ -8,6 +8,7 @@
 import time
 
 import bpy
+from mixar.modules.paint.ui.properties.named_item_properties import MPaintNamedItem
 from bpy.props import (
     BoolProperty,
     CollectionProperty,
@@ -70,6 +71,7 @@ from ..utils.bake_common import BaseBakeOperator, bake_entity_as_image
 # Import helper modules
 from .bake_entity_to_image_invoke import invoke_bake_entity_to_image
 from .bake_entity_to_image_ui import draw_bake_entity_to_image_ui
+from mixar.modules.common.i18n import iface_, rpt_
 
 
 class MBakeEntityToImage(bpy.types.Operator, BaseBakeOperator):
@@ -81,7 +83,7 @@ class MBakeEntityToImage(bpy.types.Operator, BaseBakeOperator):
     name: StringProperty(default="")
 
     uv_map: StringProperty(default="", update=update_bake_to_layer_uv_map)
-    uv_map_coll: CollectionProperty(type=bpy.types.PropertyGroup)
+    uv_map_coll: CollectionProperty(type=MPaintNamedItem)
 
     hdr: BoolProperty(name="32 bit Float", default=False)
 
@@ -256,11 +258,9 @@ class MBakeEntityToImage(bpy.types.Operator, BaseBakeOperator):
         if image:
             self.report(
                 {"INFO"},
-                "Baking "
-                + entity_label
-                + " is done in "
-                + "{:0.2f}".format(time.time() - T)
-                + " seconds!",
+                rpt_("Baking {type} is done in {seconds:0.2f} seconds!").format(
+                    type=iface_(entity_label), seconds=time.time() - T
+                ),
             )
 
         return {"FINISHED"}

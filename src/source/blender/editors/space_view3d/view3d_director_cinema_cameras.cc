@@ -25,12 +25,14 @@
 #include <algorithm>
 #include <cstring>
 
-#include "BLI_rect.h"
-#include "BLI_string.h"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_context.hh"
 #include "BKE_wm_runtime.hh"
+
+#include "BLT_translation.hh"
 
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
@@ -232,7 +234,7 @@ void cinema_draw_camera_list(ui::Block *block,
   Scene *scene = CTX_data_scene(const_cast<bContext *>(C));
 
   cinema_glass_panel(card, CINEMA_PANEL_RADIUS * u);
-  cinema_text_left("My Cameras",
+  cinema_text_left(IFACE_("My Cameras"),
                    card.xmin + CINEMA_CARD_PAD * u,
                    card.ymax - 22.0f * u,
                    CINEMA_FONT_LABEL * u,
@@ -247,7 +249,7 @@ void cinema_draw_camera_list(ui::Block *block,
   MIXAR_THEME_LOAD(add_top, CinemaRowTop);
   const float add_bottom[4] = {0.192f, 0.192f, 0.192f, 1.0f}; /* #313131 */
   cinema_panel(add, BLI_rctf_size_y(&add) * 0.5f, add_top, add_bottom);
-  cinema_text_center("+ Add Camera",
+  cinema_text_center(IFACE_("+ Add Camera"),
                      BLI_rctf_cent_x(&add),
                      BLI_rctf_cent_y(&add),
                      11.0f * u,
@@ -259,14 +261,14 @@ void cinema_draw_camera_list(ui::Block *block,
   cinema_op_button(block,
                    state.has_shot ? "MIXAR_OT_director_new_shot" : "MIXAR_OT_director_start",
                    add,
-                   state.has_shot ? "Create a new shot camera from this view" :
-                                    "Direct the active scene camera from the viewport");
+                   state.has_shot ? TIP_("Create a new shot camera from this view") :
+                                    TIP_("Direct the active scene camera from the viewport"));
 
   blender::Vector<Object *> cameras;
   collect_scene_cameras(scene, &cameras);
   if (cameras.is_empty()) {
     cinema_camera_list_release(region);
-    cinema_text_center("No cameras yet",
+    cinema_text_center(IFACE_("No cameras yet"),
                        BLI_rctf_cent_x(&card),
                        BLI_rctf_cent_y(&card) - 10.0f * u,
                        CINEMA_FONT_VALUE * u,
@@ -283,6 +285,16 @@ void cinema_draw_camera_list(ui::Block *block,
       active_index = index;
     }
   }
+
+  /* The rows are painted, not drawn by their buttons, so they only look
+   * clickable when the pick operator would run: registered (it is a Python
+   * operator, missing until the add-on loads) and passing its poll. Without
+   * this the button was disabled but the row still painted live (#2048). */
+  wmOperatorType *pick_ot = WM_operatortype_find("MIXAR_OT_director_pick_camera", true);
+  const bool pickable = pick_ot != nullptr &&
+                        WM_operator_poll_context(const_cast<bContext *>(C),
+                                                 pick_ot,
+                                                 blender::wm::OpCallContext::InvokeRegionWin);
 
   const float row_h = cinema_list_row_h() * u;
   const int count = int(cameras.size());
@@ -325,7 +337,7 @@ void cinema_draw_camera_list(ui::Block *block,
     row.xmax = card.xmax - CINEMA_CARD_PAD * u;
     row.ymax = first_row_top - CINEMA_LIST_PITCH * float(slot) * u;
     row.ymin = row.ymax - row_h;
-    if (active) {
+    if (active && pickable) {
       MIXAR_THEME_LOAD(top, CinemaRowTop);
       MIXAR_THEME_LOAD(bottom, CinemaRowBottom);
       cinema_panel(row, CINEMA_ROW_RADIUS * u, top, bottom);
@@ -349,14 +361,15 @@ void cinema_draw_camera_list(ui::Block *block,
                             BLI_rctf_cent_y(&row),
                             CINEMA_FONT_VALUE * u,
                             select.xmax - name_x,
-                            active ? value_col : dim_col);
+                            active && pickable ? value_col : dim_col);
 
     cinema_qa_record(region, select, "director_camera", name, index);
     ui::Button *but = cinema_op_button(
-        block, "MIXAR_OT_director_pick_camera", select, "Direct this camera");
+        block, "MIXAR_OT_director_pick_camera", select, TIP_("Direct this camera"));
     if (but != nullptr) {
       RNA_string_set(ui::button_operator_ptr_ensure(but), "camera_name", name);
       ui::UI_mixar_button_double_click_edits_label(but);
+      director_overlay_disable_button(but, !pickable);
     }
     /* The rename field is created AFTER the operator button on the same
      * rect: hit-testing walks a block backwards, so it is asked first — and
@@ -365,7 +378,7 @@ void cinema_draw_camera_list(ui::Block *block,
      * tag. Renaming an ID through RNA keeps names unique on its own. */
     PointerRNA camera_ptr = RNA_id_pointer_create(&camera->id);
     cinema_text_field(
-        block, &camera_ptr, "name", select, "Rename this camera: double-click or Ctrl+click");
+        block, &camera_ptr, "name", select, TIP_("Rename this camera: double-click or Ctrl+click"));
 
     /* Created LAST and on its own rect, so it is asked before the row and
      * answers only its own pixels. The operator confirms before deleting. */
@@ -374,7 +387,7 @@ void cinema_draw_camera_list(ui::Block *block,
                                                 "MIXAR_OT_director_delete_camera",
                                                 ICON_X,
                                                 remove,
-                                                "Delete this camera and its shots");
+                                                TIP_("Delete this camera and its shots"));
     if (remove_but != nullptr) {
       RNA_string_set(ui::button_operator_ptr_ensure(remove_but), "camera_name", name);
     }

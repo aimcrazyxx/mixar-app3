@@ -10,18 +10,49 @@ these itself (merge_scene on success, remove_scene on failure), but if the
 agent session dies first, those removal scripts arrive post-session and are
 dropped as stale by main_thread_executor — stranding the lane scenes in the
 user's file. This sweep runs when a session ends (turn settles to IDLE, New
-Chat, stale-script drop) and removes any leftover lane scenes, mirroring the
-backend's remove_scene semantics: objects visible ONLY in the lane scene are
-deleted, anything any other scene can still see survives untouched.
+Chat, stale-script drop). Token-owned workspaces with output or an incomplete
+merge remain available for backend reconciliation: session inactivity is not
+proof that a timed-out mutation failed. Only proven empty/helper-only owned
+workspaces may be swept. Legacy unowned lanes retain the old cleanup policy;
+objects visible from any other scene always survive.
 
 Everything here is main-thread only (mutates scenes) and fail-soft.
 """
 
 from mixar.config.logging_config import get_logger
 
-from ..constants import AGENT_LANE_SESSION_PREFIX
+from ..constants import AGENT_LANE_SESSION_PREFIX, is_internal_scene
 
 logger = get_logger(__name__)
+
+
+def _retention_reason(scene) -> str:
+    """Why a trusted workspace cannot be swept, or empty when cleanup is safe.
+
+    The backend owns publication/discard decisions. A clone is output too,
+    and an empty scene can still hold an incomplete publication transaction.
+    An unreadable inventory is never proof that the workspace is disposable.
+    """
+    import bpy
+
+    try:
+        token = scene.get("mixar_workspace_token")
+        if not token:
+            return ""  # Pre-token legacy lane; keep its existing cleanup policy.
+        for coll in bpy.data.collections:
+            if coll.get("mixar_workspace_token") == token:
+                state = coll.get("mixar_workspace_state")
+                plan = coll.get("mixar_workspace_merge_plan")
+                if state != "committed" and (state or plan is not None):
+                    return "merge_incomplete"
+        for obj in scene.collection.all_objects:
+            if (obj.get("mixar_workspace_source")
+                    or obj.get("mixar_workspace_token") != token
+                    or not obj.get("mixar_workspace_helper")):
+                return "workspace_output"
+    except Exception:
+        return "inventory_unavailable"
+    return ""
 
 
 def _lane_session_id(scene) -> str:
@@ -45,11 +76,12 @@ def _point_windows_away_from(lane) -> None:
 
     fallback = None
     for s in bpy.data.scenes:
-        if s is not lane and not _is_leaked_lane_scene(s):
+        if s is not lane and not _is_leaked_lane_scene(s) and not is_internal_scene(s):
             fallback = s
             break
     if fallback is None:
-        fallback = next((s for s in bpy.data.scenes if s is not lane), None)
+        fallback = next((s for s in bpy.data.scenes
+                         if s is not lane and not is_internal_scene(s)), None)
     if fallback is None:
         return
     for wm in bpy.data.window_managers:
@@ -73,6 +105,13 @@ def _remove_lane_scene(lane) -> bool:
     if len(bpy.data.scenes) <= 1:
         return False
 
+    reason = _retention_reason(lane)
+    if reason:
+        from mixar.modules.common.scenes_log import slog
+        slog("sweep.retained", None, session_id=lane_parent_session(lane),
+             lane=getattr(lane, "name", "?"), reason=reason)
+        return False
+
     _point_windows_away_from(lane)
 
     outside = set()
@@ -94,20 +133,45 @@ def _remove_lane_scene(lane) -> bool:
     return True
 
 
-def sweep_leaked_lane_scenes() -> int:
+def lane_parent_session(scene) -> str:
+    """The chat session a lane belongs to (``mixar_workspace_main_session``,
+    stamped by the backend's workspace script), else ``""``."""
+    try:
+        return str(scene.get("mixar_workspace_main_session", "") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def sweep_leaked_lane_scenes(parent_session_id: str = "") -> int:
     """Remove every leaked ``agentlane:*`` scene. Main thread only, fail-soft.
 
-    No-ops while an agent session is still active — lanes are only "leaked"
-    once nothing can legitimately clean them up anymore.
+    No-ops while the parent is active. Token-owned output remains recoverable
+    after its session ends; inactivity alone never authorizes deleting it.
     """
     import bpy
 
     from .session import get_session_manager
 
-    if get_session_manager().has_active_session():
-        return 0
+    # A lane is leaked once ITS parent chat session is no longer active; other
+    # tabs' running agents keep their lanes (parallel scenes). A lane with no
+    # parent stamp keeps the old rule: swept only while no session is active.
+    from mixar.modules.common.scenes_log import slog
 
-    lanes = [s for s in bpy.data.scenes if _is_leaked_lane_scene(s)]
+    session = get_session_manager()
+    any_active = session.has_active_session()
+    lanes = []
+    for s in bpy.data.scenes:
+        if not _is_leaked_lane_scene(s):
+            continue
+        parent = lane_parent_session(s)
+        if parent_session_id and parent != parent_session_id:
+            continue
+        if parent and session.has_active_session(parent):
+            continue
+        if not parent and any_active:
+            continue
+        slog("sweep.lane", None, session_id=parent, lane=s.name)
+        lanes.append(s)
     removed = 0
     for lane in lanes:
         name = getattr(lane, "name", "?")
@@ -121,7 +185,7 @@ def sweep_leaked_lane_scenes() -> int:
     return removed
 
 
-def schedule_lane_scene_sweep(delay: float = 0.5) -> None:
+def schedule_lane_scene_sweep(delay: float = 0.5, parent_session_id: str = "") -> None:
     """Run the sweep shortly, on the main thread via a one-shot app timer.
 
     The small delay lets the teardown path that scheduled us fully settle
@@ -133,7 +197,7 @@ def schedule_lane_scene_sweep(delay: float = 0.5) -> None:
 
     def _run():
         try:
-            sweep_leaked_lane_scenes()
+            sweep_leaked_lane_scenes(parent_session_id)
         except Exception:
             logger.warning("Lane scene sweep failed", exc_info=True)
         return None  # one-shot

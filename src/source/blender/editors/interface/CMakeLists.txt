@@ -20,6 +20,8 @@ set(INC_SYS
 )
 
 set(SRC
+  buttons/interface_label.cc
+  buttons/interface_label_markdown.cc
   buttons/interface_textbox.cc
   eyedroppers/eyedropper_bone.cc
   eyedroppers/eyedropper_color.cc
@@ -41,6 +43,7 @@ set(SRC
   interface_drop.cc
   interface_dropboxes.cc
   interface_handlers.cc
+  interface_moodboard_navigation.hh
   interface_text_dictation.cc
   interface_text_dictation.hh
   interface_icons.cc
@@ -52,7 +55,16 @@ set(SRC
   mixar/components.cc
   mixar/toolbar.cc
   mixar/toolbar.hh
+  mixar/scenes_toggle.cc
+  mixar/scenes_toggle.hh
+  mixar/cinema_label.cc
+  mixar/cinema_label.hh
   mixar/tour_menu.cc
+  mixar/popup_query.cc
+  mixar/credits_banner.cc
+  mixar/credits_banner.hh
+  mixar/credits_banner_layout.cc
+  mixar/credits_banner_draw.cc
   mixar/custom_motion.cc
   mixar/motion.cc
   interface_mixar_card_button.cc
@@ -68,9 +80,13 @@ set(SRC
   interface_mixar_profile_card.cc
   interface_mixar_profile_card_draw.cc
   interface_mixar_section.cc
+  interface_mixar_sheet.cc
+  interface_mixar_sheet_blocks.cc
+  interface_mixar_sheet_controls.cc
   interface_mixar_tab_rects.cc
   interface_mixar_theme.cc
   interface_mixar_topbar.cc
+  interface_mixar_topbar_tabs.cc
   interface_mixar_zen_chrome.cc
   interface_qa_inspect.cc
   interface_ops.cc
@@ -100,6 +116,7 @@ set(SRC
   templates/interface_template_curve_mapping.cc
   templates/interface_template_curve_profile.cc
   templates/interface_template_event.cc
+  templates/interface_template_filepath.cc
   templates/interface_template_grease_pencil_layer_search.cc
   templates/interface_template_grease_pencil_layer_tree.cc
   templates/interface_template_icon.cc
@@ -114,8 +131,11 @@ set(SRC
   templates/interface_template_node_tree_interface.cc
   templates/interface_template_operator_property.cc
   templates/interface_template_preview.cc
+  templates/interface_template_project_asset_libraries_tree.cc
+  templates/interface_template_project_splash.cc
   templates/interface_template_recent_files.cc
   templates/interface_template_running_jobs.cc
+  templates/interface_template_scene_compositor_effects.cc
   templates/interface_template_scopes.cc
   templates/interface_template_search.cc
   templates/interface_template_search_menu.cc
@@ -139,6 +159,8 @@ set(SRC
   views/interface_view.cc
   views/tree_view.cc
 
+  buttons/interface_label.hh
+  buttons/interface_label_markdown.hh
   buttons/interface_textbox.hh
   eyedroppers/eyedropper_intern.hh
   interface_mixar_card_icons.hh
@@ -148,6 +170,7 @@ set(SRC
   interface_mixar_palette.hh
   interface_mixar_profile_card.hh
   interface_mixar_section.hh
+  interface_mixar_sheet.hh
   interface_mixar_tab_rects.hh
   interface_qa_inspect.hh
   templates/interface_templates_intern.hh
@@ -181,6 +204,7 @@ set(LIB
   PRIVATE bf::render
   PRIVATE bf::sequencer
   PRIVATE bf::windowmanager
+  PRIVATE bf::extern::md4c
 )
 
 if(WITH_INTERNATIONAL)

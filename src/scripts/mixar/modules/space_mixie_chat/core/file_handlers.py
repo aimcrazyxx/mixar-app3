@@ -9,10 +9,12 @@ Registers a bpy.app.handlers.load_pre handler that aborts any running
 agent session when a new file is opened. This prevents agent tasks from
 the previous file from continuing to execute in the new file context.
 
-Also registers a load_post handler that sanitizes persisted chat enums:
-.blend files saved by builds with since-removed enum items (e.g. the old
-ASK chat mode, stored as int 2) would otherwise spam
-"current value '2' matches no enum" bpy.rna warnings on every redraw.
+Also registers a load_post handler that settles every loaded tab's agent
+state (a file saved mid-turn stores BUSY and an open run; nothing of that
+turn runs in this process) and sanitizes persisted chat enums: .blend files
+saved by builds with since-removed enum items (e.g. the old ASK chat mode,
+stored as int 2) would otherwise spam "current value '2' matches no enum"
+bpy.rna warnings on every redraw.
 """
 
 import threading
@@ -31,7 +33,7 @@ def _send_abort_request(session_id: str) -> None:
     """Cancel the backend run through the authenticated agent socket."""
     from mixar.modules.common.agent_rpc.client import request
     try:
-        request('cancel', {'session_id': session_id}, mutation=True)
+        request('cancel', {'session_id': session_id, 'origin': 'file_load'}, mutation=True)
     except Exception as exc:
         logger.warning('Agent cancellation could not be confirmed: %s', exc)
 
@@ -114,9 +116,43 @@ def _on_load_pre(*_args) -> None:
     logger.info("All agent sessions aborted due to file load")
 
 
+def settle_loaded_scenes() -> None:
+    """Every tab of a freshly read file is idle when connected, offline otherwise.
+
+    The run and turn state are saved with the scene (``SKIP_SAVE`` does
+    nothing for a Scene property), so a file saved mid-turn reopens reading
+    BUSY with an open run. No turn of that file runs in this process: left
+    as is, the pill stays on "Responding…" (no connect event moves it while
+    the socket is up) and the reconnect checks treat the dead run as live.
+    The saved loader ("Executing workspace script…") stops too. The
+    transcript and the saved turn cursor are kept, so the reconnect checks
+    and a crash restore's Continue still adopt a turn the server kept
+    running. A crash restore reads its file through here too.
+    """
+    from .jsonrpc_client import get_jsonrpc_client
+    from .queue_processor import get_event_processor
+    from .session import get_session_manager
+
+    session = get_session_manager()
+    processor = get_event_processor()
+    client = get_jsonrpc_client()
+    online = bool(client is not None and getattr(client, "is_connected", False))
+    for scene in bpy.data.scenes:
+        try:
+            session.set_run(scene, "", False)
+            if online:
+                session.set_connected(scene)
+            else:
+                session.set_disconnected(scene)
+            processor._clear_loader_bubbles(scene)
+        except Exception as e:  # noqa: BLE001 — never break file load
+            logger.debug("agent state settle skipped on %r: %s",
+                         getattr(scene, "name", "?"), e)
+
+
 @persistent
 def _on_load_post(*_args) -> None:
-    """Sanitize persisted chat enums after a file loads.
+    """Settle the loaded tabs' agent state and sanitize persisted chat enums.
 
     mixie_chat_mode is saved in the .blend as an int. Files written by
     builds whose enum had items that no longer exist (the old ASK mode
@@ -128,6 +164,11 @@ def _on_load_post(*_args) -> None:
 
     This is also what lands a .blend saved while Library mode was still
     offered back on 'AGENT' instead of a mode the user can no longer see.
+
+    The island tab (``wm.mixar_bubble_tab``, SKIP_SAVE) then follows the
+    loaded scene's mode: an ``ADDON_PROJECT`` file selects the Add-on tab and
+    an ``AGENT`` file leaves a stale Add-on tab for Agent, so the strip never
+    disagrees with the mode the next send will use (``CHAT_TAB_MODES``).
     """
     import bpy as _bpy
 
@@ -135,6 +176,11 @@ def _on_load_post(*_args) -> None:
     # so resume consumption without requiring another connection or UI send.
     from .turn_events import arm
     arm()
+
+    try:
+        settle_loaded_scenes()
+    except Exception as e:  # noqa: BLE001 — never break file load
+        logger.debug("agent state settle skipped: %s", e)
 
     for scene in _bpy.data.scenes:
         try:
@@ -153,6 +199,27 @@ def _on_load_post(*_args) -> None:
             logger.debug("chat mode sanitize skipped on %r: %s",
                          getattr(scene, "name", "?"), e)
 
+    _select_tab_for_mode(_bpy.context)
+
+
+def _select_tab_for_mode(context) -> None:
+    """Select the island tab of the active scene's chat mode (see above)."""
+    from ...agent_bubble.constants import CHAT_TAB_MODES
+
+    wm = getattr(context, "window_manager", None)
+    scene = getattr(context, "scene", None)
+    if wm is None or scene is None or not hasattr(wm, "mixar_bubble_tab"):
+        return
+    mode = getattr(scene, "mixie_chat_mode", "")
+    tab = next((t for t, m in CHAT_TAB_MODES.items() if m == mode), None)
+    if tab is None or wm.mixar_bubble_tab == tab:
+        return
+    # Only a chat tab is moved for AGENT; a pane tab stays where the user
+    # left it. ADDON_PROJECT always claims its tab, so the chat that sends
+    # project_context is the one labelled Add-on.
+    if tab == 'ADDON' or wm.mixar_bubble_tab in CHAT_TAB_MODES:
+        wm.mixar_bubble_tab = tab
+
 
 def _sanitize_once():
     """Timer callback: sanitize the file that was open before we registered.
@@ -165,13 +232,15 @@ def _sanitize_once():
 
 
 def register():
-    """Install load handlers (session cleanup + enum sanitize)."""
+    """Install load handlers (session cleanup, state settle, enum sanitize)."""
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
     if not bpy.app.timers.is_registered(_sanitize_once):
         bpy.app.timers.register(_sanitize_once, first_interval=0.5)
+    from .scene_identity import register as register_scene_identity
+    register_scene_identity()
     logger.debug("File load handlers registered")
 
 
@@ -191,4 +260,6 @@ def unregister():
             bpy.app.timers.unregister(_sanitize_once)
     except Exception:
         pass
+    from .scene_identity import unregister as unregister_scene_identity
+    unregister_scene_identity()
     logger.debug("File load handlers unregistered")

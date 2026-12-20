@@ -38,7 +38,17 @@
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <string.h>
+#include <unordered_set>
 #include <windowsx.h>
+
+/* Mixar: windows whose caption setState() removed to enter full screen.
+ * Upstream re-adds WS_CAPTION on every state change; Mixar does not, so
+ * chromeless windows (Agent Bubble, pill) stay caption-free. Leaving full
+ * screen must therefore give the caption back to exactly the windows that
+ * lost it there, or the main window's title bar (move, minimize, maximize,
+ * close) disappears for good. Kept outside the class so the upstream header
+ * stays unmodified. */
+static std::unordered_set<HWND> s_mixar_fullscreen_stripped_caption;
 
 #ifndef GET_POINTERID_WPARAM
 #  define GET_POINTERID_WPARAM(wParam) (LOWORD(wParam))
@@ -131,12 +141,19 @@ GHOST_WindowWin32::GHOST_WindowWin32(GHOST_SystemWin32 *system,
   h_DC_ = ::GetDC(h_wnd_);
 
   if (!setDrawingContextType(type)) {
-    if (type == GHOST_kDrawingContextTypeOpenGL) {
+    /* MIXAR: only the main window explains a failed GL context. A child window
+     * (the Agent Bubble) failing must not raise a modal "unsupported GPU" box
+     * while the main window runs; its caller reports the failure instead. */
+    if (type == GHOST_kDrawingContextTypeOpenGL && parent_window == nullptr) {
       const char *title = "Mixar - Unsupported Graphics Card Configuration";
       const char *text = "";
 #if defined(WIN32)
-      if (strncmp(blender::BLI_getenv("PROCESSOR_IDENTIFIER"), "ARM", 3) == 0 &&
-          strstr(blender::BLI_getenv("PROCESSOR_IDENTIFIER"), "Qualcomm") != NULL)
+      /* MIXAR: the variable can be missing (a launcher with a trimmed
+       * environment); strncmp on its null value crashed this error path
+       * (prod 4.4.0, AMD, opening the Agent Bubble window). */
+      const char *processor = blender::BLI_getenv("PROCESSOR_IDENTIFIER");
+      if (processor != nullptr && strncmp(processor, "ARM", 3) == 0 &&
+          strstr(processor, "Qualcomm") != nullptr)
       {
         text =
             "A driver with support for OpenGL 4.3 or higher is required.\n\n"
@@ -260,6 +277,8 @@ GHOST_WindowWin32::~GHOST_WindowWin32()
 {
   if (h_wnd_) {
     unregisterWindowAppUserModelProperties();
+    /* Mixar: a recycled HWND must not inherit a stale caption restore. */
+    s_mixar_fullscreen_stripped_caption.erase(h_wnd_);
   }
 
   if (bar_) {
@@ -540,12 +559,15 @@ void GHOST_WindowWin32::clientToScreen(int32_t inX,
 GHOST_TSuccess GHOST_WindowWin32::setState(GHOST_TWindowState state)
 {
   GHOST_TWindowState curstate = getState();
-  /* Mixar: only add WS_CAPTION if the window already has it.
-   * Chromeless popup windows (Agent Bubble) must stay caption-free
-   * or they reappear in Alt+Tab and the taskbar. */
+  /* Mixar: upstream adds WS_CAPTION back on every state change. Chromeless
+   * popup windows (Agent Bubble) must stay caption-free or they reappear in
+   * Alt+Tab and the taskbar, so the caption is restored only to a window that
+   * lost it entering full screen (see s_mixar_fullscreen_stripped_caption). */
   LONG_PTR style = GetWindowLongPtr(h_wnd_, GWL_STYLE);
-  if (style & WS_CAPTION) {
-    style |= WS_CAPTION;  /* no-op but keeps original intent clear */
+  if (state != GHOST_kWindowStateFullScreen &&
+      s_mixar_fullscreen_stripped_caption.erase(h_wnd_) != 0)
+  {
+    style |= WS_CAPTION;
   }
   WINDOWPLACEMENT wp;
   wp.length = sizeof(WINDOWPLACEMENT);
@@ -565,6 +587,9 @@ GHOST_TSuccess GHOST_WindowWin32::setState(GHOST_TWindowState state)
       wp.showCmd = SW_SHOWMAXIMIZED;
       wp.ptMaxPosition.x = 0;
       wp.ptMaxPosition.y = 0;
+      if ((style & WS_CAPTION) == WS_CAPTION) {
+        s_mixar_fullscreen_stripped_caption.insert(h_wnd_);
+      }
       style &= ~(WS_CAPTION | WS_MAXIMIZE);
       break;
     case GHOST_kWindowStateNormal:
@@ -632,7 +657,7 @@ GHOST_Context *GHOST_WindowWin32::newDrawingContext(GHOST_TDrawingContextType ty
 #ifdef WITH_VULKAN_BACKEND
     case GHOST_kDrawingContextTypeVulkan: {
       GHOST_Context *context = new GHOST_ContextVK(
-          want_context_params_, h_wnd_, 1, 2, preferred_device_, &hdr_info_);
+          want_context_params_, h_wnd_, 1, 1, preferred_device_, &hdr_info_);
       if (context->initializeDrawingContext()) {
         return context;
       }

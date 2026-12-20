@@ -20,10 +20,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_utildefines.h"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_utildefines.hh"
+#include "BLT_translation.hh"
 
 #include "BKE_context.hh"
 
@@ -120,7 +122,7 @@ void agent_ui_generations_draw(const bContext *C,
       pane_fill_round(&dot, dot_r, strong);
     }
     char label[64];
-    BLI_strncpy(label, rail[i].label, sizeof(label));
+    BLI_strncpy(label, IFACE_(rail[i].label), sizeof(label));
     pane_fit_text(label, std::max(1.0f, r.xmax - frame.pad - frame.rail_label_x), font_chip);
     pane_label_left(label, frame.rail_label_x, cy, font_chip, active ? strong : dim);
   }
@@ -144,7 +146,7 @@ void agent_ui_generations_draw(const bContext *C,
     rctf &r = chip_rect[i];
     r = gen_rct(frame.chip[i]);
     pane_fill_round(&r, std::min(frame.chip_r, BLI_rctf_size_y(&r) * 0.5f), active ? pill_on : chip_off);
-    pane_label_centre(chips[i].label,
+    pane_label_centre(IFACE_(chips[i].label),
                       BLI_rctf_cent_x(&r),
                       BLI_rctf_cent_y(&r),
                       font_chip,
@@ -220,8 +222,8 @@ void agent_ui_generations_draw(const bContext *C,
     set_enum(rail_rect[i],
              "window_manager.mixar_generations_source",
              rail[i].value,
-             (i == 0) ? "Everything Mixar has generated" :
-                        "Browse and connect Blender asset libraries");
+             (i == 0) ? TIP_("Everything Mixar has generated") :
+                        TIP_("Your connected folders: images, videos and 3D assets"));
   }
   agent_ui_generations_libraries(C, block, frame, data);
 
@@ -229,7 +231,7 @@ void agent_ui_generations_draw(const bContext *C,
     set_enum(chip_rect[i],
              "window_manager.mixar_generations_filter",
              chips[i].value,
-             "Filter the grid");
+             TIP_("Filter the grid"));
   }
   {
     ui::Button *but = uiDefButO(block,
@@ -241,7 +243,7 @@ void agent_ui_generations_draw(const bContext *C,
                                 int(sort_rect.ymin),
                                 short(BLI_rctf_size_x(&sort_rect)),
                                 short(BLI_rctf_size_y(&sort_rect)),
-                                "Newest first / oldest first");
+                                TIP_("Newest first / oldest first"));
     if (but) {
       PointerRNA *op_ptr = ui::button_operator_ptr_ensure(but);
       RNA_string_set(op_ptr, "data_path", "window_manager.mixar_generations_sort");
@@ -265,7 +267,7 @@ void agent_ui_generations_draw(const bContext *C,
                                     int(r.ymin),
                                     short(BLI_rctf_size_x(&r)),
                                     short(BLI_rctf_size_y(&r)),
-                                    i ? "Next rows" : "Previous rows");
+                                    i ? TIP_("Next rows") : TIP_("Previous rows"));
         PointerRNA *op = ui::button_operator_ptr_ensure(but);
         RNA_enum_set(op, "action", 1);
         RNA_float_set(op, "delta", i ? 1 : -1);
@@ -276,8 +278,8 @@ void agent_ui_generations_draw(const bContext *C,
         block, &wm, "mixar_generations_scroll", grid.scrollbar, BLI_rctf_size_y(&grid.view), grid.max_scroll);
   }
 
-  rctf selected_tile;
-  agent_ui_generations_grid(C, block, panel, frame, data, grid, &selected_tile);
+  std::vector<rctf> selected_tiles;
+  agent_ui_generations_grid(C, block, panel, frame, data, grid, &selected_tiles);
 
   /* The detail column paints AND lays its two actions, so it runs while blend
    * is still on and before the block is closed. */
@@ -288,17 +290,19 @@ void agent_ui_generations_draw(const bContext *C,
   ui::block_end(C, block);
   ui::block_draw(C, block);
 
-  /* Clip the selection ring along with partial rows. */
-  if (BLI_rctf_size_x(&selected_tile) > 0.0f) {
+  /* Clip the selection rings along with partial rows. */
+  if (!selected_tiles.empty()) {
     const GenViewportClip clip(grid.view);
     MIXAR_THEME_LOAD(accent, AgentAccent);
     const float w = std::max(GEN_SEL_BORDER * u, frame.pad * 0.2f);
-    rctf ring = selected_tile;
-    BLI_rctf_pad(&ring, -w * 0.5f, -w * 0.5f);
     GPU_blend(GPU_BLEND_ALPHA);
     ui::draw_roundbox_corner_set(ui::CNR_ALL);
-    ui::draw_roundbox_4fv_ex(
-        &ring, nullptr, nullptr, 1.0f, accent, w, (GEN_TILE_RADIUS * u) - w * 0.5f);
+    for (const rctf &tile : selected_tiles) {
+      rctf ring = tile;
+      BLI_rctf_pad(&ring, -w * 0.5f, -w * 0.5f);
+      ui::draw_roundbox_4fv_ex(
+          &ring, nullptr, nullptr, 1.0f, accent, w, (GEN_TILE_RADIUS * u) - w * 0.5f);
+    }
     GPU_blend(GPU_BLEND_NONE);
   }
 }

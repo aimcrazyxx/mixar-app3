@@ -12,6 +12,8 @@ Operators for AI image generation using the dynamic v2 API.
 import bpy
 from bpy.types import Operator
 
+from mixar.modules.common.i18n import n_, rpt_
+from mixar.modules.common.utils.generation_dispatch import record_reason
 from mixar.modules.common.utils.image_utils import compress_for_service
 from mixar.modules.moodboard.core.imagegen_queue import get_imagegen_listener
 from mixar.config.logging_config import get_logger
@@ -44,6 +46,29 @@ def _get_default_image_model():
         return None
 
 
+def _catalog_params(raw: str) -> dict:
+    """The ``params`` property as a dict of plain values; anything else is ignored
+    (the job queue re-validates every value against the model's schema)."""
+    import json
+    try:
+        parsed = json.loads(raw) if raw and raw.strip() else {}
+    except ValueError:
+        logger.warning("Ignoring malformed image generation params")
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(key): value for key, value in parsed.items()
+            if isinstance(value, (str, int, float, bool)) and not str(key).startswith("_")}
+
+
+def _not_queued_reason():
+    """Why the queue took no job: a connection without media generation refused
+    it (job_queue blocked_features), else the same job is already queued."""
+    from mixar.modules.common.i18n import rpt_
+    from mixar.modules.common.job_queue.core.blocked_features import refusal
+    return refusal() or rpt_("A duplicate image generation is already queued")
+
+
 class MIXIE_OT_imagegen_generate(Operator):
     """Generate images using AI and add them to the moodboard"""
 
@@ -71,6 +96,10 @@ class MIXIE_OT_imagegen_generate(Operator):
     # Agent-chosen base name for the generated moodboard image(s). Empty =
     # auto name (imagegen_<timestamp>_N). Blender dedups collisions.
     name: bpy.props.StringProperty(default="")
+    # The chosen model's OWN catalog params beyond the ones above (gpt-image's
+    # quality / background) as one JSON object; a dict cannot be an operator
+    # property. The backend validated them against the model's live schema.
+    params: bpy.props.StringProperty(default="")
 
     def execute(self, context):
         # Direct invocation with explicit params (agent scripts)
@@ -138,6 +167,7 @@ class MIXIE_OT_imagegen_generate(Operator):
                     prompt = global_prompt
 
         if not prompt or not prompt.strip():
+            record_reason("missing_prompt")
             self.report({"ERROR"}, "Please enter a prompt (press Enter to confirm your text)")
             return {"CANCELLED"}
 
@@ -319,17 +349,19 @@ class MIXIE_OT_imagegen_generate(Operator):
                 payload=payload,
                 label=f"ImageGen: {stored_prompt[:40]}",
                 display_label=stored_prompt[:40],
-                fail_message="Image generation failed",
+                fail_message=n_("Image generation failed"),
                 name_prefix="imagegen",
                 prompt_text=stored_prompt,
                 undo_message="Generate Image",
                 listener=get_imagegen_listener(),
             )
             if not job:
-                self.report({"ERROR"}, "A duplicate image generation is already queued")
+                record_reason("duplicate_job")
+                self.report({"ERROR"}, _not_queued_reason())
                 return {"CANCELLED"}
         except Exception as e:
-            self.report({"ERROR"}, f"Failed to start generation: {e}")
+            record_reason("enqueue_failed")
+            self.report({"ERROR"}, rpt_("Failed to start generation: {error}").format(error=e))
             return {"CANCELLED"}
 
         from mixar.modules.common.job_queue.ui.lists.queue_uilist import mark_enqueued
@@ -386,6 +418,7 @@ class MIXIE_OT_imagegen_generate(Operator):
         }
         if self.negative_prompt and self.negative_prompt.strip():
             payload["params"]["negative_prompt"] = self.negative_prompt.strip()
+        payload["params"].update(_catalog_params(self.params))
         if ref_b64:
             payload["reference_images_b64"] = ref_b64
         if self.name.strip():
@@ -406,7 +439,7 @@ class MIXIE_OT_imagegen_generate(Operator):
             payload=payload,
             label=f"ImageGen: {_label_base} [{_uuid.uuid4().hex[:4]}]",
             display_label=_label_base,
-            fail_message="Image generation failed",
+            fail_message=n_("Image generation failed"),
             name_prefix="imagegen",
             prompt_text=prompt,
             undo_message="Generate Image",
@@ -415,7 +448,7 @@ class MIXIE_OT_imagegen_generate(Operator):
         )
         if not job:
             set_agent_gen_reason(context, "A duplicate image generation is already queued")
-            self.report({"WARNING"}, "A duplicate image generation is already queued")
+            self.report({"WARNING"}, _not_queued_reason())
             return {"CANCELLED"}
 
         from mixar.modules.common.job_queue.ui.lists.queue_uilist import mark_enqueued

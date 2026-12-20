@@ -21,7 +21,7 @@
 
 #pragma once
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 
 #include "agent_ui_chip_fit.hh"
 
@@ -42,16 +42,33 @@ enum AgentTabId {
   AGENT_TAB_IMAGE,
   AGENT_TAB_VIDEO,
   AGENT_TAB_SPLAT,
+  AGENT_TAB_ADDON, /* Add-on Project Mode: the same chat, in ADDON_PROJECT mode. */
   AGENT_TAB_GENERATIONS,
   AGENT_TAB_QUEUE,
 
   AGENT_TAB_COUNT,
 };
 
-/** Content starts below session actions only on the Agent tab. */
+/**
+ * The tabs whose card is the CHAT (transcript, composer, header actions) —
+ * Agent and Add-on. Every "is this the Agent tab" gate in the island and in
+ * the shared chat editor asks this, so a second chat tab is one enum row,
+ * never a second predicate. Add-on differs from Agent only by the scene's
+ * `mixie_chat_mode` (synced by `bubble_tab_props.py`); the layout is identical.
+ */
+inline bool agent_ui_tab_shows_chat(const AgentTabId tab)
+{
+  return tab == AGENT_TAB_AGENT || tab == AGENT_TAB_ADDON;
+}
+
+/** `wm.mixar_bubble_tab` enum identifier -> tab; #AGENT_TAB_COUNT when unknown. */
+AgentTabId agent_ui_tab_from_identifier(const char *identifier);
+
+/** Content starts below session actions only on the chat tabs. */
 float agent_ui_panel_top(AgentTabId tab);
 
-/** Shared by text measurement and tab painting. */
+/** Shared by text measurement and tab painting. Returns the untranslated
+ * msgid: both sites measure and draw `IFACE_(label)`. */
 const char *agent_ui_tab_label(AgentTabId tab);
 
 struct AgentTabLayout {
@@ -72,9 +89,9 @@ struct AgentIslandState;
  * dropped entirely — before Upload is allowed below its icon-only floor.
  */
 enum class AgentModelChipForm {
-  Full = 0, /* Icon + model label + chevron. */
-  Label,    /* Icon + model label. */
-  Icon,     /* Icon alone. */
+  Full = 0, /* Badge + name + chevron (the name elided into the width). */
+  Label,    /* Name + chevron. */
+  Icon,     /* The badge alone. */
 };
 
 struct AgentIslandLayout {
@@ -109,6 +126,7 @@ struct AgentIslandLayout {
   rctf hdr_handwriting; /* Signature disc — explicit handwriting, separate from Sketch. */
   rctf hdr_checkpoints; /* Turn checkpoints — restore an earlier turn. */
   rctf hdr_rules; /* Rules text-document icon, beside Checkpoints. */
+  rctf hdr_scenes; /* Scene tabs — which tab this chat is, jump to another. */
   float hdr_title_cx;
   float hdr_title_y;
 
@@ -131,27 +149,29 @@ struct AgentIslandLayout {
   /* Auto mode switch, right of Voice (closes the gap with it when Voice is
    * absent). Always drawn: the flag is a plain scene property. */
   rctf chip_auto;
-  /* Hosted model pick, right of Auto. Empty when the Python half has not
-   * registered its WindowManager mirror yet, or when the row is too narrow
-   * to carry it without eating Upload Reference. */
+  /* The model chip (who answers, which model), right of Auto. Empty when the
+   * Python half has not registered its WindowManager mirror yet, or when the
+   * row is too narrow to carry it without eating Upload Reference. */
   rctf chip_model;
-  AgentModelChipForm model_form;
+  AgentModelChipForm model_form; /* Full: badge + name; Label: name; Icon: badge. */
+  /* The engine chip (the connected game engine, agent_ui_engine.hh), right of
+   * the model chip; empty when not mirrored or the row dropped it. */
+  rctf chip_engine;
+  bool engine_icon_only; /* The status dot alone. */
   /* Form each chip was fitted at (#agent_chip_fit): 0 is the full label; a
    * higher index sheds text down to the chip's icon. Painters read this. */
   int chip_form[AGENT_CHIP_SLOT_COUNT];
   rctf chip_reading;
   rctf chip_clear;
   rctf btn_generate;
+  /* Refine (and, once a rewrite has landed, Revert) left of Send — the same
+   * pair as a moodboard node's prompt, square because Send must stay the
+   * obvious action. Chat tabs only; empty elsewhere. The chip row is budgeted
+   * up to the leftmost of them. */
+  rctf btn_refine;
+  rctf btn_revert;
 };
 
-void agent_ui_layout_fit_controls(AgentIslandLayout &layout, const AgentIslandState &state);
-
-/**
- * Resolve the island against `region`, anchored to the region's top-left.
- *
- * `agent_mode_active` is kept in the signature for ABI stability but unused
- * covers; `active_tab` picks the filled pill.
- */
 void agent_ui_layout_fit_controls(AgentIslandLayout &layout, const AgentIslandState &state);
 
 /**
@@ -168,7 +188,8 @@ void agent_ui_layout_fit_controls(AgentIslandLayout &layout, const AgentIslandSt
  * default-width unit in `window_w` and the pad window's REAL width in
  * `pad_real_w` (0 otherwise): the unit stays the island's, the geometry
  * re-flows to the pad. Keeping the unit line untouched is deliberate — the
- * chrome-scaling contract pins it.
+ * chrome-scaling contract pins it. `active_tab` picks the filled pill;
+ * `agent_mode_active` is kept in the signature but unused.
  */
 void agent_ui_layout_build(int window_w,
                            int window_h,

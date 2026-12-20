@@ -21,6 +21,7 @@ state ``tick()`` prepared.
 
 import math
 import time
+import uuid
 
 import bpy
 import gpu
@@ -57,10 +58,18 @@ def current():
 
 class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
     def __init__(self, rate: float = 1.0, silent: bool = False,
-                 tour=MIXAR_INTRO):
+                 tour=MIXAR_INTRO, start_source: str = "unknown"):
         self.tour = tour
+        self.start_source = start_source  # telemetry: what opened the tour
+        self.tour_run_id = str(uuid.uuid4())
         self.rate = rate
         self.silent = silent
+        self.language = "en"     # the user's tour language (set in start())
+        self.narration = "en"    # the language actually narrating
+        self.subtitles = None    # srt.Subtitles shown over the video, or None
+        self._loading = False    # waiting for a language pack's first part
+        self._loading_deadline = 0.0
+        self._loading_label = ""
         self.running = False
         self.completed = False
         self.exit_confirm = False
@@ -75,6 +84,7 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
         self._host_rect = (0, 0, 0, 0)
         self._card_bounds = (0, 0, 0, 0)  # host minus a header overlapping its top
         self._host_lost = False        # host window has no VIEW_3D right now
+        self._paused_before_host_lost = False
         self._ui_scale = 1.0
         self._last_wall = time.monotonic()
         self._started_wall = self._last_wall
@@ -115,7 +125,17 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
         self._exit_requested = True
 
     def tick(self) -> None:
-        if not self.running or self.runner is None:
+        if not self.running:
+            return
+        if self._loading:
+            if not self._host_alive():
+                self.stop("host-closed")
+                return
+            self._last_wall = time.monotonic()
+            self._tick_loading()
+            self._tag_redraw_all()
+            return
+        if self.runner is None:
             return
         now = time.monotonic()
         dt = max(0.0, min(0.1, now - self._last_wall))
@@ -145,6 +165,14 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
         self._sync_beat()
 
         ms = self.runner.last_ms
+        # A language pack's parts are opened here, on the tick, never in
+        # the draw callback (``bpy.data.images.load`` is a data write).
+        prepare = getattr(self.video, "prepare", None)
+        if prepare is not None:
+            try:
+                prepare(ms)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Tour: part prepare failed: %s", exc)
         beat = self.runner.beat
         self._update_gate_state(beat, dt)
         views, cmd = self.overlay_state.compute(
@@ -263,6 +291,7 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
         if beat_id == self._last_beat_id:
             return
         self._last_beat_id = beat_id
+        self._mark_seen_past_first_beat()
         self.overlay_state.reset(beat)
         self._gate_done_for = None
         if beat is not None and beat.hide_cursor:
@@ -273,7 +302,8 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
             self.flags["viewport_interacted"] = False
         try:
             from . import telemetry
-            telemetry.step(self.tour.id, beat_id or "", self.runner.index)
+            telemetry.step(self.tour.id, beat_id or "", self.runner.index,
+                           tour_run_id=self.tour_run_id)
         except Exception:  # noqa: BLE001
             pass
 
@@ -307,12 +337,16 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
         if region is None:
             if not self._host_lost:
                 self._host_lost = True
+                # A pause the user made before the host went away is theirs:
+                # the host coming back must not resume it.
+                self._paused_before_host_lost = self.runner.user_paused
                 self.runner.set_user_paused(True)
                 self.cursor.hide()
             return True
         if self._host_lost:
             self._host_lost = False
-            if not self.exit_confirm:
+            if not self.exit_confirm and not getattr(
+                    self, "_paused_before_host_lost", False):
                 self.runner.set_user_paused(False)
         ptr = anchors.normalize_ptr(region.as_pointer())
         if ptr != self._host_region_ptr:
@@ -404,6 +438,10 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
             logger.debug("Tour: draw failed: %s", exc)
 
     def _draw_window_layer(self, window_ptr, is_host: bool, film_ok: bool = True) -> None:
+        if self._loading:
+            if is_host:
+                self._draw_loading_card()
+            return
         beat = self.runner.beat if self.runner else None
         if beat is None or self._host_lost:
             return
@@ -439,12 +477,14 @@ class TourSession(SessionLifecycleMixin, SessionInputMixin, SessionDrawMixin):
             card_ui.draw_card(
                 self._card_layout, self._texture, min(1.0, ms / total),
                 self.runner.user_paused and not self.exit_confirm and not self._gated,
-                getattr(self.clock, "rate", 1.0),
                 alpha=self.card_motion.alpha, ui_scale=self._ui_scale,
                 gate_seconds_left=self.runner.gate_seconds_left(),
                 hover=self.hover, caption=beat.label,
                 controls_alpha=self.card_motion.controls_alpha,
                 gate_film=self._gate_film,
+                subtitle=self.subtitles.text_at(ms) if self.subtitles else "",
+                loading_text=config.LOADING_PART_TEXT
+                if getattr(self.clock, "waiting", False) else "",
             )
             self._draw_captions()
             if self.exit_confirm and self._exit_layout is not None:

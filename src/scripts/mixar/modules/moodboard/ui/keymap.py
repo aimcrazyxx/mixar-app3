@@ -74,8 +74,6 @@ def _bind_moodboard_pointer(km):
         kmi.properties.extend = True
         addon_keymaps.append((km, kmi))
 
-    kmi = km.keymap_items.new('mixie.moodboard_video_hover', 'MOUSEMOVE', 'ANY')
-    addon_keymaps.append((km, kmi))
     kmi = km.keymap_items.new('mixie.moodboard_context_menu', 'RIGHTMOUSE', 'PRESS')
     addon_keymaps.append((km, kmi))
 
@@ -296,6 +294,23 @@ def register():
             'view3d.moodboard_drawer_grip', type='LEFTMOUSE', value='PRESS'
         )
         addon_keymaps.append((km_drawer, kmi))
+
+        # Template strip scroll (mixie_moodboard_template_strip.cc), shared
+        # by both canvas hosts. Wheel and trackpad scroll the strip only over
+        # it while it overflows; elsewhere the operator passes through to the
+        # canvas. The C items vanish on a keyconfig preset reload; these stay.
+        # Trackpad two-finger scroll is 'TRACKPADPAN' in RNA (C: MOUSEPAN).
+        km_strip = _ensure_addon_keymap(kc, 'Moodboard Template Strip', 'MIXIE')
+        for event, delta in (('WHEELDOWNMOUSE', 1), ('WHEELUPMOUSE', -1)):
+            kmi = km_strip.keymap_items.new(
+                'mixie.moodboard_template_scroll', type=event, value='PRESS'
+            )
+            kmi.properties.delta = delta
+            addon_keymaps.append((km_strip, kmi))
+        kmi = km_strip.keymap_items.new(
+            'mixie.moodboard_template_scroll', type='TRACKPADPAN', value='ANY'
+        )
+        addon_keymaps.append((km_strip, kmi))
 
         # Same maps as view3d_moodboard_drawer_keymap. Addon items survive
         # a GUI keyconfig preset reload that empties the C defaultconf copy.

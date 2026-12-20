@@ -19,10 +19,13 @@ set(SRC
   space_agent_bubble.cc
   agent_bubble_glass.cc
   agent_bubble_composer.cc
+  agent_ui_composer_metrics.cc
   agent_bubble_references.cc
   agent_bubble_reference_items.cc
   agent_bubble_references_navigation.cc
   agent_bubble_interaction.cc
+  agent_bubble_linux_interaction.cc
+  agent_bubble_resize_edges.hh
   agent_bubble_pill_voice.cc
   agent_ui_asset_picker.cc
   agent_ui_asset_picker_detail.cc
@@ -30,6 +33,15 @@ set(SRC
   agent_ui_draw.cc
   agent_ui_draw_primitives.hh
   agent_ui_controls_paint.cc
+  agent_ui_refine_paint.cc
+  agent_ui_model_card.cc
+  agent_ui_model_card_data.cc
+  agent_ui_model_card_draw.cc
+  agent_ui_model_card_layout.cc
+  agent_ui_model_card_qa.cc
+  agent_ui_provider.cc
+  agent_ui_provider_chevron.cc
+  agent_ui_engine.cc
   agent_ui_generations.cc
   agent_ui_generations_data.cc
   agent_ui_generations_layout.cc
@@ -39,6 +51,7 @@ set(SRC
   agent_ui_generations_libraries.cc
   agent_ui_generations_grid.cc
   agent_ui_generations_read.cc
+  agent_ui_generations_selection.cc
   agent_ui_icons.cc
   agent_ui_tab_icons.cc
   agent_ui_layout.cc
@@ -51,6 +64,7 @@ set(SRC
   agent_ui_pill_draft.cc
   agent_ui_queue_navigation.cc
   agent_ui_queue_data.cc
+  agent_ui_queue_failure.cc
   agent_ui_queue.cc
   agent_ui_tabsplat.cc
   agent_ui_tabsplat_paint.cc
@@ -70,6 +84,10 @@ set(SRC
   agent_ui_asset_picker_intern.hh
   agent_ui_asset_picker_layout.hh
   agent_ui_draw.hh
+  agent_ui_model_card.hh
+  agent_ui_model_card_intern.hh
+  agent_ui_provider.hh
+  agent_ui_engine.hh
   agent_ui_generations.hh
   agent_ui_generations_clip.hh
   agent_ui_generations_intern.hh

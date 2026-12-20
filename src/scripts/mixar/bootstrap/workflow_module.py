@@ -79,6 +79,8 @@ def _ensure_modeling_workspace_object_mode():
         if workspace.name not in _OBJECT_MODE_WORKSPACES:
             return None
 
+        configure_basic_workspace_chrome()
+
         obj = bpy.context.object
         if obj is None:
             return 0.2 if _object_mode_retry_count < _OBJECT_MODE_RETRY_LIMIT else None
@@ -106,13 +108,10 @@ def _schedule_object_mode_reset() -> None:
 def _on_load_post(_dummy_arg) -> None:
     """Enforce Zen Mode viewport overlay defaults after every file load.
 
-    The Zen Mode workspace persists in the saved file, and entering Zen
-    Mode only re-runs configure_basic_workspace_chrome() via the explicit
-    mode-switch operator. Launching into — or opening — a file while
-    already in Zen Mode never fires that operator, so a workspace saved
-    with relationship lines / object extras on would keep showing them.
-    This handler re-applies the defaults on load. It only ever touches the
-    Zen Mode workspace's viewports, so it's a no-op in Engine mode.
+    Reapply the defaults immediately after loading, alongside the deferred
+    startup/workspace timer and explicit mode-switch setup. The configuration
+    only touches Zen viewports, including files saved with the floating
+    selection menu's host region hidden.
     """
     try:
         configure_basic_workspace_chrome()
@@ -126,6 +125,29 @@ def _on_load_post(_dummy_arg) -> None:
 def schedule_object_mode_reset() -> None:
     """Public entry for the Zen switch operator: re-arm the Object Mode reset."""
     _schedule_object_mode_reset()
+
+
+# Seconds after startup before the viewport display shaders are pre-warmed;
+# late enough to stay out of the first paint and the login fan-out.
+_PREWARM_DELAY_S = 4.0
+_PREWARM_WM_PROP = "mixar_prewarm_display_shaders"
+
+
+def _prewarm_display_shaders():
+    """Ask the native overlay pass to compile the viewport display shader
+    variants now (editors/space_view3d/view3d_display_prewarm.cc). Zen's
+    viewport is in material preview and Engine workspaces open in solid
+    shading, so without this the first Engine switch compiled a shader on
+    the main thread (0.34 s) inside the switch."""
+    try:
+        wm = bpy.data.window_managers[0]
+        wm[_PREWARM_WM_PROP] = 1
+        redraw = getattr(getattr(bpy.ops, "mixar", None), "agent_halo_redraw", None)
+        if redraw is not None:
+            redraw()  # a cursor redraw runs the overlay pass without a viewport redraw
+    except Exception as exc:  # noqa: BLE001 — a warm-up must never fail startup
+        logger.debug("display shader pre-warm skipped: %s", exc)
+    return None
 
 
 def _on_workspace_change() -> None:
@@ -167,6 +189,7 @@ def register():
 
     _subscribe_workspace_changes()
     _schedule_object_mode_reset()
+    bpy.app.timers.register(_prewarm_display_shaders, first_interval=_PREWARM_DELAY_S)
 
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)

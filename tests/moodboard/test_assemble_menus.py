@@ -27,7 +27,8 @@ def _scene(actions_=(), assets=()):
 def catalog(monkeypatch):
     """Every mesh feature is live; Auto Rig's template availability is the knob."""
     state = {'auto_rig': True}
-    monkeypatch.setattr(actions, "capability_available", lambda capability: True)
+    monkeypatch.setattr(actions, "capability_available",
+                        lambda capability, action_type=None: True)
     monkeypatch.setattr(actions, "template_available",
                         lambda template: state['auto_rig'] if template == 'AUTO_RIG' else True)
     return state
@@ -38,10 +39,15 @@ def _ids(entries):
 
 
 def test_a_rig_result_continues_into_assemble(catalog):
-    scene = _scene([NS(node_id="rig", action_type='AUTO_RIG')])
+    scene = _scene([NS(node_id="rig", action_type='AUTO_RIG', result_names="")])
     entries = actions.mesh_continuations_for(scene, "rig")
-    assert _ids(entries) == ['PBR_GEN', 'RETOPOLOGY', 'MESH_SEGMENT', 'AUTO_RIG', 'ASSEMBLE']
-    assert entries[-1] == actions.ASSEMBLE_CONTINUATION
+    # Assemble and Animate are the two continuations only a rig offers.
+    assert _ids(entries) == [
+        'PBR_GEN', 'RETOPOLOGY', 'MESH_SEGMENT', 'UV_UNWRAP', 'AUTO_RIG', 'ASSEMBLE',
+        'ANIMATE',
+    ]
+    assert entries[-2] == actions.ASSEMBLE_CONTINUATION
+    assert entries[-1] == actions.ANIMATE_CONTINUATION
 
 
 def test_assemble_offers_no_continuation(catalog):
@@ -74,8 +80,9 @@ def test_an_asset_offers_assemble_only_when_its_mesh_has_an_armature(catalog):
 
 
 def test_unavailable_mesh_features_are_filtered(catalog, monkeypatch):
-    monkeypatch.setattr(actions, "capability_available", lambda capability: capability == "animate")
-    scene = _scene([NS(node_id="rig", action_type='AUTO_RIG')])
+    monkeypatch.setattr(actions, "capability_available",
+                        lambda capability, action_type=None: capability == "animate")
+    scene = _scene([NS(node_id="rig", action_type='AUTO_RIG', result_names="")])
     assert _ids(actions.mesh_continuations_for(scene, "rig")) == ['AUTO_RIG', 'ASSEMBLE']
 
 
@@ -113,7 +120,8 @@ def test_both_menus_route_through_the_shared_helpers():
     assert "_draw_character_sheet_entry(layout, action_node.node_id)" in context_menu
     assert "_draw_character_sheet_entry(layout)" in context_menu
     # The IMAGE_GEN continuation sits inside that node's "Continue With" block.
-    continue_with = context_menu.split("if action_node.action_type == 'IMAGE_GEN':")[1]
+    continue_with = context_menu.split(
+        "if action_node.action_type in {'IMAGE_GEN', 'IMAGE_UPSCALE'}:")[1]
     continue_with = continue_with.split("if can_continue and")[0]
     assert "_draw_character_sheet_entry(layout, action_node.node_id)" in continue_with
 

@@ -17,6 +17,7 @@ from bpy.types import Operator
 from bpy.props import IntProperty, StringProperty
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 
 from ...constants import (
     FEEDBACK_STATUS_RECEIVED,
@@ -94,7 +95,7 @@ def _find_feedback_message(scene, bubble_id: str):
 def _queue_feedback_comment(scene, msg) -> tuple[bool, str]:
     """Validate and queue a comment submission for one feedback message."""
     if not msg.feedback_visible:
-        return False, "Feedback is available only on the latest response"
+        return False, n_("Feedback is available only on the latest response")
     comment = msg.feedback_comment.strip()
     validation_error = validate_feedback_comment(
         msg.feedback_rating,
@@ -207,6 +208,7 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
                     export_format=bubble.export_format,
                     target_scope=bubble.export_scope,
                     suggested_filename=bubble.export_suggested_filename,
+                    request_id=getattr(bubble, "export_request_id", "") or "",
                 )
 
         # #1251 import picker: same two-pass bridge as the export picker. The
@@ -228,6 +230,14 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
                     formats=getattr(bubble, "import_formats", ""),
                 )
 
+        # Key-missing card (a turn refused over the user's own key): opens AI
+        # Provider Settings, switches to credits or resends — never a value
+        # for the backend (core/byok_card.py).
+        from ...core import byok_card
+        if byok_card.is_card_action(self.action_value):
+            byok_card.handle_action(context.scene, self.bubble_id, self.action_value)
+            return {'FINISHED'}
+
         # Credit-upgrade CTA: open the manage-subscription page via the shared
         # upgrade operator (seamless auth handoff) instead of dispatching the
         # value back to the backend. Handled before the connection check so it
@@ -244,6 +254,25 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
                 return {'CANCELLED'}
             return {'FINISHED'}
 
+        # Sign-in notice buttons (guest mode): local operators, no dispatch.
+        from ...core.login_notice import BYOK_DIALOG_CHAT_ACTION, SIGN_IN_CHAT_ACTION, sign_in_clicked
+        if self.action_value == SIGN_IN_CHAT_ACTION:
+            return sign_in_clicked(context.scene)
+        if self.action_value == BYOK_DIALOG_CHAT_ACTION:
+            return bpy.ops.mixar_byok.open_dialog('INVOKE_DEFAULT')
+
+        # Crash-restore notice: Continue sends the continuation message on the
+        # next tick (the send must not run inside this click handler);
+        # Start fresh only removes the notice.
+        from mixar.modules.session_recovery import runtime as recovery
+        if self.action_value == recovery.DISMISS_ACTION:
+            recovery.dismiss_continue(context.scene)
+            return {'FINISHED'}
+        if self.action_value.startswith(recovery.CONTINUE_PREFIX):
+            session_id = self.action_value[len(recovery.CONTINUE_PREFIX):]
+            scheduled = recovery.continue_deferred(context.scene, session_id, self.bubble_id)
+            return {'FINISHED'} if scheduled else {'CANCELLED'}
+
         # Turn-resume prompt (#1258): adopt the orphaned turn locally (replay
         # + follow via the attach endpoint) or dismiss the bubble — both are
         # client-local, no backend round-trip, work right after reconnect.
@@ -256,11 +285,15 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
         if self.action_value.startswith(RESUME_ACTION_PREFIX):
             from ...core.turn_resume import dismiss_resume_prompt
             session_id = self.action_value[len(RESUME_ACTION_PREFIX):]
-            dismiss_resume_prompt(context.scene)
+            if not session_id or session_id != context.scene.mixie_session_id:
+                return {'CANCELLED'}
             res = bpy.ops.mixie_chat.resume_previous_task(
                 'INVOKE_DEFAULT', session_id=session_id,
             )
-            return {'FINISHED'} if res else {'CANCELLED'}
+            if 'FINISHED' in res:
+                dismiss_resume_prompt(context.scene)
+                return {'FINISHED'}
+            return {'CANCELLED'}
 
         # P1-5 retry chip: the graph already ENDED, so this value must NOT go
         # to /agent/input (there is no interrupt to resume). Send the bare
@@ -333,7 +366,7 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
                 # Add hint instead of "Modify" user message
                 hint_msg = scene.mixie_chat_messages.add()
                 hint_msg.sender = 'AGENT'
-                hint_msg.text = "Type your feedback below and press Enter to modify the plan."
+                hint_msg.text = rpt_("Type your feedback below and press Enter to modify the plan.")
 
                 logger.info("Switched to MODIFYING state via slot action")
                 self.report({'INFO'}, "Enter your feedback in the chat input")
@@ -381,7 +414,7 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
 
         except Exception as e:
             logger.error(f"Error dispatching slot action: {e}")
-            self.report({'ERROR'}, f"Error: {e}")
+            self.report({'ERROR'}, rpt_("Error: {error}").format(error=e))
 
         redraw_chat_areas()
         return {'FINISHED'}
@@ -408,7 +441,7 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
             action.asset_name, action.asset_type,
         )
         if ok:
-            self.report({'INFO'}, f"Added '{message}' to the scene")
+            self.report({'INFO'}, rpt_("Added '{name}' to the scene").format(name=message))
             return {'FINISHED'}
         self.report({'WARNING'}, message)
         return {'CANCELLED'}
@@ -536,7 +569,8 @@ class MIXIE_CHAT_OT_select_slot_action(Operator):
 
         confirm = scene.mixie_chat_messages.add()
         confirm.sender = 'AGENT'
-        confirm.text = f"Got it — I'll use {label} for {service_label}."
+        confirm.text = rpt_("Got it — I'll use {model} for {service}.").format(
+            model=label, service=service_label)
         redraw_chat_areas()
         return {'FINISHED'}
 
@@ -803,7 +837,7 @@ class MIXIE_CHAT_OT_cancel_generation(Operator):
             if getattr(scene, gen_attr, False):
                 setattr(scene, gen_attr, False)
                 if hasattr(scene, err_attr):
-                    setattr(scene, err_attr, "Cancelled by user")
+                    setattr(scene, err_attr, n_("Cancelled by user"))
 
         # Also reset progress
         try:

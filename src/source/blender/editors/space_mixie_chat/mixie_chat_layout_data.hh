@@ -12,7 +12,9 @@
 
 #pragma once
 
-#include "BLI_rect.h"
+#include <cstdint>
+
+#include "BLI_rect.hh"
 #include "BLI_vector.hh"
 
 #include "mixie_chat_ui_types.hh"
@@ -67,8 +69,8 @@ struct ChatMessageProps {
   PropertyRNA *thinking_active;
   PropertyRNA *thinking_duration_ms;
   PropertyRNA *thinking_collapsed;
-  /* USER bubbles: short delivery note appended to the sender label
-   * ("You (queued)") while an interjection awaits the backend's ack. */
+  /* USER bubbles: short delivery note drawn above the bubble ("queued")
+   * while an interjection awaits the backend's ack. */
   PropertyRNA *delivery_hint;
 
   bool initialized;
@@ -318,7 +320,10 @@ struct CodeCopyHit {
  * use the mono font, a narrower wrap width, and a language header row).
  * Rebuilt every messages draw pass, view coords.
  */
+enum class MarkdownTextLayout { Wrapped, ListItem, Cell, HeaderCell };
+
 struct MarkdownSegHit {
+  MarkdownTextLayout layout = MarkdownTextLayout::Wrapped;
   rctf text_rect = {0, 0, 0, 0};
   int message_index = -1;
   int seg_index = -1;
@@ -396,7 +401,7 @@ struct HistoryRowHit {
   float content_top = 0.0f;
   char session_id[128] = ""; /* chat session id, or the checkpoint id */
   char title[200] = "";      /* row label, exported as a QA target */
-  char group[32] = "";       /* section the row sits in (QA target detail) */
+  char group[64] = "";       /* section the row sits in (QA target detail) */
 };
 
 /** \} */
@@ -479,6 +484,11 @@ struct MixieChatRuntime {
 
   /** Layout cache invalidation: previous scene layout epoch. */
   int prev_layout_epoch = -1;
+
+  /** Layout cache invalidation: chat theme + UI scale the cache was built
+   * with (chat_ui_theme_signature). The cache bakes each bubble's colours,
+   * font size and padding, so a Preferences theme edit must rebuild it. */
+  uint64_t prev_theme_signature = 0;
 
   /** Layout cache invalidation: whether streaming was active last frame. */
   bool prev_had_active_stream = false;

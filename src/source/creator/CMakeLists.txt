@@ -4,6 +4,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 set(INC
+  ../blender/compositor
+  ../blender/compositor/algorithms
+  ../blender/compositor/cached_resources
+  ../blender/compositor/derived_resources
+  ../blender/compositor/utilities
   ../blender/editors/include
   ../blender/io/usd
   ../blender/makesrna
@@ -14,6 +19,7 @@ set(LIB
   PRIVATE bf::blenlib
   PRIVATE bf::blenloader
   PRIVATE bf::bmesh
+  bf_compositor
   PRIVATE bf::depsgraph
   PRIVATE bf::dna
   PRIVATE bf::functions
@@ -38,18 +44,35 @@ elseif(APPLE)
   list(APPEND INC ${CURL_INCLUDE_DIRS})
 elseif(UNIX)
   find_package(PkgConfig REQUIRED)
-  find_package(CURL REQUIRED)
-  find_package(OpenSSL REQUIRED)
+  find_package(CURL)
+  find_package(OpenSSL)
+  if(NOT CURL_FOUND)
+    message(FATAL_ERROR
+      "Mixar authentication requires libcurl development files. "
+      "Install them (Debian/Ubuntu: libcurl4-openssl-dev, Fedora: libcurl-devel) and re-run."
+    )
+  endif()
+  if(NOT OPENSSL_FOUND)
+    message(FATAL_ERROR
+      "Mixar authentication requires OpenSSL development files. "
+      "Install them (Debian/Ubuntu: libssl-dev, Fedora: openssl-devel) and re-run."
+    )
+  endif()
   list(APPEND LIB ${CURL_LIBRARIES})
   list(APPEND LIB OpenSSL::Crypto)
   list(APPEND INC ${CURL_INCLUDE_DIRS})
-  # Detect libsecret for secure credential storage (matches Python keyring)
+  # libsecret stores the login tokens in the Secret Service (matches Python
+  # keyring). Without it the SSO tokens are never stored and every launch
+  # runs as a guest, so a build without it must not configure.
   pkg_check_modules(LIBSECRET libsecret-1)
-  if(LIBSECRET_FOUND)
-    add_definitions(-DHAVE_LIBSECRET)
-    list(APPEND INC ${LIBSECRET_INCLUDE_DIRS})
-    list(APPEND LIB ${LIBSECRET_LIBRARIES})
+  if(NOT LIBSECRET_FOUND)
+    message(FATAL_ERROR
+      "Mixar authentication requires libsecret development files. "
+      "Install them (Debian/Ubuntu: libsecret-1-dev, Fedora: libsecret-devel) and re-run."
+    )
   endif()
+  list(APPEND INC ${LIBSECRET_INCLUDE_DIRS})
+  list(APPEND LIB ${LIBSECRET_LIBRARIES})
 endif()
 
 if(HAVE_FEENABLEEXCEPT)
@@ -176,7 +199,11 @@ set(SRC
   creator_auth.h
   creator_auth.cc
   mixar_local_auth_server.h
+  mixar_sso_success_page.h
+  mixar_sso_failure_page.h
   mixar_local_auth_server.cc
+  mixar_crash_info.h
+  mixar_crash_info.cc
   creator_intern.h
 )
 
@@ -379,9 +406,7 @@ if(WITH_PYTHON_MODULE)
     target_link_libraries(mixar PRIVATE "-framework Security")
   endif()
 
-  # Link libsecret when available (Linux)
-  if(UNIX AND NOT APPLE AND LIBSECRET_FOUND)
-    target_compile_definitions(mixar PRIVATE HAVE_LIBSECRET)
+  if(UNIX AND NOT APPLE)
     target_include_directories(mixar PRIVATE ${LIBSECRET_INCLUDE_DIRS})
     target_link_libraries(mixar PRIVATE ${LIBSECRET_LIBRARIES})
   endif()
@@ -417,9 +442,7 @@ else()
     target_link_libraries(mixar-launcher Pathcch.lib)
   endif()
 
-  # Link libsecret when available (Linux)
-  if(UNIX AND NOT APPLE AND LIBSECRET_FOUND)
-    target_compile_definitions(mixar PRIVATE HAVE_LIBSECRET)
+  if(UNIX AND NOT APPLE)
     target_include_directories(mixar PRIVATE ${LIBSECRET_INCLUDE_DIRS})
     target_link_libraries(mixar PRIVATE ${LIBSECRET_LIBRARIES})
   endif()
@@ -533,6 +556,19 @@ if(WITH_PYTHON)
     "file(REMOVE_RECURSE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${TARGETDIR_VER}/scripts/mixar\")"
   )
 
+  # Blender 5.3 uses native splats. Remove the retired bundled KIRI add-on on
+  # incremental installs too, without touching unrelated or user add-ons.
+  # Keep the install-time prefix override and staged packaging root intact.
+  if(IS_ABSOLUTE "${TARGETDIR_VER}")
+    set(MIXAR_RETIRED_ADDON_DIR "${TARGETDIR_VER}/scripts/addons_core/kiri_3dgs_render")
+  else()
+    set(MIXAR_RETIRED_ADDON_DIR "\${CMAKE_INSTALL_PREFIX}/${TARGETDIR_VER}/scripts/addons_core/kiri_3dgs_render")
+  endif()
+  install(CODE
+    "file(REMOVE_RECURSE \"\$ENV{DESTDIR}${MIXAR_RETIRED_ADDON_DIR}\")"
+  )
+  unset(MIXAR_RETIRED_ADDON_DIR)
+
   # do not install freestyle dir if disabled
   if(NOT WITH_FREESTYLE)
     set(FREESTYLE_EXCLUDE_CONDITIONAL "freestyle/*")
@@ -565,6 +601,9 @@ if(WITH_PYTHON)
     PATTERN "addons_core/bl_pkg/tests" EXCLUDE
     PATTERN "addons_core/bl_pkg/example_extension" EXCLUDE
 
+    # A stale generated-source copy must not reinstall the retired add-on.
+    PATTERN "addons_core/kiri_3dgs_render" EXCLUDE
+
     # Mixar test code runs from the repository (pytest), never inside the app:
     # the legacy embedded suite and the in-tree `tests/` packages.
     PATTERN "mixar/modules/testing" EXCLUDE
@@ -588,19 +627,69 @@ if(WITH_PYTHON)
   unset(FREESTYLE_EXCLUDE_CONDITIONAL)
   unset(MIXAR_TOUR_PLACEHOLDER_EXCLUDE)
 
+  # The glTF add-on's draco & meshopt bridge libraries, loaded at run-time by `io_scene_gltf2`.
+  # Install beside their bundled dependencies, found via each target's RPATH (UNIX)
+  # or the `blender.shared` side-by-side assembly (WIN32).
+  # Non-portable installs (UNIX system installs) place them beside the add-on.
+  # A Python module has no system libraries path, so it bundles them like a portable install,
+  # matching the lookup in the add-on's `library.py`.
+  if(WITH_INSTALL_PORTABLE OR WITH_PYTHON_MODULE)
+    set(GLTF_BRIDGE_INSTALL_DIR "${TARGETDIR_LIB}")
+  else()
+    set(GLTF_BRIDGE_INSTALL_DIR "${TARGETDIR_VER_LIBS}/scripts/addons_core/io_scene_gltf2")
+  endif()
+
+  # Unlike `install(TARGETS)`, `install(PROGRAMS)` copies the file without rewriting its RPATH,
+  # so these must be linked with the install RPATH, see `BUILD_WITH_INSTALL_RPATH` below.
+  if(PLATFORM_BUNDLED_LIBRARIES)
+    if(APPLE)
+      set(GLTF_BRIDGE_RPATH "@loader_path")
+    elseif(UNIX)
+      set(GLTF_BRIDGE_RPATH "$ORIGIN")
+    endif()
+  endif()
+
   if(WITH_DRACO)
+    if(GLTF_BRIDGE_RPATH)
+      set_target_properties(bf_intern_draco_bridge PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "${GLTF_BRIDGE_RPATH}"
+      )
+    endif()
     install(
       PROGRAMS $<TARGET_FILE:bf_intern_draco_bridge>
-      DESTINATION ${TARGETDIR_VER_LIBS}/scripts/addons_core/io_scene_gltf2
+      DESTINATION ${GLTF_BRIDGE_INSTALL_DIR}
     )
   endif()
 
   if(WITH_MESHOPTIMIZER)
+    if(GLTF_BRIDGE_RPATH)
+      set_target_properties(bf_intern_meshopt_bridge PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "${GLTF_BRIDGE_RPATH}"
+      )
+    endif()
     install(
       PROGRAMS $<TARGET_FILE:bf_intern_meshopt_bridge>
-      DESTINATION ${TARGETDIR_VER_LIBS}/scripts/addons_core/io_scene_gltf2
+      DESTINATION ${GLTF_BRIDGE_INSTALL_DIR}
     )
   endif()
+
+  if(WITH_KTX)
+    if(GLTF_BRIDGE_RPATH)
+      set_target_properties(bf_intern_ktx_bridge PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "${GLTF_BRIDGE_RPATH}"
+      )
+    endif()
+    install(
+      PROGRAMS $<TARGET_FILE:bf_intern_ktx_bridge>
+      DESTINATION ${GLTF_BRIDGE_INSTALL_DIR}
+    )
+  endif()
+
+  unset(GLTF_BRIDGE_INSTALL_DIR)
+  unset(GLTF_BRIDGE_RPATH)
 
 endif()
 
@@ -637,7 +726,7 @@ if(WITH_INTERNATIONAL)
   )
 
   foreach(_mo_file ${_all_mo_files})
-    get_filename_component(_locale_name ${_mo_file} NAME_WE)
+    cmake_path(GET _mo_file STEM _locale_name)
     install(
       FILES ${_mo_file}
       DESTINATION ${_locale_target_dir}/${_locale_name}/LC_MESSAGES
@@ -671,6 +760,34 @@ if(WIN32)
       DIRECTORY ${LIBDIR}/osl/lib/python${PYTHON_VERSION}_debug/site-packages/oslquery
       DESTINATION ${TARGETDIR_SITE_PACKAGES}
       CONFIGURATIONS Debug
+    )
+  endif()
+  if(EXISTS ${LIBDIR}/jolt/bin/jolt.dll) # 5.3+
+    windows_install_shared_manifest(
+      FILES
+        ${LIBDIR}/jolt/bin/jolt.dll
+      RELEASE
+    )
+    windows_install_shared_manifest(
+      FILES
+        ${LIBDIR}/jolt/bin/jolt_d.dll
+      DEBUG
+    )
+  endif()
+  if(EXISTS ${LIBDIR}/opentimelineio/lib/opentime.dll) # 5.3+
+    windows_install_shared_manifest(
+      FILES
+        ${LIBDIR}/opentimelineio/lib/opentime.dll
+        ${LIBDIR}/opentimelineio/lib/opentimelineio.dll
+      RELEASE
+    )
+  endif()
+  if(EXISTS ${LIBDIR}/opentimelineio/lib/opentime_d.dll) # 5.3+
+    windows_install_shared_manifest(
+      FILES
+        ${LIBDIR}/opentimelineio/lib/opentime_d.dll
+        ${LIBDIR}/opentimelineio/lib/opentimelineio_d.dll
+      DEBUG
     )
   endif()
   if(EXISTS ${LIBDIR}/ceres/bin/ceres.dll) # 5.1+
@@ -788,7 +905,7 @@ elseif("${CMAKE_GENERATOR}" MATCHES "Ninja")
 endif()
 if(NOT ("${_install_cmd}" STREQUAL ""))
   # Message to display after building.
-  get_filename_component(_install_dst ${TARGETDIR_VER} ABSOLUTE BASE_DIR ${CMAKE_INSTALL_PREFIX})
+  cmake_path(ABSOLUTE_PATH TARGETDIR_VER BASE_DIRECTORY ${CMAKE_INSTALL_PREFIX} NORMALIZE OUTPUT_VARIABLE _install_dst)
   add_custom_command(
     TARGET mixar POST_BUILD
     COMMAND
@@ -957,7 +1074,7 @@ if(UNIX AND NOT APPLE)
       # determine this from Python's libraries path.
       # Ugh, its possible `lib64` is just a symbolic-link to `lib`
       # which causes incorrect use of `lib64`.
-      get_filename_component(_pypath_real ${PYTHON_LIBPATH} REALPATH)
+      file(REAL_PATH ${PYTHON_LIBPATH} _pypath_real)
       if(${_pypath_real} MATCHES "lib64$")
         set(_target_LIB "lib64")
       else()
@@ -986,7 +1103,7 @@ if(UNIX AND NOT APPLE)
 
       # Needed for `distutils/pip`.
       # Get the last part of the include dir, will be `python{version}{abiflag}`.
-      get_filename_component(_py_inc_suffix ${PYTHON_INCLUDE_DIR} NAME)
+      cmake_path(GET PYTHON_INCLUDE_DIR FILENAME _py_inc_suffix)
       install(
         FILES ${PYTHON_INCLUDE_DIR}/pyconfig.h
         DESTINATION ${TARGETDIR_VER}/python/include/${_py_inc_suffix}
@@ -1003,16 +1120,16 @@ if(UNIX AND NOT APPLE)
         install(
           DIRECTORY ${PYTHON_NUMPY_PATH}/numpy
           DESTINATION ${TARGETDIR_VER}/python/${_target_LIB}/python${PYTHON_VERSION}/${_suffix}
-          PATTERN "__pycache__" EXCLUDE           # * any cache *
-          PATTERN "*.pyc" EXCLUDE                 # * any cache *
-          PATTERN "*.pyo" EXCLUDE                 # * any cache *
-          PATTERN "oldnumeric" EXCLUDE            # ./oldnumeric
-          PATTERN "doc" EXCLUDE                   # ./doc
-          PATTERN "tests" EXCLUDE                 # ./tests
-          PATTERN "f2py" EXCLUDE                  # ./f2py - fortran/python interface code, not for blender.
-          PATTERN "include" EXCLUDE               # include dirs all over, we won't use NumPy/CAPI
-          PATTERN "*.h" EXCLUDE                   # some includes are not in include dirs
-          PATTERN "*.a" EXCLUDE                   # ./core/lib/libnpymath.a - for linking, we don't need.
+          PATTERN "__pycache__" EXCLUDE   # * any cache *
+          PATTERN "*.pyc" EXCLUDE         # * any cache *
+          PATTERN "*.pyo" EXCLUDE         # * any cache *
+          PATTERN "oldnumeric" EXCLUDE    # ./oldnumeric
+          PATTERN "doc" EXCLUDE           # ./doc
+          PATTERN "tests" EXCLUDE         # ./tests
+          PATTERN "f2py" EXCLUDE          # ./f2py - fortran/python interface code, not for blender.
+          PATTERN "include" EXCLUDE       # include dirs all over, we won't use NumPy/CAPI
+          PATTERN "*.h" EXCLUDE           # some includes are not in include dirs
+          PATTERN "*.a" EXCLUDE           # ./core/lib/libnpymath.a - for linking, we don't need.
         )
         install(
           DIRECTORY ${PYTHON_NUMPY_PATH}/Cython
@@ -1110,7 +1227,7 @@ if(UNIX AND NOT APPLE)
       # The script uses the version of Python installed with Blender,
       # so it must only be inside installed if `WITH_PYTHON AND WITH_PYTHON_INSTALL`
       # are active.
-      get_filename_component(PYTHON_EXECUTABLE_NAME_ONLY ${PYTHON_EXECUTABLE} NAME)
+      cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
       configure_file(
         ${CMAKE_SOURCE_DIR}/release/freedesktop/scripts/blender-system-info.sh.in
         ${CMAKE_BINARY_DIR}/release/freedesktop/scripts/blender-system-info.sh
@@ -1263,8 +1380,12 @@ elseif(WIN32)
       if(PDBCOPY_EXECUTABLE)
         add_custom_command(
           TARGET blender POST_BUILD
-          COMMAND ${CMAKE_COMMAND} -E rm -f ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_BUILD_TYPE}/blender_public.pdb
-          COMMAND ${PDBCOPY_EXECUTABLE} $<TARGET_PDB_FILE:blender> ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_BUILD_TYPE}/blender_public.pdb -p
+          COMMAND
+            ${CMAKE_COMMAND} -E
+            rm -f ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_BUILD_TYPE}/blender_public.pdb
+          COMMAND
+            ${PDBCOPY_EXECUTABLE} $<TARGET_PDB_FILE:blender>
+            ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_BUILD_TYPE}/blender_public.pdb -p
           COMMENT "Stripping PDB file..."
         )
       else()
@@ -1273,7 +1394,13 @@ elseif(WIN32)
       endif()
     endif()
 
-    if(WITH_WINDOWS_RELEASE_STRIPPED_PDB)
+    # MIXAR: the release PDB feeds crash symbolication from the build tree (the
+    # release pipeline uploads it); it is not shipped unless asked for.
+    option(MIXAR_INSTALL_RELEASE_PDB "Install mixar.pdb next to Mixar.exe" OFF)
+    mark_as_advanced(MIXAR_INSTALL_RELEASE_PDB)
+    if(NOT MIXAR_INSTALL_RELEASE_PDB)
+      # Nothing to install.
+    elseif(WITH_WINDOWS_RELEASE_STRIPPED_PDB)
       # Icky hack for older CMAKE from https://stackoverflow.com/a/21198501
       # `$<CONFIG>` will work in newer CMAKE but the version currently (3.12)
       # on the build-bot does not support this endeavor.
@@ -1456,29 +1583,59 @@ elseif(WIN32)
           PATTERN "*.pyo" EXCLUDE                 # * any cache *
         )
       endif()
+      if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64")
+        set(_openexr_arch arm64)
+      else()
+        set(_openexr_arch amd64)
+      endif()
+      install(
+        FILES
+          ${LIBDIR}/openexr/python/openEXR/OpenEXR.cp${_PYTHON_VERSION_NO_DOTS}-win_${_openexr_arch}.pyd
+          ${LIBDIR}/openexr/python/openEXR/Imath.py
+        DESTINATION ${TARGETDIR_SITE_PACKAGES}
+        CONFIGURATIONS Release;RelWithDebInfo;MinSizeRel
+      )
+      install(
+        FILES
+          ${LIBDIR}/openexr/python/openEXR/OpenEXR_d.cp${_PYTHON_VERSION_NO_DOTS}-win_${_openexr_arch}.pyd
+          ${LIBDIR}/openexr/python/openEXR/Imath.py
+        DESTINATION ${TARGETDIR_SITE_PACKAGES}
+        CONFIGURATIONS Debug
+      )
+      install(
+        DIRECTORY ${LIBDIR}/opentimelineio/python/opentimelineio/
+        DESTINATION ${TARGETDIR_SITE_PACKAGES}/opentimelineio/
+        CONFIGURATIONS Release;RelWithDebInfo;MinSizeRel
+        PATTERN "__pycache__" EXCLUDE           # * any cache *
+        PATTERN "*.pyc" EXCLUDE                 # * any cache *
+        PATTERN "*.pyo" EXCLUDE                 # * any cache *
+        PATTERN "*_d.cp*" EXCLUDE                # * do not install debug libs *
+      )
+      install(
+        DIRECTORY ${LIBDIR}/opentimelineio/python/opentimelineio/
+        DESTINATION ${TARGETDIR_SITE_PACKAGES}/opentimelineio/
+        CONFIGURATIONS Debug
+        PATTERN "__pycache__" EXCLUDE           # * any cache *
+        PATTERN "*.pyc" EXCLUDE                 # * any cache *
+        PATTERN "*.pyo" EXCLUDE                 # * any cache *
+      )
+      install(
+        DIRECTORY ${LIBDIR}/usd/lib/site-packages/
+        DESTINATION ${TARGETDIR_SITE_PACKAGES}/
+        CONFIGURATIONS Release;RelWithDebInfo;MinSizeRel
+        PATTERN "__pycache__" EXCLUDE           # * any cache *
+        PATTERN "*.pyc" EXCLUDE                 # * any cache *
+        PATTERN "*.pyo" EXCLUDE                 # * any cache *
+      )
 
-      # This will not exist for 3.4 and earlier `./lib` directory
-      # to ease the transition, support both 3.4 and 3.5 `./lib` directories.
-      if(EXISTS ${USD_LIBRARY_DIR}/python/)
-        install(
-          DIRECTORY ${USD_LIBRARY_DIR}/python/
-          DESTINATION ${TARGETDIR_SITE_PACKAGES}
-          CONFIGURATIONS Release;RelWithDebInfo;MinSizeRel
-          PATTERN "__pycache__" EXCLUDE           # * any cache *
-          PATTERN "*.pyc" EXCLUDE                 # * any cache *
-          PATTERN "*.pyo" EXCLUDE                 # * any cache *
-        )
-      endif()
-      if(EXISTS ${USD_LIBRARY_DIR}/debug/python/)
-        install(
-          DIRECTORY ${USD_LIBRARY_DIR}/debug/python/
-          DESTINATION ${TARGETDIR_SITE_PACKAGES}
-          CONFIGURATIONS Debug
-          PATTERN "__pycache__" EXCLUDE           # * any cache *
-          PATTERN "*.pyc" EXCLUDE                 # * any cache *
-          PATTERN "*.pyo" EXCLUDE                 # * any cache *
-        )
-      endif()
+      install(
+        DIRECTORY ${LIBDIR}/usd/lib/debug/site-packages/
+        DESTINATION ${TARGETDIR_SITE_PACKAGES}/
+        CONFIGURATIONS Debug
+        PATTERN "__pycache__" EXCLUDE           # * any cache *
+        PATTERN "*.pyc" EXCLUDE                 # * any cache *
+        PATTERN "*.pyo" EXCLUDE                 # * any cache *
+      )
 
       # This will not exist for 3.4 and earlier `./lib` directories
       # to ease the transition, support both 3.4 and 3.5 `./lib` directories.
@@ -1543,6 +1700,28 @@ elseif(WIN32)
       if(EXISTS ${LIBDIR}/materialx/python/Debug/MaterialX)
         install(
           DIRECTORY ${LIBDIR}/materialx/python/Debug/MaterialX
+          DESTINATION ${TARGETDIR_SITE_PACKAGES}/
+          CONFIGURATIONS Debug
+          PATTERN "__pycache__" EXCLUDE           # * any cache *
+          PATTERN "*.pyc" EXCLUDE                 # * any cache *
+          PATTERN "*.pyo" EXCLUDE                 # * any cache *
+        )
+      endif()
+      # OpenEXR python bindings.
+      # Check they exist so building against non `LIBDIR` Python works as expected.
+      if(EXISTS ${LIBDIR}/openexr/python/Release/OpenEXR)
+        install(
+          DIRECTORY ${LIBDIR}/openexr/python/Release/OpenEXR
+          DESTINATION ${TARGETDIR_SITE_PACKAGES}/
+          CONFIGURATIONS Release;RelWithDebInfo;MinSizeRel
+          PATTERN "__pycache__" EXCLUDE           # * any cache *
+          PATTERN "*.pyc" EXCLUDE                 # * any cache *
+          PATTERN "*.pyo" EXCLUDE                 # * any cache *
+        )
+      endif()
+      if(EXISTS ${LIBDIR}/openexr/python/Debug/OpenEXR)
+        install(
+          DIRECTORY ${LIBDIR}/openexr/python/Debug/OpenEXR
           DESTINATION ${TARGETDIR_SITE_PACKAGES}/
           CONFIGURATIONS Debug
           PATTERN "__pycache__" EXCLUDE           # * any cache *
@@ -1702,6 +1881,11 @@ elseif(WIN32)
   )
 
   windows_install_shared_manifest(
+    FILES ${LIBDIR}/ktx/bin/ktx.dll
+    ALL
+  )
+
+  windows_install_shared_manifest(
     FILES
       ${LIBDIR}/openal/lib/OpenAL32.dll
     ALL
@@ -1724,7 +1908,7 @@ elseif(WIN32)
 
 
   if(NOT WITH_PYTHON_MODULE)
-    get_filename_component(PYTHON_EXECUTABLE_NAME_ONLY ${PYTHON_EXECUTABLE} NAME)
+    cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
     # Configure then generate file. Note that this copies the literal generator
     # for the Python executable name. So the file needs to be generated afterwards
     # to get the correct name.
@@ -1758,6 +1942,7 @@ elseif(WIN32)
         ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_debug_gpu_glitchworkaround.cmd
         ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_debug_log.cmd
         ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_factory_startup.cmd
+        ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_factory_startup_opengl.cmd
         ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_factory_startup_vulkan.cmd
         ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_startup_opengl.cmd
         ${CMAKE_SOURCE_DIR}/release/windows/batch/blender_startup_vulkan.cmd
@@ -1814,13 +1999,16 @@ elseif(APPLE)
     MACOSX_BUNDLE_LONG_VERSION_STRING "${_BUNDLE_LONG_VERSION}"
   )
 
-  # Set versioned bundle identifier and display name
+  # The bundle identifier is NEVER versioned (see platform_apple.cmake): it is
+  # part of the code-signing identity the Keychain binds every stored
+  # credential to, so a per-release id re-prompted for each item on every
+  # upgrade. Only the display name carries the version.
   if(DEFINED ENV{MIXAR_VERSION})
     string(REPLACE "." ";" _mixar_ver "$ENV{MIXAR_VERSION}")
     list(GET _mixar_ver 0 _MIXAR_MAJOR)
     list(GET _mixar_ver 1 _MIXAR_MINOR)
     set_target_properties(mixar PROPERTIES
-      MACOSX_BUNDLE_GUI_IDENTIFIER "com.mixar.mixar-${_MIXAR_MAJOR}-${_MIXAR_MINOR}"
+      MACOSX_BUNDLE_GUI_IDENTIFIER "com.mixar.mixar"
       MACOSX_BUNDLE_BUNDLE_NAME "Mixar ${_MIXAR_MAJOR}.${_MIXAR_MINOR}"
     )
   else()
@@ -1916,7 +2104,7 @@ elseif(APPLE)
 
     # Needed for `distutils/pip`.
     # Get the last part of the include dir, will be `python{version}{abiflag}`.
-    get_filename_component(_py_inc_suffix ${PYTHON_INCLUDE_DIR} NAME)
+    cmake_path(GET PYTHON_INCLUDE_DIR FILENAME _py_inc_suffix)
     install(
       FILES ${PYTHON_INCLUDE_DIR}/pyconfig.h
       DESTINATION ${TARGETDIR_VER}/python/include/${_py_inc_suffix}
@@ -1932,7 +2120,7 @@ elseif(APPLE)
   endif()
 
   if(NOT WITH_PYTHON_MODULE AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
-    get_filename_component(PYTHON_EXECUTABLE_NAME_ONLY ${PYTHON_EXECUTABLE} NAME)
+    cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
     configure_file(
       ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
       ${CMAKE_BINARY_DIR}/release/darwin/scripts/blender-system-info.sh
@@ -1979,9 +2167,13 @@ if(WITH_PYTHON_MODULE AND LIBDIR AND NOT WIN32)
       DESTINATION ${TARGETDIR_SITE_PACKAGES}
     )
     if(APPLE)
-      set(_openvdb_filename openvdb.cpython-${PYTHON_VERSION_NO_DOTS}-darwin.so)
+      set(_openvdb_filename
+        openvdb.cpython-${PYTHON_VERSION_NO_DOTS}-darwin.so
+      )
     else()
-      set(_openvdb_filename openvdb.cpython-${PYTHON_VERSION_NO_DOTS}-${CMAKE_SYSTEM_PROCESSOR}-linux-gnu.so)
+      set(_openvdb_filename
+        openvdb.cpython-${PYTHON_VERSION_NO_DOTS}-${CMAKE_SYSTEM_PROCESSOR}-linux-gnu.so
+      )
     endif()
     install(
       FILES ${LIBDIR}/python/lib/python${PYTHON_VERSION}/site-packages/${_openvdb_filename}
@@ -2035,12 +2227,9 @@ unset(TARGETDIR_TEXT)
 
 # Geometry icons.
 get_property(_icon_names GLOBAL PROPERTY ICON_GEOM_NAMES)
-set(_icon_files "")
-foreach(_f ${_icon_names})
-  list(APPEND _icon_files
-    "${CMAKE_SOURCE_DIR}/release/datafiles/icons/${_f}.dat"
-  )
-endforeach()
+set(_icon_files ${_icon_names})
+list(TRANSFORM _icon_files PREPEND "${CMAKE_SOURCE_DIR}/release/datafiles/icons/")
+list(TRANSFORM _icon_files APPEND ".dat")
 install(
   FILES ${_icon_files}
   DESTINATION ${TARGETDIR_VER}/datafiles/icons
@@ -2048,7 +2237,6 @@ install(
 
 unset(_icon_names)
 unset(_icon_files)
-unset(_f)
 
 
 # -----------------------------------------------------------------------------

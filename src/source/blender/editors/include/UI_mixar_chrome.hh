@@ -14,24 +14,19 @@ namespace blender::ui::mixar_chrome {
 inline constexpr MixarDensity density = MixarDensity::Compact;
 
 /** Global menu bar has its own height; editor headers retain their native size. */
-inline constexpr float topbar_height = 36.0f;
+inline constexpr float topbar_height = 40.0f;
 
-/** Zen scene toolbar: 15% shorter bed, with unchanged readable control sizes. */
-inline constexpr float zen_toolbar_height = 54.0f * 0.85f;
-inline constexpr float zen_toolbar_control_height = 34.0f;
-inline constexpr unsigned char toolbar_background[4] = {0, 0, 0, 255};
-inline constexpr unsigned char toolbar_border[4] = {55, 55, 55, 255};
-inline constexpr unsigned char toolbar_primary[4] = {0, 29, 14, 255};
-inline constexpr unsigned char toolbar_primary_border[4] = {0, 51, 28, 255};
-inline constexpr unsigned char toolbar_text[4] = {184, 188, 187, 255};
-inline constexpr unsigned char toolbar_muted[4] = {69, 73, 72, 255};
-inline constexpr unsigned char toolbar_shading_selected[4] = {64, 164, 164, 255};
+/** Both header rows share one height; scene controls have six-pixel vertical insets. */
+inline constexpr float zen_toolbar_height = topbar_height;
+inline constexpr float zen_toolbar_control_height = topbar_height - 12.0f;
 
 /** Widget-font scales for topbar, viewport shading pills and Cinema popup
  * rows. Chrome uses Blender `UI_SCALE_FAC`, not the island artboard unit. */
 inline constexpr float label_scale = 0.95f;
 inline constexpr float caption_scale = 0.90f;
 
+/** Full Zen/Engine track height, centered inside the topbar, px @1x. */
+inline constexpr float slider_height = 28.0f;
 /** Thumb inset inside the Zen/Engine track, px @1x. */
 inline constexpr float slider_thumb_inset = 2.0f;
 /** Inactive Solid/Rendered pill opacity. */
@@ -41,6 +36,22 @@ inline constexpr unsigned char slider_track[4] = {0x1D, 0x1D, 0x1D, 255};
 inline constexpr unsigned char slider_thumb[4] = {0x39, 0x39, 0x39, 255};
 inline constexpr unsigned char slider_thumb_hover[4] = {0x46, 0x46, 0x46, 255};
 inline constexpr unsigned char slider_label[4] = {255, 255, 255, 255};
+
+/** Release-stage tag every Cinema Mode surface shows beside its name: the
+ * Zen/Engine button and the Cinema surface's banner chip. One string and one
+ * label recipe so the two can never disagree again. */
+inline constexpr const char *cinema_stage_tag = "BETA";
+/** The tag is drawn as a small rounded label: upright caps at this fraction of
+ * the mode name's size, a faint fill and a hairline in the text colour.
+ * Geometry in px @1x (multiplied by the host's unit). */
+inline constexpr float cinema_tag_text_scale = 0.68f;
+inline constexpr float cinema_tag_height = 15.0f;
+inline constexpr float cinema_tag_pad_x = 5.0f;
+inline constexpr float cinema_tag_radius = 4.0f;
+/** Mode name -> tag. */
+inline constexpr float cinema_tag_gap = 6.0f;
+inline constexpr float cinema_tag_fill_alpha = 0.14f;
+inline constexpr float cinema_tag_border_alpha = 0.55f;
 
 inline constexpr unsigned char cinema_pill_fill[4] = {0x0E, 0x0E, 0x0E, 255};
 inline constexpr unsigned char cinema_pill_border[4] = {0x3F, 0x3F, 0x3F, 255};

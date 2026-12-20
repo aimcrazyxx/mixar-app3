@@ -17,10 +17,12 @@ from typing import Callable, Optional
 import bpy
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 from mixar.modules.common.job_queue import get_queue
 from mixar.modules.common.job_queue.constants import FEATURE_IMAGEGEN
 from mixar.modules.common.job_queue.core.job import JobState, TERMINAL_STATES
 from mixar.modules.common.job_queue import SyncImageJob
+from mixar.modules.common.job_queue.core.queue_download import pinned_to_job
 
 logger = get_logger(__name__)
 
@@ -41,13 +43,14 @@ class _SceneReconImageGenJob(SyncImageJob):
     def handle_result(self, result_files, on_done, on_error):
         """Download image, add to moodboard, then submit scene recon."""
         if not self._image_urls:
-            on_error("No image URLs in server response")
+            on_error(n_("No image URLs in server response"))
             return True
 
         urls = list(self._image_urls)
         prompt = self._stored_prompt or self.prompt_text
         recon = dict(self._recon_params)
         sidebar_avail = self._sidebar_available
+        job = self
 
         def _bg_download():
             try:
@@ -61,38 +64,46 @@ class _SceneReconImageGenJob(SyncImageJob):
                 img = load_image_from_url(urls[0], f"scene_recon_{timestamp}")
 
                 def _chain():
+                    # Pinned to the tab that queued the image: the image, the
+                    # recon collection and the chained job (stamped at submit
+                    # from the current scene) all belong there, not to the
+                    # tab the window shows when this timer runs.
                     try:
-                        add_image_to_moodboard(img, prompt)
-                        logger.info(
-                            "Generated image added to moodboard: %s", img.name,
-                        )
-                        image_bytes = compress_image_for_upload(img)
-
-                        scene = bpy.context.scene
-                        sidebar_tab = None
-                        if sidebar_avail and hasattr(scene, "mixie_moodboard_sidebar"):
-                            sidebar = scene.mixie_moodboard_sidebar
-                            if hasattr(sidebar, "tab_scene_recon"):
-                                sidebar_tab = sidebar.tab_scene_recon
-                                sidebar_tab.stage_name = "Starting reconstruction..."
-                                sidebar_tab.stage_detail = ""
-
-                        from mixar.modules.moodboard.core.scene_recon_submission import (
-                            submit_recon_job,
-                        )
-
-                        submit_recon_job(
-                            scene, sidebar_tab, image_bytes, **recon,
-                        )
-                        on_done(img.name)
+                        with pinned_to_job(job):
+                            _chain_into_recon()
                     except Exception as e:
                         logger.error("Error chaining scene recon: %s", e)
-                        on_error(f"Error: {e}")
+                        on_error(rpt_("Error: {error}").format(error=e))
                     return None
+
+                def _chain_into_recon():
+                    add_image_to_moodboard(img, prompt)
+                    logger.info(
+                        "Generated image added to moodboard: %s", img.name,
+                    )
+                    image_bytes = compress_image_for_upload(img)
+
+                    scene = bpy.context.scene
+                    sidebar_tab = None
+                    if sidebar_avail and hasattr(scene, "mixie_moodboard_sidebar"):
+                        sidebar = scene.mixie_moodboard_sidebar
+                        if hasattr(sidebar, "tab_scene_recon"):
+                            sidebar_tab = sidebar.tab_scene_recon
+                            sidebar_tab.stage_name = n_("Starting reconstruction...")
+                            sidebar_tab.stage_detail = ""
+
+                    from mixar.modules.moodboard.core.scene_recon_submission import (
+                        submit_recon_job,
+                    )
+
+                    submit_recon_job(
+                        scene, sidebar_tab, image_bytes, **recon,
+                    )
+                    on_done(img.name)
 
                 bpy.app.timers.register(_chain, first_interval=0.0)
             except Exception as e:
-                err = f"Failed to download generated image: {e}"
+                err = rpt_("Failed to download generated image: {error}").format(error=e)
                 logger.error("[SceneRecon] %s", err)
 
                 def _fail():
@@ -148,7 +159,7 @@ def enqueue_imagegen_for_recon(
         job_type="image_gen",
         model="pro",
         payload=payload,
-        fail_message="Image generation failed",
+        fail_message=n_("Image generation failed"),
         name_prefix="imagegen",
         prompt_text=effective_prompt,
         _stored_prompt=effective_prompt,
@@ -188,7 +199,7 @@ def _watch_for_failure(
                 continue
             if j.state == JobState.FAILED:
                 q.remove_listener(_listener)
-                on_error(j.error or "Image generation failed")
+                on_error(j.error or n_("Image generation failed"))
             elif j.state in TERMINAL_STATES:
                 q.remove_listener(_listener)
             return

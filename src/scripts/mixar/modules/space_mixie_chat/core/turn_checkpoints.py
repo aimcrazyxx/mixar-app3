@@ -57,11 +57,13 @@ composer refuses to send while they are in flight
 mixar-backend.
 """
 
+import contextlib
 import os
 import time
 import uuid
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import iface_, rpt_
 
 from ..constants import DEV_MODE, SessionState
 from . import checkpoint_backend, checkpoint_budget, checkpoint_store  # noqa: F401 — tests patch through them
@@ -95,6 +97,31 @@ MAX_SESSIONS = 40          # newest session dirs kept, whatever their age
 _LABEL_LIMIT = 80
 
 _restoring = False
+
+
+def _keep_bubble_windows():
+    """The island and pill stay open across the snapshot copy (see
+    ``bubble_lifecycle.keep_windows_for_snapshot``)."""
+    try:
+        from mixar.modules.agent_bubble.core.bubble_lifecycle import keep_windows_for_snapshot
+        return keep_windows_for_snapshot()
+    except Exception:  # noqa: BLE001 — the bubble module is optional here
+        return contextlib.nullcontext()
+
+
+def _save_snapshot(tmp: str) -> None:
+    """``save_as_mainfile`` copy without the file thumbnail: the AUTO preview
+    renders the scene camera through EEVEE, which on a production scene costs
+    seconds for a preview nobody browses (measured 7 s of a 7.5 s save). A
+    binary without the Mixar ``thumbnail`` property saves the ordinary way."""
+    import bpy
+
+    kwargs = dict(filepath=tmp, copy=True, compress=True, relative_remap=False)
+    with _keep_bubble_windows():
+        try:
+            bpy.ops.wm.save_as_mainfile(thumbnail=False, **kwargs)
+        except TypeError:
+            bpy.ops.wm.save_as_mainfile(**kwargs)
 
 
 def _prune(session_id: str, items: list, protect_id: str = "") -> list:
@@ -170,8 +197,8 @@ def capture(scene, label: str, *, kind: str = "turn", session_id: str = "", prot
         tmp = os.path.join(directory, f"{checkpoint_id}.tmp.mixar")
         # relative_remap=False: the snapshot keeps paths relative to the
         # project's own folder, which is where a restore re-titles it. The
-        # Agent Bubble's save_pre purge closes the island for this save like
-        # any other; it is re-shown after the save.
+        # island and pill stay open for this save (no save_pre purge) and no
+        # thumbnail is rendered, so the Send is not held for seconds.
         # A document with Automatically Pack Resources on packs every image
         # during this save, and each image whose file is missing on disk
         # ("Unable to pack file ... not found", e.g. an FBX whose textures
@@ -179,8 +206,7 @@ def capture(scene, label: str, *, kind: str = "turn", session_id: str = "", prot
         # RuntimeError after the file was still written. The snapshot on
         # disk is the truth: keep it, only give up when nothing was saved.
         try:
-            bpy.ops.wm.save_as_mainfile(filepath=tmp, copy=True, compress=True,
-                                        relative_remap=False)
+            _save_snapshot(tmp)
         except RuntimeError as e:
             if not os.path.isfile(tmp):
                 raise
@@ -234,6 +260,12 @@ def capture(scene, label: str, *, kind: str = "turn", session_id: str = "", prot
         _write_index(session_id, _prune(session_id, items, protect_id))
         _prune_sessions_once_per_day(session_id)
         logger.info(f"Turn checkpoint {checkpoint_id} written ({size} bytes, turn {record['turn_index']})")
+        try:
+            # Crash safety: this file is also a restorable state, at no cost.
+            from mixar.modules.session_recovery.runtime import note_snapshot
+            note_snapshot(os.path.join(directory, filename), record["original_path"])
+        except Exception:  # noqa: BLE001
+            pass
         return record
     except Exception as e:  # noqa: BLE001 — never block the message
         logger.warning(f"Turn checkpoint skipped: {e}", exc_info=True)
@@ -265,11 +297,15 @@ def can_restore(scene):
     from .session import get_session_manager
     session = get_session_manager()
     if rewind_in_flight():
-        return False, "Restoring a checkpoint…"
+        return False, rpt_("Restoring a checkpoint…")
     if session.get_state(scene) != SessionState.IDLE:
-        return False, "Wait for the agent to finish"
+        return False, rpt_("Wait for the agent to finish")
     if session.run_open(scene):
-        return False, "The agent is still building"
+        return False, rpt_("The agent is still building")
+    if session.has_active_session():
+        # The snapshot replaces EVERY scene; another tab's live run would be
+        # overwritten mid-build.
+        return False, rpt_("Another tab's agent is still running")
     return True, ""
 
 
@@ -287,12 +323,12 @@ def _keep_leaving_state(scene, session_id: str, line: dict, target_id: str = "")
         # done since the scene was put back on it.
         if line["tip"] is not None and not changed:
             return "", None, ""
-        record = capture(scene, f"after turn {line['max_turn']}", kind="tip",
+        record = capture(scene, iface_("after turn {turn}").format(turn=line['max_turn']), kind="tip",
                          session_id=session_id, protect_id=target_id)
     else:
         if not changed:
             return "", None, ""
-        record = capture(scene, f"your edits after turn {position}", kind="safety",
+        record = capture(scene, iface_("your edits after turn {turn}").format(turn=position), kind="safety",
                          session_id=session_id, protect_id=target_id)
     if record is None:
         return "failed", None, ""
@@ -311,16 +347,21 @@ def _drop_record(session_id: str, record: dict) -> None:
         logger.debug(f"Turn checkpoint: could not drop {record.get('id')}: {e}")
 
 
-def _close_bubble_windows() -> None:
-    """A file read must never find a live Agent Bubble window (their regions
-    are freed from the outgoing Main and the motion region free crashes).
-    Every save closes them through ``save_pre``, but a jump that has nothing
-    to keep saves nothing first, so close them here regardless."""
+def _prepare_read_window():
+    """The checkpoint read's window: bubbles purged and verified gone first
+    (a live bubble window during the read crashes). ``(window, "")``, or
+    ``(None, reason)`` when the jump must be refused."""
+    from mixar.modules.agent_bubble.core.bubble_windows import (
+        FileReadContextError, prepare_file_read_window,
+    )
     try:
-        from mixar.modules.agent_bubble.core.bubble_lifecycle import close_restored_agent_bubble_windows
-        close_restored_agent_bubble_windows()
+        return prepare_file_read_window(), ""
+    except FileReadContextError as e:
+        logger.warning(f"Turn checkpoint: read refused, {e.reason}")
+        return None, e.reason
     except Exception as e:  # noqa: BLE001
-        logger.debug(f"Turn checkpoint: bubble purge before the read skipped: {e}")
+        logger.warning(f"Turn checkpoint: bubble purge before the read failed: {e}")
+        return None, "purge_failed"
 
 
 def restore(scene, checkpoint_id: str):
@@ -332,7 +373,7 @@ def restore(scene, checkpoint_id: str):
     session_id = checkpoint_session_id(scene)
     record = get_checkpoint(session_id, checkpoint_id)
     if record is None:
-        return False, "Checkpoint not found"
+        return False, rpt_("Checkpoint not found")
     allowed, reason = can_restore(scene)
     if not allowed:
         return False, reason
@@ -342,22 +383,27 @@ def restore(scene, checkpoint_id: str):
     target = _state_after(line, last) if verb == "reapply" else record
     if target is None or not os.path.isfile(_file_path(target)):
         if verb == "reapply":
-            return False, f"The scene after turn {last} is no longer stored"
-        return False, "Checkpoint file is missing"
+            return False, rpt_("The scene after turn {turn} is no longer stored").format(turn=last)
+        return False, rpt_("Checkpoint file is missing")
 
     kept, kept_record, mark_request_id = _keep_leaving_state(scene, session_id, line, target["id"])
     if kept == "failed":
-        return False, "Could not keep the current state, so nothing was changed"
+        return False, rpt_("Could not keep the current state, so nothing was changed")
     if not os.path.isfile(_file_path(target)):
         # Never expected (the keep-capture protects the target from its own
         # prune), but a read of a missing file must not be attempted.
         if kept_record is not None:
             _drop_record(session_id, kept_record)
-        return False, "Checkpoint file is missing"
+        return False, rpt_("Checkpoint file is missing")
 
     original_path = bpy.data.filepath or target.get("original_path") or ""
-    window = _main_window()
-    _close_bubble_windows()
+    window, refused = _prepare_read_window()
+    if window is None:
+        if kept_record is not None:
+            _drop_record(session_id, kept_record)
+        if refused == "bubble_open":
+            return False, rpt_("Close the Agent island, then restore the checkpoint again")
+        return False, rpt_("Could not read the checkpoint")
     _restoring = True
     read_ok = False
     try:
@@ -373,7 +419,7 @@ def restore(scene, checkpoint_id: str):
         # holds nothing the timeline needs (and its bookmark was never sent).
         if kept_record is not None:
             _drop_record(session_id, kept_record)
-        return False, "Could not read the checkpoint"
+        return False, rpt_("Could not read the checkpoint")
 
     # The read left the document untitled. Give a titled project its own path
     # back IN MEMORY and mark it modified; nothing is written. Saving the
@@ -391,7 +437,7 @@ def restore(scene, checkpoint_id: str):
     _after_load(restored_scene, target, mark_request_id)
     message = _jump_message(verb, first, last)
     if kept == "safety":
-        message += ". Your edits since are kept as a safety copy"
+        message = rpt_("{message}. Your edits since are kept as a safety copy").format(message=message)
     return True, message
 
 
@@ -408,10 +454,10 @@ def restore_deferred(scene_name: str, checkpoint_id: str) -> None:
             scene = bpy.data.scenes.get(scene_name) or _session_scene("")
             ok, message = restore(scene, checkpoint_id)
             if not ok:
-                _notify(scene_name, f"Checkpoint not restored: {message}")
+                _notify(scene_name, rpt_("Checkpoint not restored: {reason}").format(reason=message))
         except Exception as e:  # noqa: BLE001
             logger.error(f"Deferred checkpoint restore failed: {e}", exc_info=True)
-            _notify(scene_name, "Checkpoint not restored: unexpected error")
+            _notify(scene_name, rpt_("Checkpoint not restored: unexpected error"))
         return None
 
     bpy.app.timers.register(_run, first_interval=0.05)
@@ -463,5 +509,6 @@ def _after_load(scene, record: dict, mark_request_id: str) -> None:
     if record.get("request_id"):
         calls.append(("checkpoint.rewind", {"session_id": session_id, "request_id": record["request_id"]}))
     else:
-        _notify(scene.name, "Scene restored. This checkpoint has no conversation bookmark, so the chat memory was not rewound.")
+        _notify(scene.name, rpt_("Scene restored. This checkpoint has no conversation bookmark, "
+                                 "so the chat memory was not rewound."))
     _send_backend(session_id, calls)

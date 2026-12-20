@@ -37,24 +37,26 @@
 #include "GHOST_Types.hh"
 
 #include "BLI_enum_flags.hh"
-#include "BLI_fileops.h"
-#include "BLI_listbase.h"
-#include "BLI_math_vector.h"
+#include "BLI_fileops.hh"
+#include "BLI_listbase.hh"
+#include "BLI_math_vector_c.hh"
 #include "BLI_path_utils.hh"
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_string_utf8.h"
-#include "BLI_system.h"
-#include "BLI_time.h"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_string_utf8.hh"
+#include "BLI_system.hh"
+#include "BLI_time.hh"
 
 #include "BLT_translation.hh"
 
+#include "BKE_autoexec.hh"
 #include "BKE_blender_version.h"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_icons.hh"
 #include "BKE_layer.hh"
 #include "BKE_main.hh"
+#include "BKE_recents.hh"
 #include "BKE_report.hh"
 #include "BKE_screen.hh"
 #include "BKE_wm_runtime.hh"
@@ -66,7 +68,9 @@
 #include "RNA_enum_types.hh"
 
 #include "WM_api.hh"
+#include "WM_stall_monitor.hh"
 #include "WM_keymap.hh"
+#include "WM_mixar.hh"
 #include "WM_types.hh"
 #include "wm.hh"
 #include "wm_draw.hh"
@@ -108,7 +112,7 @@
 
 /* For assert. */
 #ifndef NDEBUG
-#  include "BLI_threads.h"
+#  include "BLI_threads.hh"
 #endif
 
 namespace blender {
@@ -252,7 +256,7 @@ extern "C" void Mixar_WindowPrepareForClose(void *window_handle);
 
 static void wm_ghostwindow_destroy(wmWindowManager *wm, wmWindow *win)
 {
-  if (UNLIKELY(!win->runtime->ghostwin)) {
+  if (!win->runtime->ghostwin) [[unlikely]] {
     return;
   }
 
@@ -445,38 +449,6 @@ wmWindow *wm_window_copy_test(bContext *C,
 static void wm_close_agent_bubble_windows(bContext *C,
                                            wmWindowManager *wm,
                                            wmWindow *skip_win);
-static bool wm_window_contains_agent_bubble_space(const wmWindow *win);
-
-/**
- * The window the quit flow (confirmation popup, delayed-exit handler) should
- * run in. Never an Agent Bubble overlay window: the save-confirmation popup
- * is unusable in the small frameless overlay, and quitting destroys bubble
- * windows (`wm_close_agent_bubble_windows`, the save_pre purge), which would
- * tear down the window hosting the quit dialog and abort the quit.
- */
-static wmWindow *wm_quit_target_window(wmWindowManager *wm, wmWindow *win)
-{
-  if (win == nullptr || !wm_window_contains_agent_bubble_space(win)) {
-    return win;
-  }
-  /* Prefer the bubble's top-level parent (the viewport it overlays). */
-  wmWindow *win_main = win->parent;
-  while (win_main && win_main->parent) {
-    win_main = win_main->parent;
-  }
-  if (win_main && !wm_window_contains_agent_bubble_space(win_main)) {
-    return win_main;
-  }
-  for (wmWindow &iter_win_iter : wm->windows) {
-    wmWindow *iter_win = &iter_win_iter;
-    if (iter_win->parent == nullptr && !WM_window_is_temp_screen(iter_win) &&
-        !wm_window_contains_agent_bubble_space(iter_win))
-    {
-      return iter_win;
-    }
-  }
-  return win;
-}
 
 static void wm_save_file_on_quit_dialog_callback(bContext *C, void * /*user_data*/)
 {
@@ -502,8 +474,12 @@ void wm_quit_with_optional_confirmation_prompt(bContext *C, wmWindow *win)
 
   /* Quitting from the Dock / Cmd+Q while the Agent Bubble is the active
    * window routes the quit request to the bubble — redirect to a main
-   * window so the quit flow survives the bubble windows being closed. */
-  win = wm_quit_target_window(wm, win);
+   * window, the same host every dock-hiding dialog uses. Never an Agent
+   * Bubble overlay window: the save-confirmation popup is unusable in the
+   * small frameless overlay, and quitting destroys bubble windows
+   * (`wm_close_agent_bubble_windows`, the save_pre purge), which would tear
+   * down the window hosting the quit dialog and abort the quit. */
+  win = Mixar_modal_dialog_host_window(wm, win);
 
   /* The popup will be displayed in the context window which may not be set
    * here (this function gets called outside of normal event handling loop). */
@@ -539,45 +515,6 @@ void wm_quit_with_optional_confirmation_prompt(bContext *C, wmWindow *win)
 /** \name Window Close
  * \{ */
 
-static rctf *stored_window_bounds(eSpace_Type space_type)
-{
-  if (space_type == SPACE_IMAGE) {
-    return &U.stored_bounds.image;
-  }
-  if (space_type == SPACE_USERPREF) {
-    return &U.stored_bounds.userpref;
-  }
-  if (space_type == SPACE_GRAPH) {
-    return &U.stored_bounds.graph;
-  }
-  if (space_type == SPACE_INFO) {
-    return &U.stored_bounds.info;
-  }
-  if (space_type == SPACE_OUTLINER) {
-    return &U.stored_bounds.outliner;
-  }
-  if (space_type == SPACE_FILE) {
-    return &U.stored_bounds.file;
-  }
-
-  return nullptr;
-}
-
-static bool wm_window_contains_agent_bubble_space(const wmWindow *win)
-{
-  bScreen *screen = WM_window_get_active_screen(win);
-  if (screen == nullptr) {
-    return false;
-  }
-  for (ScrArea &area_iter : screen->areabase) {
-    ScrArea *area = &area_iter;
-    if (area->spacetype == SPACE_AGENT_BUBBLE) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Close every Agent Bubble window except \a skip_win.
  *
@@ -610,7 +547,7 @@ static void wm_close_agent_bubble_windows(bContext *C,
     closed_one = false;
     for (wmWindow &iter_win_iter : wm->windows) {
       wmWindow *iter_win = &iter_win_iter;
-      if (iter_win == skip_win || !wm_window_contains_agent_bubble_space(iter_win)) {
+      if (iter_win == skip_win || !Mixar_window_has_agent_bubble(iter_win)) {
         continue;
       }
       wm_window_close(C, wm, iter_win);
@@ -639,12 +576,12 @@ static bool wm_window_is_last_main_window(wmWindowManager *wm, wmWindow *win)
     return false;
   }
   wmWindow *win_other;
-  for (win_other = static_cast<wmWindow *>(wm->windows.first); win_other;
+  for (win_other = wm->windows.first_as<wmWindow>(); win_other;
        win_other = win_other->next)
   {
     /* Mixar: bubble/pill overlay windows never count as remaining main windows. */
     if (win_other != win && win_other->parent == nullptr && !WM_window_is_temp_screen(win_other) &&
-        !wm_window_contains_agent_bubble_space(win_other))
+        !Mixar_window_has_agent_bubble(win_other))
     {
       return false;
     }
@@ -667,22 +604,19 @@ void wm_window_close_request(bContext *C, wmWindowManager *wm, wmWindow *win)
   {
     bScreen *screen = WM_window_get_active_screen(win);
     if (screen && screen->temp && BLI_listbase_is_single(&screen->areabase)) {
-      const ScrArea *area = static_cast<const ScrArea *>(screen->areabase.first);
-      rctf *stored_bounds = stored_window_bounds(eSpace_Type(area->spacetype));
-
-      if (stored_bounds) {
+      if (!win->runtime->recents_storage_key.empty()) {
         /* Get DPI and scale from parent window, if there is one. */
         WM_window_dpi_set_userdef(win->parent ? win->parent : win);
 
         GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
         const float fac = ghost_window->getNativePixelSize() / UI_SCALE_FAC;
 
-        stored_bounds->xmin = float(win->posx) * fac;
-        stored_bounds->xmax = stored_bounds->xmin + float(win->sizex) * fac;
-        stored_bounds->ymin = float(win->posy) * fac;
-        stored_bounds->ymax = stored_bounds->ymin + float(win->sizey) * fac;
-        /* Tag user preferences as dirty. */
-        U.runtime.is_dirty = true;
+        std::vector<float> bounds = {float(win->posx) * fac,
+                                     float(win->posx) * fac + float(win->sizex) * fac,
+                                     float(win->posy) * fac,
+                                     float(win->posy) * fac + float(win->sizey) * fac};
+
+        recents::Section("temp.window.dimensions").set(win->runtime->recents_storage_key, bounds);
       }
     }
   }
@@ -732,7 +666,7 @@ void wm_window_close(bContext *C, wmWindowManager *wm, wmWindow *win)
    * `bpy.ops.wm.window_close()`, and the recursive child-window close
    * above) funnels through, so checking here — rather than in each
    * caller — is what actually guarantees the cache can never go stale. */
-  const bool was_agent_bubble_win = wm_window_contains_agent_bubble_space(win);
+  const bool was_agent_bubble_win = Mixar_window_has_agent_bubble(win);
 
   wm_window_free(C, wm, win);
 
@@ -746,7 +680,7 @@ void wm_window_close(bContext *C, wmWindowManager *wm, wmWindow *win)
      * minimised/expanded/pad flags and its Cinema seat, and vice versa). */
     bool bubble_remains = false;
     for (wmWindow &other : wm->windows) {
-      if (wm_window_contains_agent_bubble_space(&other)) {
+      if (Mixar_window_has_agent_bubble(&other)) {
         bubble_remains = true;
         break;
       }
@@ -770,6 +704,15 @@ void wm_window_close(bContext *C, wmWindowManager *wm, wmWindow *win)
   WM_main_add_notifier(NC_WINDOW | NA_REMOVED, nullptr);
 }
 
+/** If a project is active, append its name to `win_title`. */
+static void wm_window_title_project_append(fmt::memory_buffer &win_title)
+{
+  if (const bke::BlenderProject *project = BKE_blender_project_get(G_MAIN)) {
+    win_title.append(StringRef(" - "));
+    win_title.append(project->get_name());
+  }
+}
+
 /**
  * Construct the title text for `win`.
  * The window may *not* have been created, any calls depending on `win->runtime->ghostwin` are
@@ -777,22 +720,31 @@ void wm_window_close(bContext *C, wmWindowManager *wm, wmWindow *win)
  *
  * \param window_filepath_fn: When non `nullopt` the title text does not need to contain
  * the file-path (typically based on #WM_CAPABILITY_WINDOW_PATH).
+ * \param win_title: The title text is appended, the inline buffer avoids allocating in practice.
+ * The text is *not* null terminated, callers that need a C string must terminate it.
  */
-static std::string wm_window_title_text(
-    wmWindowManager *wm,
-    wmWindow *win,
-    std::optional<FunctionRef<void(const char *)>> window_filepath_fn)
+static void wm_window_title_text(wmWindowManager *wm,
+                                 wmWindow *win,
+                                 std::optional<FunctionRef<void(const char *)>> window_filepath_fn,
+                                 fmt::memory_buffer &win_title)
 {
   if (win->parent || WM_window_is_temp_screen(win)) {
     /* Not a main window. */
     bScreen *screen = WM_window_get_active_screen(win);
     const bool is_single = screen && BLI_listbase_is_single(&screen->areabase);
-    ScrArea *area = (screen) ? static_cast<ScrArea *>(screen->areabase.first) : nullptr;
-
+    ScrArea *area = (screen) ? screen->areabase.first() : nullptr;
     if (is_single && area && area->spacetype != SPACE_EMPTY) {
-      return IFACE_(ED_area_name(area).c_str());
+      win_title.append(StringRef(IFACE_(ED_area_name(area).c_str())));
+
+      /* Append the project name to the Project Settings editor. */
+      if (area->spacetype == SPACE_PROJECT) {
+        wm_window_title_project_append(win_title);
+      }
     }
-    return "Mixar";
+    else {
+      win_title.append(StringRef("Mixar"));
+    }
+    return;
   }
 
   /* This path may contain invalid UTF8 byte sequences on UNIX systems,
@@ -821,27 +773,29 @@ static std::string wm_window_title_text(
   const bool include_filepath = has_filepath && (filepath != filename) && !native_filepath_display;
 
   /* File saved state. */
-  std::string win_title = wm->file_saved ? "" : "* ";
+  if (!wm->file_saved) {
+    win_title.append(StringRef("* "));
+  }
 
   /* File name. Show the file extension if the full file path is not included in the title. */
   if (include_filepath) {
-    const size_t filename_no_ext_len = BLI_path_extension_or_end(filename) - filename;
-    win_title.append(filename, filename_no_ext_len);
+    const char *filename_no_ext_end = BLI_path_extension_or_end(filename);
+    win_title.append(filename, filename_no_ext_end);
   }
   else if (has_filepath) {
-    win_title.append(filename);
+    win_title.append(StringRef(filename));
   }
   /* New / Unsaved file default title. Shows "Untitled" on macOS following the Apple HIGs. */
   else {
 #ifdef __APPLE__
-    win_title.append(IFACE_("Untitled"));
+    win_title.append(StringRef(IFACE_("Untitled")));
 #else
-    win_title.append(IFACE_("(Unsaved)"));
+    win_title.append(StringRef(IFACE_("(Unsaved)")));
 #endif
   }
 
   if (G_MAIN->recovered) {
-    win_title.append(IFACE_(" (Recovered)"));
+    win_title.append(StringRef(IFACE_(" (Recovered)")));
   }
 
   if (include_filepath) {
@@ -864,20 +818,26 @@ static std::string wm_window_title_text(
         }
         if ((home_dir_len > 0) && BLI_path_ncmp(home_dir, filepath_as_bytes, home_dir_len) == 0) {
           if (filepath_as_bytes[home_dir_len] == SEP) {
-            win_title.append(fmt::format(" [~{}]", filepath + home_dir_len));
+            win_title.append(StringRef(" [~"));
+            win_title.append(StringRef(filepath + home_dir_len));
+            win_title.push_back(']');
             add_filepath = false;
           }
         }
       }
     }
     if (add_filepath) {
-      win_title.append(fmt::format(" [{}]", filepath));
+      win_title.append(StringRef(" ["));
+      win_title.append(StringRef(filepath));
+      win_title.push_back(']');
     }
   }
 
-  win_title.append(fmt::format(" - Mixar {}", BKE_blender_version_string()));
+  /* If a project is active, display its name. */
+  wm_window_title_project_append(win_title);
 
-  return win_title;
+  win_title.append(StringRef(" — Mixar "));
+  win_title.append(StringRef(BKE_blender_version_string()));
 }
 
 static void wm_window_title_state_refresh(wmWindowManager *wm, wmWindow *win)
@@ -912,8 +872,10 @@ void WM_window_title_refresh(wmWindowManager *wm, wmWindow *win)
                                   ghost_window->setPath(filepath);
                                 }) :
                                 std::nullopt;
-  std::string win_title = wm_window_title_text(wm, win, window_filepath_fn);
-  ghost_window->setTitle(win_title.c_str());
+  fmt::memory_buffer win_title;
+  wm_window_title_text(wm, win, window_filepath_fn, win_title);
+  win_title.push_back('\0');
+  ghost_window->setTitle(win_title.data());
   wm_window_title_state_refresh(wm, win);
 }
 
@@ -1015,26 +977,32 @@ void WM_window_decoration_style_flags_set(const wmWindow *win,
       static_cast<GHOST_TWindowDecorationStyleFlags>(ghost_style_flags));
 }
 
-static void wm_window_decoration_style_set_from_theme(const wmWindow *win, const bScreen *screen)
+void wm_window_titlebar_theme_context_set(const wmWindow *win, const bScreen *screen)
 {
-  /* Set the decoration style settings from the current theme colors.
-   * NOTE: screen may be null. In which case, only the window is used as a theme provider. */
-  GHOST_WindowDecorationStyleSettings decoration_settings = {};
+  /* NOTE: screen may be null. In which case, only the window is used as a theme provider. */
 
-  /* Colored TitleBar Decoration. */
   /* For main windows, use the top-bar color. */
   if (WM_window_is_main_top_level(win)) {
     ui::theme::theme_set(SPACE_TOPBAR, RGN_TYPE_HEADER);
   }
   /* For single editor floating windows, use the editor header color. */
   else if (screen && BLI_listbase_is_single(&screen->areabase)) {
-    const ScrArea *main_area = static_cast<ScrArea *>(screen->areabase.first);
+    const ScrArea *main_area = screen->areabase.first();
     ui::theme::theme_set(main_area->spacetype, RGN_TYPE_HEADER);
   }
   /* For floating window with multiple editors/areas, use the default space color. */
   else {
     ui::theme::theme_set(0, RGN_TYPE_WINDOW);
   }
+}
+
+static void wm_window_decoration_style_set_from_theme(const wmWindow *win, const bScreen *screen)
+{
+  /* Set the decoration style settings from the current theme colors. */
+  GHOST_WindowDecorationStyleSettings decoration_settings = {};
+
+  /* Colored TitleBar Decoration. */
+  wm_window_titlebar_theme_context_set(win, screen);
 
   float titlebar_bg_color[3];
   ui::theme::get_color_3fv(TH_BACK, titlebar_bg_color);
@@ -1050,7 +1018,7 @@ void WM_window_decoration_style_apply(const wmWindow *win, const bScreen *screen
   /* These chromeless windows own their native material. On Cocoa, applying
    * the title-bar theme also replaces the clear NSWindow background with an
    * opaque colour, hiding the glass after activation or a theme refresh. */
-  if (wm_window_contains_agent_bubble_space(win)) {
+  if (Mixar_window_has_agent_bubble(win)) {
     return;
   }
   wm_window_decoration_style_set_from_theme(win, screen);
@@ -1182,6 +1150,133 @@ static void wm_window_ensure_eventstate(wmWindow *win)
 
 static bool wm_window_update_size_position(wmWindow *win);
 
+/* Mixar's Linux bubble supplies its own chrome. Keep native backend details in GHOST. */
+#ifdef __linux__
+extern "C" void Mixar_GHOST_RequestNextWindowCustomDecoration(void);
+extern "C" void Mixar_GHOST_ClearNextWindowCustomDecoration(void);
+#endif
+extern "C" void Mixar_WindowSetCustomDecoration(void *window_handle, int width, int height, float radius)
+{
+  if (window_handle) {
+    static_cast<GHOST_IWindow *>(window_handle)->setCustomDecoration(width, height, radius);
+  }
+}
+
+extern "C" bool Mixar_WindowBeginNativeDrag(void *window_handle)
+{
+  return window_handle &&
+         static_cast<GHOST_IWindow *>(window_handle)->beginWindowDrag() == GHOST_kSuccess;
+}
+
+extern "C" bool Mixar_WindowUpdateNativeDrag(void *window_handle)
+{
+  return window_handle &&
+         static_cast<GHOST_IWindow *>(window_handle)->updateWindowDrag() == GHOST_kSuccess;
+}
+
+extern "C" bool Mixar_WindowEndNativeDrag(void *window_handle)
+{
+  return window_handle &&
+         static_cast<GHOST_IWindow *>(window_handle)->endWindowDrag() == GHOST_kSuccess;
+}
+
+#ifdef __linux__
+static void mixar_pump_native_window_drags(wmWindowManager *wm)
+{
+  if (wm == nullptr) {
+    return;
+  }
+  /* XTest/xdotool XI2 motion often never becomes MOUSEMOVE after begin
+   * ungrabs the implicit button grab. The idle loop still runs every
+   * few milliseconds; XQueryPointer follows the server pointer. */
+  for (wmWindow &win : wm->windows) {
+    if (win.runtime && win.runtime->ghostwin) {
+      Mixar_WindowUpdateNativeDrag(win.runtime->ghostwin);
+    }
+  }
+}
+#endif
+
+extern "C" bool Mixar_WindowSetNativeSize(void *window_handle, int width, int height)
+{
+  return window_handle &&
+         static_cast<GHOST_IWindow *>(window_handle)->setClientSize(width, height) == GHOST_kSuccess;
+}
+
+#ifdef __linux__
+extern "C" void Mixar_WindowMakeKey(void *window_handle)
+{
+  if (window_handle) {
+    static_cast<GHOST_IWindow *>(window_handle)->setOrder(GHOST_kWindowOrderTop);
+  }
+}
+
+extern "C" bool Mixar_WindowBeginNativeResize(void *window_handle, int edges)
+{
+  return window_handle &&
+         static_cast<GHOST_IWindow *>(window_handle)->beginWindowResize(edges) == GHOST_kSuccess;
+}
+
+extern "C" void Mixar_WindowSetResizeCursor(void *window_handle, int edges)
+{
+  if (!window_handle) {
+    return;
+  }
+  GHOST_TStandardCursor cursor;
+  switch (edges) {
+    case 1: case 2: cursor = GHOST_kStandardCursorUpDown; break;
+    case 4: case 8: cursor = GHOST_kStandardCursorLeftRight; break;
+    case 5: cursor = GHOST_kStandardCursorTopLeftCorner; break;
+    case 9: cursor = GHOST_kStandardCursorTopRightCorner; break;
+    case 6: cursor = GHOST_kStandardCursorBottomLeftCorner; break;
+    case 10: cursor = GHOST_kStandardCursorBottomRightCorner; break;
+    default: return;
+  }
+  static_cast<GHOST_IWindow *>(window_handle)->setCursorShape(cursor);
+}
+
+extern "C" bool Mixar_WindowGetContentSize(void *window_handle, int *width, int *height)
+{
+  if (!window_handle) {
+    return false;
+  }
+  auto *window = static_cast<GHOST_IWindow *>(window_handle);
+  GHOST_Rect bounds;
+  window->getClientBounds(bounds);
+  *width = bounds.getWidth();
+  *height = bounds.getHeight();
+  return true;
+}
+
+extern "C" void Mixar_WindowGetContentPixelSize(void *window_handle, int *width, int *height)
+{
+  if (Mixar_WindowGetContentSize(window_handle, width, height)) {
+    const float scale = static_cast<GHOST_IWindow *>(window_handle)->getNativePixelSize();
+    *width = int(*width * scale);
+    *height = int(*height * scale);
+  }
+}
+
+extern "C" void Mixar_WindowForceSize(void *window_handle, int width, int height)
+{
+  Mixar_WindowSetNativeSize(window_handle, width, height);
+}
+
+extern "C" void Mixar_WindowSetMinContentSize(void *window_handle, int width, int height)
+{
+  if (window_handle) {
+    auto *window = static_cast<GHOST_IWindow *>(window_handle);
+    window->setClientMinimumSize(width, height);
+  }
+}
+#endif
+
+extern "C" bool Mixar_WindowSupportsTransparency(void *window_handle)
+{
+  return window_handle &&
+         static_cast<GHOST_IWindow *>(window_handle)->supportsTransparentRendering();
+}
+
 /* Belongs to below. */
 static void wm_window_ghostwindow_add(wmWindowManager *wm,
                                       const char *title,
@@ -1197,8 +1292,33 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
   if (G.debug & G_DEBUG_GPU) {
     gpu_settings.flags |= GHOST_gpuDebugContext;
   }
+  if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
+    gpu_settings.flags |= GHOST_gpuNoHWRaytracing;
+  }
 
   GPUBackendType gpu_backend = GPU_backend_type_selection_get();
+#ifdef __linux__
+  {
+    const bScreen *screen = WM_window_get_active_screen(win);
+    if (screen && win->parent) {
+      for (const ScrArea &area : screen->areabase) {
+        if (area.spacetype == SPACE_AGENT_BUBBLE) {
+          /* Motif decorations=0 must be on the X11 window before map.
+           * xfwm4 frames a DIALOG at first map and later ignores Motif
+           * decoration changes once the rounded bounding shape exists. */
+          Mixar_GHOST_RequestNextWindowCustomDecoration();
+          /* Both OpenGL and Vulkan composite the captured X11 host behind
+           * the island's RGBA UI. Without the request Vulkan uses opaque beds
+           * and never becomes a consumer of the host frost. */
+          if (gpu_backend == GPU_BACKEND_OPENGL || STREQ(WM_ghost_backend(), "X11")) {
+            gpu_settings.flags |= GHOST_gpuTransparent;
+          }
+          break;
+        }
+      }
+    }
+  }
+#endif
   gpu_settings.context_type = wm_ghost_drawing_context_type(gpu_backend);
   gpu_settings.preferred_device = GPU_backend_preferred_device_get();
   if (GPU_backend_vsync_is_overridden()) {
@@ -1231,9 +1351,12 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
       false,
       is_dialog,
       static_cast<GHOST_IWindow *>((win->parent) ? win->parent->runtime->ghostwin : nullptr));
+#ifdef __linux__
+  Mixar_GHOST_ClearNextWindowCustomDecoration();
+#endif
 
   if (ghost_window) {
-    win->runtime->gpuctx = GPU_context_create(ghost_window, nullptr);
+    win->runtime->gpuctx = GPU_context_create(ghost_window, ghost_window->getDrawingContext());
     GPU_render_begin();
 
     /* Needed so we can detect the graphics card below. */
@@ -1261,11 +1384,25 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
     }
 #endif
 
-    /* Get the window background color from the current theme. Using the top-bar header
+    /* Get the window background color from the current theme. Using the title-bar
      * background theme color to match with the colored title-bar decoration style. */
     float window_bg_color[3];
-    ui::theme::theme_set(SPACE_TOPBAR, RGN_TYPE_HEADER);
+    wm_window_titlebar_theme_context_set(win, nullptr);
     ui::theme::get_color_3fv(TH_BACK, window_bg_color);
+
+#ifdef _WIN32
+    /* MIXAR #2158: no eager present for the agent island and pill (their screen and
+     * SPACE_AGENT_BUBBLE area exist before WM_window_open gets here). NVIDIA's "layered on
+     * DXGI swapchain" Vulkan present, used on Optimus laptops, crashed nvoglv64.dll on this
+     * first present of an owned popup window; bisection points at the pill's, followed by its
+     * resize. Their first real draw presents instead. The DPI must still be set before
+     * anything reads #UserDef. */
+    if (Mixar_window_has_agent_bubble(win)) {
+      WM_window_dpi_set_userdef(win);
+      GPU_render_end();
+      return;
+    }
+#endif
 
     /* Until screens get drawn, draw a default background using the window theme color. */
     wm_window_swap_buffer_acquire(win);
@@ -1274,10 +1411,24 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
     /* Needed here, because it's used before it reads #UserDef. */
     WM_window_dpi_set_userdef(win);
 
+#ifdef WITH_GHOST_CSD
+    /* This background is presented before anything else is drawn, so it needs its corners cut
+     * away too. Without this the window opens as a hard edged rectangle and visibly rounds off
+     * once the editors first draw. */
+    if (WM_window_is_csd(win)) {
+      WM_window_csd_draw_corner_mask(win);
+    }
+#endif
+
     wm_window_swap_buffer_release(win);
 
     /* Clear double buffer to avoids flickering of new windows on certain drivers, see #97600. */
     GPU_clear_color(window_bg_color[0], window_bg_color[1], window_bg_color[2], 1.0f);
+#ifdef WITH_GHOST_CSD
+    if (WM_window_is_csd(win)) {
+      WM_window_csd_draw_corner_mask(win);
+    }
+#endif
 
     GPU_render_end();
   }
@@ -1288,8 +1439,17 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
   }
 }
 
+/** Stall-log breadcrumb: the window's screen name. The active screen can be null
+ * (upstream: "in rare cases like closing Blender"), so never dereference it blindly. */
+static const char *wm_stall_screen_name(const wmWindow *win)
+{
+  const bScreen *screen = WM_window_get_active_screen(win);
+  return screen ? screen->id.name + 2 : "?";
+}
+
 static void wm_window_ghostwindow_ensure(wmWindowManager *wm, wmWindow *win, bool is_dialog)
 {
+  Mixar_StallScope stall_scope("window_open", wm_stall_screen_name(win));
   bool new_window = false;
   char win_filepath[FILE_MAX];
   win_filepath[0] = '\0';
@@ -1326,11 +1486,13 @@ static void wm_window_ghostwindow_ensure(wmWindowManager *wm, wmWindow *win, boo
      * after the window has been created. */
     auto window_filepath_fn = (WM_capabilities_flag() & WM_CAPABILITY_WINDOW_PATH) ?
                                   std::optional([&win_filepath](const char *filepath) {
-                                    STRNCPY_UTF8(win_filepath, filepath);
+                                    STRNCPY(win_filepath, filepath);
                                   }) :
                                   std::nullopt;
-    std::string win_title = wm_window_title_text(wm, win, window_filepath_fn);
-    wm_window_ghostwindow_add(wm, win_title.c_str(), win, is_dialog);
+    fmt::memory_buffer win_title;
+    wm_window_title_text(wm, win, window_filepath_fn, win_title);
+    win_title.push_back('\0');
+    wm_window_ghostwindow_add(wm, win_title.data(), win, is_dialog);
   }
 
   if (win->runtime->ghostwin != nullptr) {
@@ -1394,7 +1556,7 @@ void wm_window_ghostwindows_ensure(wmWindowManager *wm)
    * when there is no startup.blend yet.
    */
   if (wm_init_state.size[0] == 0) {
-    if (UNLIKELY(!wm_get_screensize(wm_init_state.size))) {
+    if (!wm_get_screensize(wm_init_state.size)) [[unlikely]] {
       /* Use fallback values. */
       wm_init_state.size = int2(0);
     }
@@ -1512,7 +1674,7 @@ wmWindow *WM_window_open(bContext *C,
     for (wmWindow &win_iter : wm->windows) {
       const bScreen *screen = WM_window_get_active_screen(&win_iter);
       if (screen && screen->temp && BLI_listbase_is_single(&screen->areabase)) {
-        ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+        ScrArea *area = screen->areabase.first();
         if (space_type == (area->butspacetype ? area->butspacetype : area->spacetype)) {
           win = &win_iter;
           break;
@@ -1578,13 +1740,13 @@ wmWindow *WM_window_open(bContext *C,
      * otherwise it will attempt to make the empty area usable via #ED_area_init.
      * While refreshing the window could be postponed this makes the state of the
      * window less predictable to the caller. */
-    ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+    ScrArea *area = screen->areabase.first();
     area_setup_fn(screen, area, area_setup_user_data);
     CTX_wm_area_set(C, area);
   }
   else if (space_type != SPACE_EMPTY) {
     /* Ensure it shows the right space-type editor. */
-    ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+    ScrArea *area = screen->areabase.first();
     CTX_wm_area_set(C, area);
     ED_area_newspace(C, area, space_type, false);
   }
@@ -1609,7 +1771,10 @@ wmWindow *WM_window_open(bContext *C,
   }
 
   /* Refresh screen dimensions, after the effective window size is known. */
-  ED_screen_refresh(C, wm, win);
+  {
+    Mixar_StallScope stall_scope("screen_refresh", wm_stall_screen_name(win));
+    ED_screen_refresh(C, wm, win);
+  }
 
   if (win->runtime->ghostwin) {
     wm_window_raise(win);
@@ -1634,23 +1799,28 @@ wmWindow *WM_window_open_temp(bContext *C, const char *title, int space_type, bo
   rcti rect;
   WM_window_dpi_set_userdef(CTX_wm_window(C));
   eWindowAlignment align;
-  rctf *stored_bounds = stored_window_bounds(eSpace_Type(space_type));
-  const bool bounds_valid = (stored_bounds && (BLI_rctf_size_x(stored_bounds) > 150.0f) &&
-                             (BLI_rctf_size_y(stored_bounds) > 100.0f));
-  const bool mm_placement = WM_capabilities_flag() & WM_CAPABILITY_MULTIMONITOR_PLACEMENT;
 
+  const int index = RNA_enum_from_value(rna_enum_space_type_items, space_type);
+  BLI_assert(index != -1);
+  const EnumPropertyItem item = rna_enum_space_type_items[index];
+
+  std::string key = item.identifier;
+  auto bounds = recents::Section("temp.window.dimensions").get<std::vector<float>>(key);
+
+  const bool bounds_valid = (bounds.size() == 4 && (bounds[1] - bounds[0] > 150.0f) &&
+                             (bounds[3] - bounds[2] > 100.0f));
+  const bool mm_placement = WM_capabilities_flag() & WM_CAPABILITY_MULTIMONITOR_PLACEMENT;
   if (bounds_valid && mm_placement) {
-    rect.xmin = int(stored_bounds->xmin * UI_SCALE_FAC);
-    rect.ymin = int(stored_bounds->ymin * UI_SCALE_FAC);
-    rect.xmax = int(stored_bounds->xmax * UI_SCALE_FAC);
-    rect.ymax = int(stored_bounds->ymax * UI_SCALE_FAC);
+    rect.xmin = int(bounds[0] * UI_SCALE_FAC);
+    rect.xmax = int(bounds[1] * UI_SCALE_FAC);
+    rect.ymin = int(bounds[2] * UI_SCALE_FAC);
+    rect.ymax = int(bounds[3] * UI_SCALE_FAC);
     align = WIN_ALIGN_ABSOLUTE;
   }
   else {
     wmWindow *win_cur = CTX_wm_window(C);
-    const int width = int((bounds_valid ? BLI_rctf_size_x(stored_bounds) : 800.0f) * UI_SCALE_FAC);
-    const int height = int((bounds_valid ? BLI_rctf_size_y(stored_bounds) : 600.0f) *
-                           UI_SCALE_FAC);
+    const int width = int((bounds_valid ? int(bounds[1] - bounds[0]) : 800.0f) * UI_SCALE_FAC);
+    const int height = int((bounds_valid ? int(bounds[3] - bounds[2]) : 600.0f) * UI_SCALE_FAC);
     /* Use eventstate, not event from _invoke, so this can be called through exec(). */
     const wmEvent *event = win_cur->runtime->eventstate;
     rect.xmin = event->xy[0];
@@ -1662,7 +1832,9 @@ wmWindow *WM_window_open_temp(bContext *C, const char *title, int space_type, bo
 
   wmWindow *win = WM_window_open(
       C, title, &rect, space_type, false, dialog, true, align, nullptr, nullptr);
-
+  if (win) {
+    win->runtime->recents_storage_key = std::move(key);
+  }
   return win;
 }
 
@@ -1784,7 +1956,7 @@ void wm_cursor_position_to_ghost_screen_coords(wmWindow *win, int *x, int *y)
 
 bool wm_cursor_position_get(wmWindow *win, int *r_x, int *r_y)
 {
-  if (UNLIKELY(G.f & G_FLAG_EVENT_SIMULATE)) {
+  if (G.f & G_FLAG_EVENT_SIMULATE) [[unlikely]] {
     *r_x = win->runtime->eventstate->xy[0];
     *r_y = win->runtime->eventstate->xy[1];
     return true;
@@ -1821,14 +1993,15 @@ static void wm_window_set_drawable(wmWindowManager *wm, wmWindow *win, bool acti
   if (activate) {
     GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
     ghost_window->activateDrawingContext();
+    GPU_context_active_set(static_cast<GPUContext *>(win->runtime->gpuctx));
   }
-  GPU_context_active_set(static_cast<GPUContext *>(win->runtime->gpuctx));
 }
 
 void wm_window_clear_drawable(wmWindowManager *wm)
 {
   if (wm->runtime->windrawable) {
     wm->runtime->windrawable = nullptr;
+    GPU_context_active_set(nullptr);
   }
 }
 
@@ -1857,7 +2030,7 @@ void wm_window_reset_drawable()
 {
   BLI_assert(BLI_thread_is_main());
   BLI_assert(GPU_framebuffer_active_get() == GPU_framebuffer_back_get());
-  wmWindowManager *wm = static_cast<wmWindowManager *>(G_MAIN->wm.first);
+  wmWindowManager *wm = G_MAIN->wm.first();
 
   if (wm == nullptr) {
     return;
@@ -1961,6 +2134,47 @@ static int g_mixar_resize_dispatch_depth = 0;
 bool Mixar_window_resize_dispatch_active()
 {
   return g_mixar_resize_dispatch_depth > 0;
+}
+
+/* Mixar: a window whose position changed and whose size did not has nothing to
+ * refresh or redraw. Its regions are laid out against its own size, and the OS
+ * compositor carries its pixels along. Upstream answers the change with
+ * `NC_SCREEN | NA_EDITED` and `NC_WINDOW | NA_EDITED` all the same, and those
+ * reach every window: each screen is refreshed and every region of every
+ * window redrawn. The Agent island and pill are frameless windows the user
+ * drags, and the pill is re-seated on each island move, so one step of a drag
+ * cost two full redraws of the main window, 3D viewport included, and the
+ * window fell behind the pointer. The size comparison decides, not the event
+ * type: X11 reports a moved window as a size event. A DPI or native-resolution
+ * change is a separate event and keeps its own refresh. */
+static bool wm_window_change_is_move_only(const wmWindow *win, const int size_before[2])
+{
+  return win->sizex == size_before[0] && win->sizey == size_before[1];
+}
+
+bool Mixar_window_gpu_context_push(const wmWindowManager *wm, wmWindow *win)
+{
+  if (wm == nullptr || win == nullptr || wm->runtime == nullptr || win->runtime == nullptr ||
+      win->runtime->ghostwin == nullptr || win->runtime->gpuctx == nullptr ||
+      wm->runtime->windrawable == win)
+  {
+    return false;
+  }
+  static_cast<GHOST_IWindow *>(win->runtime->ghostwin)->activateDrawingContext();
+  GPU_context_active_set(static_cast<GPUContext *>(win->runtime->gpuctx));
+  return true;
+}
+
+void Mixar_window_gpu_context_pop(const wmWindowManager *wm)
+{
+  wmWindow *win = (wm && wm->runtime) ? wm->runtime->windrawable : nullptr;
+  if (win == nullptr || win->runtime == nullptr || win->runtime->ghostwin == nullptr ||
+      win->runtime->gpuctx == nullptr)
+  {
+    return;
+  }
+  static_cast<GHOST_IWindow *>(win->runtime->ghostwin)->activateDrawingContext();
+  GPU_context_active_set(static_cast<GPUContext *>(win->runtime->gpuctx));
 }
 
 /**
@@ -2117,8 +2331,11 @@ static bool ghost_event_proc(const GHOST_IEvent *ghost_event, GHOST_TUserDataPtr
          *
          * It might be good to eventually do that at GHOST level, but that is for another time.
          */
+        const int size_before[2] = {win->sizex, win->sizey};
         if (wm_window_update_size_position(win)) {
           const bScreen *screen = WM_window_get_active_screen(win);
+          /* Mixar: see #wm_window_change_is_move_only. */
+          const bool move_only = wm_window_change_is_move_only(win, size_before);
 
           /* Debug prints. */
           if (G.debug & G_DEBUG_EVENTS) {
@@ -2152,19 +2369,27 @@ static bool ghost_event_proc(const GHOST_IEvent *ghost_event, GHOST_TUserDataPtr
             }
           }
 
-          wm_window_make_drawable(wm, win);
-          BKE_icon_changed(screen->id.icon_id);
-          WM_event_add_notifier_ex(wm, win, NC_SCREEN | NA_EDITED, nullptr);
-          WM_event_add_notifier_ex(wm, win, NC_WINDOW | NA_EDITED, nullptr);
+          /* Mixar: a move asks for no refresh. The pass below still runs, so
+           * timers and redraws that are already pending are served from inside
+           * a Win32 title-bar move, which does not return to the main loop. */
+          if (!move_only) {
+            wm_window_make_drawable(wm, win);
+            BKE_icon_changed(screen->id.icon_id);
+            WM_event_add_notifier_ex(wm, win, NC_SCREEN | NA_EDITED, nullptr);
+            WM_event_add_notifier_ex(wm, win, NC_WINDOW | NA_EDITED, nullptr);
+          }
 
 #if defined(__APPLE__) || defined(WIN32)
           /* MACOS and WIN32 don't return to the main-loop while resize. */
           int dummy_sleep_ms = 0;
           g_mixar_resize_dispatch_depth++;
-          wm_window_timers_process(C, &dummy_sleep_ms);
-          wm_event_do_handlers(C);
-          wm_event_do_notifiers(C);
-          wm_draw_update(C);
+          {
+            Mixar_StallScope stall_scope("os_resize", wm_stall_screen_name(win));
+            wm_window_timers_process(C, &dummy_sleep_ms);
+            wm_event_do_handlers(C);
+            wm_event_do_notifiers(C);
+            wm_draw_update(C);
+          }
           g_mixar_resize_dispatch_depth--;
 #endif
         }
@@ -2185,7 +2410,7 @@ static bool ghost_event_proc(const GHOST_IEvent *ghost_event, GHOST_TUserDataPtr
     case GHOST_kEventOpenMainFile: {
       const char *path = static_cast<const char *>(data);
 
-      if (path) {
+      if (path && path[0] != '\0') {
         wmOperatorType *ot = WM_operatortype_find("WM_OT_open_mainfile", false);
         /* Operator needs a valid window in context, ensures it is correctly set. */
         CTX_wm_window_set(C, win);
@@ -2193,6 +2418,15 @@ static bool ghost_event_proc(const GHOST_IEvent *ghost_event, GHOST_TUserDataPtr
         PointerRNA props_ptr = WM_operator_properties_create_ptr(ot);
         RNA_string_set(&props_ptr, "filepath", path);
         RNA_boolean_set(&props_ptr, "display_file_selector", false);
+        /* There is no file selector to show the "Trusted Source" option, use its default. */
+        RNA_boolean_set(&props_ptr,
+                        "use_scripts",
+                        BKE_autoexec_default_trust_source(path,
+                                                          {
+                                                              .skip_overrides = false,
+                                                              .canonicalize = true,
+                                                              .strip_filename = true,
+                                                          }));
         WM_operator_name_call_ptr(C, ot, wm::OpCallContext::InvokeDefault, &props_ptr, nullptr);
         WM_operator_properties_free(&props_ptr);
 
@@ -2432,6 +2666,9 @@ void wm_window_events_process(const bContext *C)
   const int sleep_us_default = 5000;
   int sleep_us = has_event ? 0 : sleep_us_default;
   has_event |= wm_window_timers_process(C, &sleep_us);
+#ifdef __linux__
+  mixar_pump_native_window_drags(CTX_wm_manager(C));
+#endif
 #ifdef WITH_XR_OPENXR
   /* XR events don't use the regular window queues. So here we don't only trigger
    * processing/dispatching but also handling. */
@@ -2474,6 +2711,8 @@ void WM_window_csd_params_update()
 
       /*cursor_drag_threshold*/ U.drag_threshold_mouse,
       /*cursor_double_click_ms*/ U.dbl_click_time,
+      /*resize_margin_size*/ WM_WINDOW_CSD_RESIZE_MARGIN_SIZE,
+      /*corner_radius*/ WM_WINDOW_CSD_CORNER_RADIUS,
   };
   g_system->setWindowCSD(csd_params);
 }
@@ -2530,7 +2769,7 @@ void wm_ghost_init(bContext *C)
   g_system = GHOST_ISystem::getSystem();
   GPU_backend_ghost_system_set(g_system);
 
-  if (UNLIKELY(g_system == nullptr)) {
+  if (g_system == nullptr) [[unlikely]] {
     /* GHOST will have reported the back-ends that failed to load. */
     CLOG_STR_ERROR(&LOG_GHOST_SYSTEM, "Unable to initialize GHOST, exiting!");
     /* This will leak memory, it's preferable to crashing. */
@@ -2658,7 +2897,7 @@ void wm_test_gpu_backend_fallback(bContext *C)
 
   wmWindowManager *wm = CTX_wm_manager(C);
   wmWindow *win = static_cast<wmWindow *>((wm->runtime->winactive) ? wm->runtime->winactive :
-                                                                     wm->windows.first);
+                                                                     wm->windows.first());
 
   if (win) {
     /* We want this warning on the Main window, not a child window even if active. See #118765. */
@@ -2896,7 +3135,7 @@ void wm_clipboard_free()
 
 static char *wm_clipboard_text_get_impl(bool selection)
 {
-  if (UNLIKELY(G.f & G_FLAG_EVENT_SIMULATE)) {
+  if (G.f & G_FLAG_EVENT_SIMULATE) [[unlikely]] {
     if (g_wm_clipboard_text_simulate == nullptr) {
       return nullptr;
     }
@@ -2915,7 +3154,7 @@ static char *wm_clipboard_text_get_impl(bool selection)
 
 static void wm_clipboard_text_set_impl(const char *buf, bool selection)
 {
-  if (UNLIKELY(G.f & G_FLAG_EVENT_SIMULATE)) {
+  if (G.f & G_FLAG_EVENT_SIMULATE) [[unlikely]] {
     if (g_wm_clipboard_text_simulate == nullptr) {
       g_wm_clipboard_text_simulate =
           MEM_new_zeroed<std::remove_pointer_t<decltype(g_wm_clipboard_text_simulate)>>(__func__);
@@ -2962,7 +3201,7 @@ static char *wm_clipboard_text_get_ex(bool selection,
   }
 
   /* Always convert from `\r\n` to `\n`. */
-  char *newbuf = MEM_new_array_uninitialized<char>(size_t(buf_len + 1), __func__);
+  char *newbuf = MEM_new_array_uninitialized<char>(size_t(buf_len) + 1, __func__);
   char *p2 = newbuf;
 
   if (firstline) {
@@ -3090,10 +3329,55 @@ bool WM_clipboard_image_set_byte_buffer(ImBuf *ibuf)
 /** \name Progress Bar
  * \{ */
 
+/* Mixar: the job system forwards every progress update to every window, and on
+ * macOS GHOST's #setProgressBar redraws the whole Dock icon (an ICC-converted draw
+ * of the application image) each time. While the agent's preview render ran that
+ * cost 2.5 s of a 30 s main-thread sample. Only forward a value that moved by at
+ * least a percent of the bar, or that is at least 100 ms old. The state is kept
+ * per window: Mixar always has the main, island and pill windows, and one shared
+ * slot alternated between them so nothing was ever skipped. */
+struct ProgressThrottle {
+  const void *ghostwin = nullptr;
+  float value = -1.0f;
+  double time = 0.0;
+};
+static ProgressThrottle g_progress_throttle[8];
+
+static ProgressThrottle &wm_progress_throttle_slot(const void *ghostwin)
+{
+  ProgressThrottle *free_slot = nullptr;
+  for (ProgressThrottle &slot : g_progress_throttle) {
+    if (slot.ghostwin == ghostwin) {
+      return slot;
+    }
+    if (free_slot == nullptr && slot.ghostwin == nullptr) {
+      free_slot = &slot;
+    }
+  }
+  /* More windows than slots: reuse the oldest, which only costs one extra update. */
+  if (free_slot == nullptr) {
+    free_slot = &g_progress_throttle[0];
+    for (ProgressThrottle &slot : g_progress_throttle) {
+      if (slot.time < free_slot->time) {
+        free_slot = &slot;
+      }
+    }
+  }
+  *free_slot = ProgressThrottle{ghostwin, -1.0f, 0.0};
+  return *free_slot;
+}
+
 void WM_progress_set(wmWindow *win, float progress)
 {
   /* In background mode we may have windows, but not actual GHOST windows. */
   if (win->runtime->ghostwin) {
+    const double now = BLI_time_now_seconds();
+    ProgressThrottle &last = wm_progress_throttle_slot(win->runtime->ghostwin);
+    if (std::fabs(progress - last.value) < 0.01f && (now - last.time) < 0.1) {
+      return;
+    }
+    last.value = progress;
+    last.time = now;
     GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
     ghost_window->setProgressBar(progress);
   }
@@ -3102,6 +3386,11 @@ void WM_progress_set(wmWindow *win, float progress)
 void WM_progress_clear(wmWindow *win)
 {
   if (win->runtime->ghostwin) {
+    for (ProgressThrottle &slot : g_progress_throttle) {
+      if (slot.ghostwin == win->runtime->ghostwin) {
+        slot = ProgressThrottle{};
+      }
+    }
     GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
     ghost_window->endProgressBar();
   }
@@ -3279,7 +3568,7 @@ void WM_init_native_pixels(bool do_it)
 
 void WM_init_input_devices()
 {
-  if (UNLIKELY(!g_system)) {
+  if (!g_system) [[unlikely]] {
     return;
   }
 
@@ -3385,9 +3674,23 @@ static void wm_window_csd_title_redraw_tag(wmWindowManager *wm, wmWindow *win)
 #endif
 }
 
+bool WM_window_csd_is_active()
+{
+#ifdef WITH_GHOST_CSD
+  return g_system_use_csd;
+#else
+  return false;
+#endif
+}
+
 bool WM_window_is_csd(const wmWindow *win)
 {
 #ifdef WITH_GHOST_CSD
+  if (win->runtime->ghostwin &&
+      static_cast<GHOST_IWindow *>(win->runtime->ghostwin)->hasCustomDecoration())
+  {
+    return false;
+  }
   if (g_system_use_csd && !WM_window_is_fullscreen(win)) {
     return true;
   }
@@ -3585,7 +3888,7 @@ void WM_window_set_active_view_layer(wmWindow *win, ViewLayer *view_layer)
   BLI_assert(BKE_view_layer_find(WM_window_get_active_scene(win), view_layer->name) != nullptr);
   Main *bmain = G_MAIN;
 
-  wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  wmWindowManager *wm = bmain->wm.first();
   wmWindow *win_parent = (win->parent) ? win->parent : win;
 
   /* Set view layer in parent and child windows. */
@@ -3669,35 +3972,70 @@ bool WM_window_is_temp_screen(const wmWindow *win)
  * \{ */
 
 #ifdef WITH_INPUT_IME
-void wm_window_IME_begin(wmWindow *win, int x, int y, int w, int h, bool complete)
+/** Shared by begin & reposition, which differ only in GHOST's `complete` argument. */
+static void wm_window_ime_position_set(
+    wmWindow *win, int x, int y, int w, int h, const bool complete)
 {
-  /* NOTE: Keep in mind #wm_window_IME_begin is also used to reposition the IME window. */
-
   BLI_assert(win);
-  if ((WM_capabilities_flag() & WM_CAPABILITY_INPUT_IME) == 0) {
-    return;
-  }
 
   /* Convert to native OS window coordinates. */
   GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
   const float fac = ghost_window->getNativePixelSize();
   x /= fac;
   y /= fac;
+  w /= fac;
+  h /= fac;
   ghost_window->beginIME(x, win->sizey - y, w, h, complete);
 }
 
-void wm_window_IME_end(wmWindow *win)
+void WM_window_IME_begin(
+    wmWindow *win, int x, int y, int w, int h, const bke::wmIMEOwnerType owner)
+{
+  if ((WM_capabilities_flag() & WM_CAPABILITY_INPUT_IME) == 0) {
+    return;
+  }
+  win->runtime->ime_owner = owner;
+  wm_window_ime_position_set(win, x, y, w, h, true);
+}
+
+void WM_window_IME_reposition(wmWindow *win, int x, int y, int w, int h)
+{
+  if ((WM_capabilities_flag() & WM_CAPABILITY_INPUT_IME) == 0) {
+    return;
+  }
+  /* Callers only reposition a session they know exists. */
+  BLI_assert(win->runtime->ime_owner.has_value());
+  /* `complete = false` moves the IME window without completing the composition. */
+  wm_window_ime_position_set(win, x, y, w, h, false);
+}
+
+void WM_window_IME_end(wmWindow *win)
 {
   if ((WM_capabilities_flag() & WM_CAPABILITY_INPUT_IME) == 0) {
     return;
   }
 
   BLI_assert(win);
+
+  if (win->runtime->ime_data_is_composing) {
+    /* NOTE: ending cancels the composition, however editors have no reliable signal to erase
+     * their preview. The GHOST "composite end" event is dispatched at the mouse, which may be
+     * over another region by now. #ED_region_tag_redraw would seem the obvious alternative,
+     * although it can't be used as this may run from #ED_region_do_draw.
+     * Cancels are rare, so a coarse redraw is acceptable. */
+    WM_main_add_notifier(NC_WINDOW, nullptr);
+  }
+  win->runtime->ime_owner = std::nullopt;
   /* NOTE(@ideasman42): on WAYLAND and Windows a call to "begin" must be closed by an "end" call.
    * Even if no IME events were generated (which assigned `ime_data`).
    * TODO: check if #GHOST_EndIME can run on APPLE without causing problems. */
 #  ifdef __APPLE__
-  BLI_assert(win->runtime->ime_data);
+  /* Null when no IME events occurred since the last "end",
+   * common as callers end without checking an IME editor exists,
+   * see #WM_window_IME_region_refresh. */
+  if (win->runtime->ime_data == nullptr) {
+    return;
+  }
 #  endif
 
   GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
@@ -3706,6 +4044,127 @@ void wm_window_IME_end(wmWindow *win)
   MEM_delete(win->runtime->ime_data);
   win->runtime->ime_data = nullptr;
   win->runtime->ime_data_is_composing = false;
+}
+
+bool WM_window_IME_region_refresh(wmWindow *win,
+                                  const ScrArea *area,
+                                  const ARegion *region,
+                                  const bool keep_composing,
+                                  ARegionIMECursor *r_cursor)
+{
+  if (win->runtime->ime_owner == bke::wmIMEOwnerType::Button) {
+    /* A text button owns the session, possibly in a popup over this region,
+     * see #textedit_ime_begin. */
+    return false;
+  }
+
+  /* A temporary popup is modal, it takes precedence over the region below it,
+   * otherwise any redraw while the popup is open re-enables the IME, see #ED_region_do_draw.
+   * Tool-tips are excluded, they take no input and may outlive the cursor leaving
+   * their region (gizmo tool-tips for e.g.), which would prevent beginning the IME. */
+  const bScreen *screen = WM_window_get_active_screen(win);
+  const ARegion *tooltip_region = screen->tool_tip ? screen->tool_tip->region : nullptr;
+  for (const ARegion &region_iter : screen->regionbase) {
+    if ((region_iter.regiontype == RGN_TYPE_TEMPORARY) && (&region_iter != tooltip_region)) {
+      return false;
+    }
+  }
+
+  /* NOTE: ending mid-composition cancels it, so the draw-time refresh opts out via
+   * `keep_composing`. Other callers keep end + begin so that the composition doesn't follow
+   * the mouse into another editor.
+   *
+   * Composing while the session has no `Region` owner is unlikely. Treat it as not composing
+   * so the end + begin below still runs, otherwise the candidate window is never positioned. */
+  const bool composing = keep_composing && win->runtime->ime_data_is_composing &&
+                         (win->runtime->ime_owner == bke::wmIMEOwnerType::Region) && region &&
+                         region->runtime->type->cursor_ime;
+
+  if (!composing) {
+    WM_window_IME_end(win);
+
+    if (!region || !region->runtime->type->cursor_ime) {
+      return false;
+    }
+  }
+
+  ARegionIMECursor cursor;
+  const std::optional<ARegionIMECursorState> cursor_state = region->runtime->type->cursor_ime(
+      win, area, region, &cursor);
+  if (!cursor_state) {
+    /* The region stopped accepting IME (e.g. exited edit mode), end the session when composing.
+     * Leaving it open would keep the OS IME enabled with input silently dropped. */
+    if (composing) {
+      WM_window_IME_end(win);
+    }
+    return false;
+  }
+  if (*cursor_state != ARegionIMECursorState::PositionSet) {
+    /* Pending because of a transient lack of position, so keep the session where it is. */
+    return false;
+  }
+  if (r_cursor) {
+    *r_cursor = cursor;
+  }
+
+  /* Convert to window coordinates, clamped to the region so a cursor scrolled out of view
+   * keeps the IME window at the region edge. */
+  const int x = region->winrct.xmin +
+                std::clamp(cursor.rect.xmin, 0, BLI_rcti_size_x(&region->winrct));
+  const int y = region->winrct.ymin +
+                std::clamp(cursor.rect.ymin, 0, BLI_rcti_size_y(&region->winrct));
+  /* A caret has no width, its height is the preview's, see #ARegionType::cursor_ime. */
+  BLI_assert(BLI_rcti_size_x(&cursor.rect) == 0);
+  BLI_assert(BLI_rcti_size_y(&cursor.rect) != 0);
+  const int w = 0;
+  const int h = BLI_rcti_size_y(&cursor.rect);
+
+  if (composing) {
+    WM_window_IME_reposition(win, x, y, w, h);
+  }
+  else {
+    /* #WM_window_IME_end above ended any session, so this is always a fresh begin. */
+    WM_window_IME_begin(win, x, y, w, h, bke::wmIMEOwnerType::Region);
+  }
+  return true;
+}
+
+const wmIMEData *WM_window_IME_data_get(const wmWindow *win, const ARegion *region)
+{
+  if (!win->runtime->ime_data_is_composing) {
+    return nullptr;
+  }
+  /* The IME state is per-window, so don't preview a composition a text button owns,
+   * as it may be in a popup over this region. */
+  if (win->runtime->ime_owner != bke::wmIMEOwnerType::Region) {
+    return nullptr;
+  }
+  /* Only the focused region previews, otherwise every editor showing the same data would.
+   * The screen may be null while tearing down, see #WM_window_get_active_screen. */
+  const bScreen *screen = WM_window_get_active_screen(win);
+  if (!screen || region != screen->active_region) {
+    return nullptr;
+  }
+  const wmIMEData *ime_data = win->runtime->ime_data;
+  if (ime_data == nullptr || ime_data->composite.empty()) {
+    return nullptr;
+  }
+  return ime_data;
+}
+
+std::optional<IndexRange> WM_window_IME_composite_select_range(const wmIMEData *ime_data)
+{
+  BLI_assert(ime_data != nullptr);
+  if ((ime_data->sel_start == -1) || (ime_data->sel_end == -1)) {
+    return std::nullopt;
+  }
+  const int composite_len = int(ime_data->composite.size());
+  const int sel_start = std::clamp(ime_data->sel_start, 0, composite_len);
+  const int sel_end = std::clamp(ime_data->sel_end, 0, composite_len);
+  if (sel_start >= sel_end) {
+    return std::nullopt;
+  }
+  return IndexRange::from_begin_end(sel_start, sel_end);
 }
 #endif /* WITH_INPUT_IME */
 
@@ -3734,6 +4193,9 @@ GHOST_IContext *WM_system_gpu_context_create()
   gpu_settings.context_type = wm_ghost_drawing_context_type(gpu_backend);
   if (G.debug & G_DEBUG_GPU) {
     gpu_settings.flags |= GHOST_gpuDebugContext;
+  }
+  if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
+    gpu_settings.flags |= GHOST_gpuNoHWRaytracing;
   }
   gpu_settings.preferred_device = GPU_backend_preferred_device_get();
   if (GPU_backend_vsync_is_overridden()) {

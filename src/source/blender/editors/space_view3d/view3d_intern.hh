@@ -44,6 +44,8 @@ void view3d_operatortypes();
 /* `view3d_edit.cc` */
 
 void VIEW3D_OT_zoom_camera_1_to_1(wmOperatorType *ot);
+void VIEW3D_OT_view_roll_set(wmOperatorType *ot);
+void VIEW3D_OT_view_flip(wmOperatorType *ot);
 void VIEW3D_OT_view_lock_clear(wmOperatorType *ot);
 void VIEW3D_OT_view_lock_to_active(wmOperatorType *ot);
 void VIEW3D_OT_view_center_camera(wmOperatorType *ot);
@@ -247,5 +249,12 @@ void view3d_smooth_free(RegionView3D *rv3d);
 
 /* view3d_toast_click.cc */
 void view3d_toast_click_register(ARegion *region);
+
+/* view3d_agent_halo.cc */
+void view3d_agent_halo_overlay_draw(const bContext *C, ARegion *region);
+void MIXAR_OT_agent_halo_redraw(wmOperatorType *ot);
+
+/* view3d_display_prewarm.cc */
+void view3d_display_shader_prewarm(const bContext *C);
 
 }  // namespace blender

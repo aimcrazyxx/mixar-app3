@@ -11,9 +11,11 @@
 
 #include "BLF_enums.hh"
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 
+#include "mixie_chat_anim_pump.hh"
 #include "mixie_chat_layout_data.hh"
+#include "mixie_chat_line_break.hh"
 #include "mixie_chat_ui_types.hh"
 namespace blender::gpu {
 class Texture;
@@ -50,13 +52,6 @@ void mixie_chat_main_region_draw(const bContext *C, ARegion *region);
 void mixie_chat_main_region_exit(wmWindowManager *wm, ARegion *region);
 void mixie_chat_main_region_listener(const wmRegionListenerParams *params);
 void mixie_chat_main_region_layout(const bContext *C, ARegion *region);
-
-/* Animation frame pump (mixie_chat_main_region.cc): a TIMERNOTIFIER wmTimer
- * that keeps chat redraws coming at animation rate while any draw-side
- * animation (slide-in, spinner/loader, scroll bounce) is live. Request from
- * the messages draw every frame; shutdown removes the timer outright. */
-void mixie_chat_anim_pump_request(const bContext *C, bool anim_active);
-void mixie_chat_anim_pump_shutdown(wmWindowManager *wm);
 
 /* Main region custom drawing */
 void mixie_chat_draw_messages(const bContext *C, ARegion *region);
@@ -167,7 +162,7 @@ void chat_ui_draw_rounded_rect_bordered(const rctf *rect,
  * Called from the View2D matrix (the message area draws through
  * ui::view2d_view_ortho), so the painter's specular is switched off here; see
  * the definition. `alpha` fades the whole pane. */
-void chat_ui_draw_glass_pane(const rctf *rect, float radius, float alpha);
+void chat_ui_draw_glass_pane(const rctf *rect, float radius, const float color[4]);
 
 /* Thin colored vertical accent bar at the left edge of a block (Plan / steps /
  * thinking), so the three section types are differentiated while staying flat.
@@ -204,7 +199,7 @@ void chat_ui_calc_text_bounds_font(const char *text,
                                    int font_id,
                                    float *out_width,
                                    float *out_height,
-                                   BLFWrapMode wrap_mode = BLFWrapMode::Minimal);
+                                   BLFWrapMode wrap_mode = CHAT_PROSE_WRAP);
 
 float chat_ui_draw_text_wrapped_font(const char *text,
                                      const rctf *rect,
@@ -212,7 +207,7 @@ float chat_ui_draw_text_wrapped_font(const char *text,
                                      int flags,
                                      int font_id,
                                      const float color[4],
-                                     BLFWrapMode wrap_mode = BLFWrapMode::Minimal);
+                                     BLFWrapMode wrap_mode = CHAT_PROSE_WRAP);
 
 /* Lazily-loaded monospace font id for code rendering. */
 int chat_ui_mono_font();
@@ -223,6 +218,17 @@ int chat_ui_mono_font();
  * false only measurement happens. Returns the total height; out_max_width
  * (nullable) receives the widest rendered line. Both the layout and draw passes
  * call this so they agree exactly. */
+/* Consult the same styled runs as the painter. Offsets index the displayed UTF-8 text. */
+struct ChatRunSelection {
+  int start = 0, end = 0;
+  float x = 0, y = 0;
+  int offset = 0;
+  float nearest = -1;
+  void visit(const rctf &bounds, const char *text, int begin, int length, int font,
+             float left, float width, float top, float height);
+};
+void chat_ui_select_unit(const MarkdownSegHit &hit, const char *text, ChatRunSelection &selection);
+const char *chat_ui_rich_plain_text(const char *text);
 float chat_ui_rich_text(const char *text,
                         const rctf *rect,
                         int font_size,
@@ -230,7 +236,8 @@ float chat_ui_rich_text(const char *text,
                         const float color[4],
                         float scale_factor,
                         bool do_draw,
-                        float *out_max_width);
+                        float *out_max_width,
+                        ChatRunSelection *selection = nullptr);
 
 void chat_ui_draw_label(const char *text,
                         float x,
@@ -251,6 +258,9 @@ void chat_ui_calc_image_bounds(int tex_width,
 
 /* Layout metrics */
 ChatLayoutMetrics chat_ui_get_layout_metrics();
+/* Fingerprint of everything the layout cache reads from the theme (the chat
+ * theme block and the UI scale). Changes when Preferences > Themes is edited. */
+uint64_t chat_ui_theme_signature();
 ChatBubbleStyle chat_ui_get_user_bubble_style(const ChatLayoutMetrics *metrics);
 ChatBubbleStyle chat_ui_get_agent_bubble_style(const ChatLayoutMetrics *metrics);
 ChatImageStyle chat_ui_get_image_style(const ChatLayoutMetrics *metrics);
@@ -294,7 +304,7 @@ void chat_ui_get_toggle_label_color(float out_color[4]);
 /** \} */
 
 /* -------------------------------------------------------------------- */
-/** \name UI Widgets (mixie_chat_ui_widgets.cc)
+/** \name UI Widgets (mixie_chat_ui_widgets.cc, mixie_chat_ui_attachments.cc)
  * \{ */
 
 /* Chat bubble. `glass` draws the bed as a MIXAR_GLASS_CHAT pane instead of the
@@ -424,19 +434,23 @@ void chat_ui_draw_markdown(const char *metadata_json,
 
 /* Raw text of the text-bearing segment at `seg_index` (paragraph, heading,
  * code block, quote), or nullptr when out of range or not a text segment.
- * Served from the markdown parse cache; the pointer is only valid until the
- * next parse-cache access, so consume it immediately. Pass `code_only` to
+ * `seg_index` may be a selectable unit (mixie_chat_md_unit): a list item or
+ * a table cell. Served from the markdown parse cache (a table cell from a
+ * static buffer); the pointer is only valid until the next lookup or
+ * parse-cache access, so consume it immediately. Pass `code_only` to
  * restrict to code blocks (the copy chips). */
 const char *chat_ui_markdown_segment_text(const char *metadata_json,
                                           int seg_index,
-                                          bool code_only);
+                                          bool code_only,
+                                          bool display_text = false);
 
 /* Resolve a message's markdown segment text through Scene RNA + the parse
  * cache (mixie_chat_code_copy.cc). Same lifetime caveat as above. */
 const char *mixie_chat_message_segment_text(const bContext *C,
                                             int message_index,
                                             int seg_index,
-                                            bool code_only);
+                                            bool code_only,
+                                            bool display_text = false);
 
 /* Code-block copy chips (mixie_chat_code_copy.cc).
  * Collector: the messages render pass resets the hit list, then brackets
@@ -454,9 +468,19 @@ void mixie_chat_code_hits_set_segment(int seg_index);
  * draw path always passes scale_factor 1.0, so px constants scaled by it
  * would ignore the UI scale entirely. */
 void mixie_chat_code_chip_draw(float right_x, float top_y, float scale_factor, int font_size);
-/* Record the rendered text rect of the current (message, segment) so
- * selection can map clicks against the segment's own text/font/wrap. */
-void mixie_chat_md_seg_record(const rctf *text_rect, bool mono, int font_size);
+/* A selectable markdown unit packed into the segment index that hits and
+ * selection carry: the whole segment (item -1), one list item, or one table
+ * cell (item = row * MARKDOWN_TABLE_MAX_COLS + column). */
+inline int mixie_chat_md_unit(int seg_index, int item)
+{
+  return seg_index | ((item + 1) << 16);
+}
+/* Record the rendered text rect of the current (message, segment[, item]) so
+ * selection can map clicks against that unit's own text/font/wrap. */
+void mixie_chat_md_seg_record(const rctf *text_rect, bool mono, int font_size, int item = -1,
+                              MarkdownTextLayout layout = MarkdownTextLayout::Wrapped);
+/* Text of one table cell (mixie_chat_table.cc); static buffer, see above. */
+const char *chat_ui_table_cell_text(const char *table_text, int item);
 /* Find the recorded rect for (message, segment); false when not drawn. */
 bool mixie_chat_md_seg_find(MixieChatRuntime *rt,
                             int message_index,
@@ -476,11 +500,16 @@ bool mixie_chat_handle_code_copy_click(bContext *C,
                                        float mouse_x,
                                        float mouse_y);
 
-/* Image attachment */
+/* Image attachment (mixie_chat_ui_attachments.cc). `x` is the left edge of
+ * the thumbnail — pass the same inset as the bubble text
+ * (`bubble_x + h_padding`). `y` is the top of the attachment slot.
+ * `available_width` / `max_width` is the text column so layout and draw
+ * share one aspect-fit box. */
 float chat_ui_calc_image_attachment_height(Main *bmain,
                                            const char *image_path,
                                            int image_source,
-                                           const ChatImageStyle *style);
+                                           const ChatImageStyle *style,
+                                           float available_width);
 float chat_ui_draw_image_attachment(Main *bmain,
                                     const char *image_path,
                                     int image_source,
@@ -521,8 +550,9 @@ int chat_ui_handle_action_click(float mouse_x,
                                 int button_count);
 float chat_ui_get_action_buttons_height(float scale_factor);
 
-/* Sender label. mixie_chat_sender_label returns "You" / "Mixie" / "Error",
- * or "You (<delivery_hint>)" for a user message sent into a running turn
+/* Sender label. mixie_chat_sender_label returns "Error" for an error bubble,
+ * the delivery hint ("queued") for a user message sent into a running turn,
+ * and nullptr otherwise — plain "You" / "Mixie" labels are not drawn
  * (mixie_chat_messages_content.cc; the buffer is valid until the next call). */
 const char *mixie_chat_sender_label(const MessageLayoutData &layout, PointerRNA *msg_ptr);
 void chat_ui_draw_sender_label(const char *label,
@@ -574,7 +604,7 @@ void chat_ui_draw_text_selection(const rctf *text_rect,
                                  int font_size,
                                  int font_id,
                                  float line_height,
-                                 BLFWrapMode wrap_mode = BLFWrapMode::Minimal);
+                                 BLFWrapMode wrap_mode = CHAT_PROSE_WRAP);
 
 /* Scroll-to-bottom indicator (mixie_chat_scroll_indicator.cc) */
 void mixie_chat_update_scroll_indicator(struct SpaceMixieChat *smixie,

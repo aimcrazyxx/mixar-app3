@@ -36,14 +36,15 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 
 from .smoothing import catmull_rom
+from mixar.modules.common.core.theme_colors import sketch_ink_color
 
 from mixar.config.logging_config import get_logger
 
 from . import freeze
+from mixar.modules.common.i18n import iface_
 from mixar.modules.common.utils.ui_utils import top_header_overlap_px
 from ..constants import (
     INTENT_SKETCH,
-    MARK_HINT_ACCENT_COLOR,
     MARK_HINT_BG_COLOR,
     MARK_HINT_FONT_PX,
     MARK_HINT_HEIGHT_PX,
@@ -55,8 +56,6 @@ from ..constants import (
     MARK_HINT_TOP_GAP_PX,
     MARK_HINT_TALK_KEY,
     MARK_HINT_VOICE,
-    MARK_INK_COLOR,
-    MARK_INK_COLOR_SETTLED,
     MARK_INK_WIDTH,
     MARK_SCRIM_COLOR,
 )
@@ -238,7 +237,8 @@ def _draw_still(region, texture):
     verts = ((0.0, 0.0), (width, 0.0), (width, height), (0.0, height))
     uvs = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
 
-    shader = gpu.shader.from_builtin('IMAGE')
+    # sRGB still samples linear; plain IMAGE showed it far darker (scribble.md).
+    shader = gpu.shader.from_builtin('IMAGE_SCENE_LINEAR_TO_REC709_SRGB')
     batch = batch_for_shader(
         shader, 'TRIS',
         {"pos": verts, "texCoord": uvs},
@@ -334,12 +334,15 @@ def _hint_text(scene):
     except Exception:  # noqa: BLE001
         count = 0
     if not count:
-        return MARK_HINT_IDLE
-    if _reading is not None and _reading[0] == INTENT_SKETCH:
+        text = MARK_HINT_IDLE
+    elif _reading is not None and _reading[0] == INTENT_SKETCH:
         strokes = _reading[1]
-        return MARK_HINT_SKETCH.format(count=strokes,
+        text = MARK_HINT_SKETCH.format(count=strokes,
                                        plural="" if strokes == 1 else "s")
-    return MARK_HINT_MARKED.format(count=count, plural="" if count == 1 else "s")
+    else:
+        text = MARK_HINT_MARKED.format(count=count, plural="" if count == 1 else "s")
+    # Translated item by item (MARK_HINT_ITEMS); the talk item is ``_hint_voice``'s.
+    return "  ·  ".join(s if s == MARK_HINT_VOICE else iface_(s) for s in text.split("  ·  "))
 
 
 def _hint_voice(text):
@@ -350,10 +353,12 @@ def _hint_voice(text):
     voice_status = getattr(bpy.context.window_manager, "mixie_chat_voice_status", "")
     if isinstance(voice_status, str) and voice_status:
         from mixar.modules.space_mixie_chat.core import voice
+        voice_status = iface_(voice_status)
         if voice.push_to_talk_owned():
-            voice_status += f" · release {MARK_HINT_TALK_KEY}: finish · Esc: cancel"
+            voice_status = iface_("{status} · release {key}: finish · Esc: cancel").format(
+                status=voice_status, key=MARK_HINT_TALK_KEY)
         return text.replace(MARK_HINT_VOICE, voice_status)
-    return text
+    return text.replace(MARK_HINT_VOICE, iface_("Hold {key}: talk").format(key=MARK_HINT_TALK_KEY))
 
 
 def _draw_hint(area, region, scene, scale):
@@ -390,7 +395,7 @@ def _draw_hint(area, region, scene, scale):
     shader.uniform_float("color", MARK_HINT_BG_COLOR)
     batch.draw(shader)
 
-    colour = MARK_HINT_ACCENT_COLOR if _live_strokes else MARK_HINT_TEXT_COLOR
+    colour = sketch_ink_color() if _live_strokes else MARK_HINT_TEXT_COLOR
     blf.color(_FONT_ID, *colour)
     blf.position(_FONT_ID, x0 + pad_x, y0 + (height - text_h) / 2.0, 0)
     blf.draw(_FONT_ID, text)
@@ -425,10 +430,12 @@ def _draw_callback():
 
             scale = ui_scale()
             width = MARK_INK_WIDTH * scale
+            ink = sketch_ink_color()
+            settled_ink = (*ink[:3], ink[3] * 0.55)
             for polylines in _settled_smooth:
-                _draw_smoothed(polylines, MARK_INK_COLOR_SETTLED, width)
+                _draw_smoothed(polylines, settled_ink, width)
             if _live_strokes:
-                _draw_smoothed(_live_smoothed(), MARK_INK_COLOR, width)
+                _draw_smoothed(_live_smoothed(), ink, width)
 
             _draw_hint(area, region, scene, scale)
         finally:

@@ -25,22 +25,27 @@ Callback server contract
 import base64
 import hashlib
 import json
+import platform
 import secrets
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
+from mixar.modules.common.i18n import rpt_
+
 from ....config.config import get_frontend_url, get_server_url
+from .request_headers import auth_headers
 from ....config.logging_config import get_logger
 from ...common.network import classify_network_error, log_network_failure
 from ..utils.constants import (
     SSO_CALLBACK_PORT,
     SSO_CALLBACK_READ_TIMEOUT_S,
     SSO_LOGIN_TIMEOUT_S,
+    SSO_SOURCE_DESKTOP,
 )
 from .auth import store_login_token_pair
 from .device import get_device_id
@@ -127,10 +132,14 @@ def start_callback_server(state):
         return _CallbackServer(('127.0.0.1', 0), handler)
 
 
-def wait_for_code(server, state, timeout):
-    """Serve until a code is accepted or ``timeout`` seconds elapse."""
+def wait_for_code(server, state, timeout, cancel=None):
+    """Serve until a code is accepted, ``timeout`` seconds elapse or
+    ``cancel`` (a ``threading.Event``) is set — checked at least once a second."""
     deadline = time.monotonic() + timeout
     while not state.received.is_set():
+        if cancel is not None and cancel.is_set():
+            logger.info("SSO callback wait cancelled (a newer sign-in replaced it)")
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             logger.warning("SSO callback timed out after %ss", timeout)
@@ -148,6 +157,23 @@ def _pkce_pair():
     return verifier, challenge
 
 
+def desktop_login_url(port, challenge, state):
+    """The website's desktop-login URL for this login attempt.
+
+    The frontend echoes ``state`` back unchanged in the loopback redirect and
+    carries the whole URL through its signup flow when ``source`` marks it as
+    app-initiated, so a new user lands back here instead of on /downloads.
+    """
+    query = urlencode({
+        'port': port,
+        'code_challenge': challenge,
+        'code_challenge_method': 'S256',
+        'state': state,
+        'source': SSO_SOURCE_DESKTOP,
+    })
+    return f"{get_frontend_url()}/app/desktop-login?{query}"
+
+
 def _exchange_code(code, verifier):
     """POST the code to the backend. Returns (token_data, error_result)."""
     url = f"{get_server_url()}/api/v1/auth/desktop/token"
@@ -162,7 +188,7 @@ def _exchange_code(code, verifier):
         response = requests.post(
             url,
             data=json.dumps(payload),
-            headers={'Content-Type': 'application/json', 'accept': 'application/json'},
+            headers=auth_headers(json_body=True),
             timeout=30,
         )
     except requests.exceptions.RequestException as e:
@@ -182,7 +208,7 @@ def _exchange_code(code, verifier):
         # Tokens may be at top level or nested under "data"
         return resp_data.get('data', resp_data), None
 
-    error_msg = f'Token exchange failed: {response.status_code}'
+    error_msg = rpt_('Token exchange failed: {status}').format(status=response.status_code)
     try:
         detail = response.json().get('detail')
         if isinstance(detail, str):
@@ -195,7 +221,7 @@ def _exchange_code(code, verifier):
     return None, {'success': False, 'message': error_msg}
 
 
-def sso_login(timeout=None):
+def sso_login(timeout=None, cancel=None):
     """Run SSO login flow via browser with PKCE.
 
     Opens browser to the desktop-login page, starts a loopback HTTP server
@@ -207,6 +233,9 @@ def sso_login(timeout=None):
     Args:
         timeout: Seconds to wait for the browser callback
             (default SSO_LOGIN_TIMEOUT_S).
+        cancel: Optional ``threading.Event``; setting it ends the callback
+            wait within a second (a newer sign-in replaced this one) and
+            the result carries ``cancelled: True``.
 
     Returns:
         dict with success, message, and optionally token / failure_kind.
@@ -224,6 +253,12 @@ def sso_login(timeout=None):
     except Exception as e:
         logger.debug("Dev bypass failed: %s", e)
 
+    if platform.system() == "Linux":
+        from .storage_health import check_login_storage, storage_error_result
+
+        if not check_login_storage():
+            return storage_error_result()
+
     verifier, challenge = _pkce_pair()
     expected_state = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b'=').decode('ascii')
     state = CallbackState(expected_state)
@@ -232,39 +267,37 @@ def sso_login(timeout=None):
         server = start_callback_server(state)
     except OSError as e:
         logger.error("Failed to start auth server: %s", e)
-        return {'success': False, 'message': f'Failed to start auth server: {e}'}
+        return {'success': False,
+                'message': rpt_('Failed to start auth server: {error}').format(error=e)}
 
     actual_port = server.server_address[1]
     logger.info("SSO callback server listening on 127.0.0.1:%s", actual_port)
 
-    # The frontend echoes `state` back unchanged in the loopback redirect.
-    sso_url = (
-        f"{get_frontend_url()}/app/desktop-login"
-        f"?port={actual_port}&code_challenge={challenge}"
-        f"&code_challenge_method=S256&state={expected_state}"
-    )
+    sso_url = desktop_login_url(actual_port, challenge, expected_state)
     try:
         webbrowser.open(sso_url)
         logger.info("Opened browser for SSO: %s", sso_url)
     except Exception as e:
         server.server_close()
         logger.error("Failed to open browser: %s", e)
-        return {'success': False, 'message': f'Failed to open browser: {e}'}
+        return {'success': False,
+                'message': rpt_('Failed to open browser: {error}').format(error=e)}
 
     try:
-        code = wait_for_code(server, state, timeout)
+        code = wait_for_code(server, state, timeout, cancel=cancel)
     finally:
         server.server_close()
 
     if not code:
-        return {'success': False, 'message': 'Login was cancelled or timed out'}
+        return {'success': False, 'message': rpt_('Login was cancelled or timed out'),
+                'cancelled': cancel is not None and cancel.is_set()}
 
     logger.info("Auth code received, exchanging for tokens...")
     try:
         token_data, error = _exchange_code(code, verifier)
     except Exception as e:
         logger.error("Token exchange error: %s", e)
-        return {'success': False, 'message': f'Login error: {str(e)}'}
+        return {'success': False, 'message': rpt_('Login error: {error}').format(error=e)}
     if error:
         return error
 
@@ -272,11 +305,19 @@ def sso_login(timeout=None):
     refresh_token_val = (token_data or {}).get('refresh_token')
     if not (access_token and access_token.strip() and refresh_token_val and refresh_token_val.strip()):
         logger.warning("Token exchange 200 but token pair was incomplete")
-        return {'success': False, 'message': 'Incomplete token pair in response'}
+        return {'success': False, 'message': rpt_('Incomplete token pair in response')}
 
-    stored, storage_error = store_login_token_pair(access_token, refresh_token_val)
+    stored, storage_error = store_login_token_pair(access_token, refresh_token_val, cancel=cancel)
+    if not stored and storage_error is None:
+        # Refused: cancelled (or superseded) while the exchange was in flight.
+        # A real storage failure carries its message and is reported below.
+        logger.info("SSO exchange finished after its sign-in was cancelled; pair dropped")
+        return {'success': False, 'message': rpt_('Login was cancelled or timed out'),
+                'cancelled': True}
     if not stored:
         logger.error("Failed to store SSO token pair in safe storage")
+        if platform.system() == "Linux":
+            return storage_error_result()
         return {'success': False, 'message': storage_error}
     logger.info("SSO login successful — tokens stored")
-    return {'success': True, 'message': 'Login successful', 'token': access_token}
+    return {'success': True, 'message': rpt_('Login successful'), 'token': access_token}

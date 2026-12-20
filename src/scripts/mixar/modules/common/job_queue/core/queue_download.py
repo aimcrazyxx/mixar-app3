@@ -23,14 +23,30 @@ import time
 import bpy
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import iface_, n_
 
 from ..constants import DOWNLOAD_PROGRESS_REFRESH_S, LOG_PREFIX
 from .downloader import DownloadCancelled, download_file
 from .error_helpers import classify_error
+from .failure_info import clean_reason
 from .job import Job, JobState, TERMINAL_STATES
 from .model_io import import_file
 
 logger = get_logger(__name__)
+
+
+RENDER_RETRY_S = 0.5
+
+
+def _render_running() -> bool:
+    """A render, bake or compositor job on Blender's job thread (an agent
+    preview, a scene render, F12, an ``INVOKE_DEFAULT`` bake)."""
+    try:
+        from mixar.modules.common.render_coordinator import core as render_slot  # noqa: PLC0415
+        busy = render_slot.busy()
+    except Exception:  # noqa: BLE001 - no coordinator: Blender's own tracker decides
+        busy = False
+    return bool(bpy.app.is_job_running("RENDER") or busy)
 
 
 def _split_object_names(object_names) -> list:
@@ -65,6 +81,7 @@ def _record_output_landed(job: Job, file_type: str, object_names, *,
         from mixar.modules.common.analytics.capture import capture
         from mixar.modules.common.analytics.constants import EVENT_OUTPUT_LANDED
         capture(EVENT_OUTPUT_LANDED, {
+            "job_id": getattr(job, "backend_job_id", "") or "",
             "feature_key": getattr(job, "feature_key", "") or "",
             "service": getattr(job, "service", "")
             or getattr(job, "job_type", "") or "",
@@ -73,6 +90,18 @@ def _record_output_landed(job: Job, file_type: str, object_names, *,
         }, context=bpy.context)
         rejection_events.note_output_landed("generation", uids or None)
     except Exception:
+        pass
+
+
+def _request_save_point(job: Job) -> None:
+    """Crash safety: a paid result just landed in the scene; ask for a save
+    point so a crash cannot take it, and note the job as landed so a restore
+    of a file written after now never adopts (and imports) it again."""
+    try:
+        from mixar.modules.session_recovery.runtime import note_job_landed, request_save_point
+        note_job_landed(getattr(job, "backend_job_id", "") or "")
+        request_save_point("generation_import")
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -87,6 +116,7 @@ class DownloadMixin:
         job.state = JobState.SUCCESS
         # Image/texture results create no scene objects — land without uids.
         _record_output_landed(job, "CUSTOM", object_names, resolve_uids=False)
+        _request_save_point(job)
         self._notify()
         self._pump()
         return None
@@ -119,7 +149,7 @@ class DownloadMixin:
         if not chosen or not chosen.get("url"):
             job.state = JobState.FAILED
             job.error = "No downloadable result file"
-            job.user_message = "No result available — please retry"
+            job.user_message = n_("No result available — please retry")
             self._notify()
             self._pump()
             return
@@ -131,6 +161,8 @@ class DownloadMixin:
         job.download_total_bytes = 0
         job.download_attempt = 0
         job.download_started_at = time.monotonic()
+        job.import_held_since = 0.0
+        job.import_held_s = 0.0
 
         # Deferred import: queue_manager imports this module at load time.
         from .queue_manager import _ensure_sync_watchdog
@@ -180,7 +212,7 @@ class DownloadMixin:
                 friendly = (
                     getattr(e, "user_message", "")
                     or classify_error(e)
-                    or "Download failed — please retry"
+                    or n_("Download failed — please retry")
                 )
 
                 def _fail_cb():
@@ -240,6 +272,22 @@ class DownloadMixin:
             self._pump()
             return None
 
+        if _render_running():
+            # A render evaluates its depsgraph on Blender's job thread; an
+            # import now edits the data that graph is built from. Sky Temple
+            # QA run (Oct 30): an auto-rig result imported during an agent
+            # render crashed Mixar in Depsgraph::clear_all_nodes. Agent
+            # scripts already wait (render_gate); results wait here.
+            # The hold is not download time: the watchdog skips it
+            # (Job.download_elapsed), so a long render never fails the job
+            # and deletes the file it waits to import.
+            if not job.import_held_since:
+                job.import_held_since = time.monotonic()
+                logger.info("%s import of %s held until the render ends", LOG_PREFIX, os.path.basename(filepath))
+            return RENDER_RETRY_S
+        if job.import_held_since:
+            job.import_held_s += time.monotonic() - job.import_held_since
+            job.import_held_since = 0.0
         try:
             import_options = dict(getattr(job, "import_options", None) or {})
             if file_type.upper() == "VIDEO":
@@ -248,16 +296,23 @@ class DownloadMixin:
                     "generation_prompt",
                     str(getattr(job, "payload", {}).get("prompt") or ""),
                 )
-            obj_names = import_file(
-                filepath, file_type, import_options,
-            )
+            with _pinned_scene(job.scene_name, _job_session_id(job)):
+                obj_names = import_file(
+                    filepath, file_type, import_options,
+                )
             job.on_imported(obj_names)
             job.state = JobState.SUCCESS
             _record_output_landed(job, file_type, obj_names, resolve_uids=True)
+            _request_save_point(job)
         except Exception as e:
+            # The full traceback goes to the log; the reason keeps its last line.
+            logger.exception("[JobQueue] import of %s result failed", file_type)
             job.state = JobState.FAILED
             job.error = f"Import failed: {e}"
-            job.user_message = "Failed to import the generated model"
+            job.user_message = n_("Failed to import the generated model")
+            job.error_class = "import"
+            job.error_class_source = "client"
+            job.error_reason = clean_reason(f"{type(e).__name__}: {e}")
             # Don't leave the downloaded temp file behind — repeated failed
             # imports would otherwise accumulate multi-MB files in tempdir.
             try:
@@ -278,8 +333,12 @@ class DownloadMixin:
             # step predates it too.
             try:
                 from mixar.modules.common.utils.undo import push_undo_step
+                # The step belongs to the job's tab, not to whatever tab the
+                # window shows when the download lands (per-tab undo).
                 push_undo_step(
-                    f"Import {job.label}" if job.label else "Import Generated Result"
+                    iface_("Import {name}").format(name=job.label) if job.label
+                    else n_("Import Generated Result"),
+                    scene=resolve_job_scene(job.scene_name, _job_session_id(job)),
                 )
             except Exception as undo_error:  # noqa: BLE001 — never demote a success
                 logger.warning(
@@ -299,8 +358,147 @@ class DownloadMixin:
             return None
         job.state = JobState.FAILED
         job.error = message
+        if message != "Download cancelled":
+            job.error_class = "download"
+            job.error_class_source = "client"
+            job.error_reason = clean_reason(message)
         if user_message:
             job.user_message = user_message
         self._notify()
         self._pump()
         return None  # one-shot
+
+
+def _job_session_id(job) -> str:
+    ref = getattr(job, "agent_ref", None) or {}
+    try:
+        return str(ref.get("session_id") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def resolve_job_scene(scene_name: str, session_id: str = ""):
+    """The scene a job was submitted from.
+
+    An agent job (``session_id`` set) resolves by its chat session: a tab
+    renamed while a multi-minute job ran is still the same tab, and a tab
+    closed and its name reused by a NEW tab is not — the name is accepted
+    only when that scene still carries the session. A job whose tab is gone
+    returns None and fails rather than landing in another tab. A manual
+    enqueue (no session, no scene name) falls back to the scene the window
+    shows, as it always did; a manual job WITH a scene name whose scene is
+    gone also returns None.
+    """
+    target = None
+    if session_id:
+        try:
+            from mixar.modules.common.agent_execution.document import scene_for_session
+            target = scene_for_session(session_id, bpy)
+        except Exception:  # noqa: BLE001
+            target = None
+        if target is None and scene_name:
+            named = bpy.data.scenes.get(scene_name)
+            if named is not None and _scene_session(named) == session_id:
+                target = named
+        return target
+    if scene_name:
+        return bpy.data.scenes.get(scene_name)
+    return getattr(bpy.context, "scene", None)
+
+
+def _scene_session(scene) -> str:
+    try:
+        return str(getattr(scene, "mixie_session_id", "") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _document_window():
+    """The document's main window: never the chat island or pill, which live
+    in temporary companion windows, and never None from a timer tick."""
+    windows = [w for w in bpy.context.window_manager.windows
+               if getattr(w, "screen", None) is not None and not w.screen.is_temporary]
+    return max(windows, key=lambda w: w.width * w.height) if windows else None
+
+
+class _pinned_scene:
+    """Import into the job's originating scene, whatever tab the window shows.
+
+    Importers link into ``context.scene``; the window's scene is flipped for
+    the import and restored afterwards (the same pin the agent script path
+    uses). A job whose scene is gone imports nowhere: it fails.
+
+    The import runs with the DOCUMENT window as context. A download lands on a
+    timer tick, whose context window can be the chat island's temporary
+    companion window (or none); the glTF importer builds an armature with
+    ``context.window.scene = ...`` and ``object.mode_set(mode="EDIT")``, so
+    Tripo rig imports failed mid-armature with "Error: Python:" while plain
+    meshes imported (uat4, 28 Oct: two rigs, an orphan "Armature" left each time).
+    """
+
+    def __init__(self, scene_name, session_id: str = ""):
+        self.scene_name = scene_name or ""
+        self.session_id = session_id or ""
+        self.window = None
+        self.shown = None
+        self._override = None
+
+    def __enter__(self):
+        document = _document_window()
+        current = getattr(bpy.context, "window", None)
+        if document is not None and current is not document:
+            self._override = bpy.context.temp_override(window=document, screen=document.screen)
+            self._override.__enter__()
+        if not self.scene_name and not self.session_id:
+            return self
+        target = resolve_job_scene(self.scene_name, self.session_id)
+        if target is None:
+            self._leave()
+            raise RuntimeError(f"originating scene {self.scene_name!r} no longer exists")
+        wm = bpy.context.window_manager
+        self.window = document or getattr(bpy.context, "window", None) or next(iter(wm.windows), None)
+        if self.window is not None and self.window.scene is not target:
+            self.shown = self.window.scene
+            self.window.scene = target
+            try:
+                from mixar.modules.common.scenes_log import slog
+                slog("gen.deliver", target, target=target.name, was=getattr(self.shown, "name", ""))
+            except Exception:  # noqa: BLE001
+                pass
+        return self
+
+    def __exit__(self, *exc):
+        if self.window is not None and self.shown is not None:
+            try:
+                self.window.scene = self.shown
+            except Exception:  # noqa: BLE001
+                pass
+        self._leave()
+        return False
+
+    def _leave(self):
+        if self._override is not None:
+            override, self._override = self._override, None
+            try:
+                override.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001 — never mask the import's own outcome
+                pass
+
+
+def job_scene(job):
+    """The tab *job* was submitted from, or None when that tab is gone.
+
+    For job code that runs after submit (poll parsing, result handling,
+    listeners): ``bpy.context.scene`` there is whichever tab the window shows,
+    which with parallel scene tabs is often not the job's.
+    """
+    return resolve_job_scene(getattr(job, "scene_name", "") or "", _job_session_id(job))
+
+
+def pinned_to_job(job):
+    """Context manager making *job*'s tab the current scene.
+
+    For result code that reads ``bpy.context.scene`` indirectly (importers,
+    caller-supplied callbacks). Raises RuntimeError when the tab is gone.
+    """
+    return _pinned_scene(getattr(job, "scene_name", "") or "", _job_session_id(job))

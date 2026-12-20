@@ -11,6 +11,7 @@ selected, where was the noodle dropped — so the answers live here rather than
 being imported from one menu module into the other.
 """
 
+from mixar.modules.common.i18n import n_
 from mixar.modules.moodboard.core import node_layout  # noqa: F401  (re-export)
 
 
@@ -19,14 +20,18 @@ from mixar.modules.moodboard.core.node_templates import template_available
 
 
 MESH_CONTINUATIONS = (
-    ('PBR_GEN', "PBR Generation", 'TEXTURE', "pbr_generation"),
-    ('RETOPOLOGY', "Retopology", 'MOD_REMESH', "retopology"),
-    ('MESH_SEGMENT', "Mesh Segmentation", 'MOD_EXPLODE', "mesh_segmentation"),
-    ('AUTO_RIG', "Auto Rig", 'ARMATURE_DATA', "animate"),
+    ('PBR_GEN', n_("PBR Generation"), 'TEXTURE', "pbr_generation"),
+    ('RETOPOLOGY', n_("Retopology"), 'MOD_REMESH', "retopology"),
+    ('MESH_SEGMENT', n_("Mesh Segmentation"), 'MOD_EXPLODE', "mesh_segmentation"),
+    ('UV_UNWRAP', n_("Smart UV"), 'UV', "uv_unwrapping"),
+    ('AUTO_RIG', n_("Auto Rig"), 'ARMATURE_DATA', "animate"),
 )
 # Local, so it has no capability. Offered only from a body it can rig parts
 # to; never from ASSEMBLE itself, whose output would re-export body + parts.
-ASSEMBLE_CONTINUATION = ('ASSEMBLE', "Assemble onto this body", 'BONE_DATA', None)
+ASSEMBLE_CONTINUATION = ('ASSEMBLE', n_("Assemble onto this body"), 'BONE_DATA', None)
+# Offered only from a character that carries an Auto Rig job (an Auto Rig or
+# Animate card, or an import stamped by one): the retarget needs that job.
+ANIMATE_CONTINUATION = ('ANIMATE', n_("Animate"), 'ACTION', "animation")
 
 
 def _is_rigged_asset(asset) -> bool:
@@ -42,17 +47,24 @@ def _is_rigged_asset(asset) -> bool:
 def mesh_continuations_for(scene, source_id: str) -> list:
     """The "Continue in 3D" entries a mesh source offers. Read-only (menu draws).
 
-    The catalog-gated mesh features, plus Assemble when the source is a body
+    The catalog-gated mesh features — gated per action type exactly like Node
+    Templates (``capability_available(..., action_type=...)``), so a capability
+    whose only services the card cannot run (``uv_unwrapping`` serving just
+    ``hunyuan_uv``, ``mesh_segmentation`` serving just ``tripo_segment``) offers
+    no entry — plus Assemble when the source is a body
     Assemble can use: an Auto Rig result, a mesh that already has an armature,
     or a Generate-to-3D result while Auto Rig is unavailable (a static,
-    unrigged assembly). An Assemble card offers nothing.
+    unrigged assembly), plus Animate when the source carries an Auto Rig job.
+    An Assemble card offers nothing.
     """
+    from mixar.modules.moodboard.core.animate_node import source_carries_rig
     from mixar.modules.moodboard.core.node_graph import action_node_by_id, asset_node_by_id
 
     action = action_node_by_id(scene, source_id)
     if action is not None and action.action_type == 'ASSEMBLE':
         return []
-    entries = [entry for entry in MESH_CONTINUATIONS if capability_available(entry[3])]
+    entries = [entry for entry in MESH_CONTINUATIONS
+               if capability_available(entry[3], action_type=entry[0])]
     if action is not None:
         body = action.action_type == 'AUTO_RIG' or (
             action.action_type == 'MODEL_3D' and not template_available('AUTO_RIG')
@@ -61,6 +73,9 @@ def mesh_continuations_for(scene, source_id: str) -> list:
         body = _is_rigged_asset(asset_node_by_id(scene, source_id))
     if body:
         entries.append(ASSEMBLE_CONTINUATION)
+    if source_carries_rig(scene, source_id) and capability_available(
+            ANIMATE_CONTINUATION[3], action_type=ANIMATE_CONTINUATION[0]):
+        entries.append(ANIMATE_CONTINUATION)
     return entries
 
 

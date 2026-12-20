@@ -18,8 +18,8 @@
 #include <algorithm>
 #include <cmath>
 
-#include "BLI_math_color.h"
-#include "BLI_rect.h"
+#include "BLI_math_color_c.hh"
+#include "BLI_rect.hh"
 
 #include "GPU_immediate.hh"
 #include "GPU_state.hh"
@@ -183,6 +183,31 @@ void glyph_cross(const float cx, const float cy, const float s, const float col[
   diagonal(cx - h, cy + h, cx + h, cy - h, w, col);
 }
 
+/** Box and lid split by a vertical ribbon, a bow disc on top. */
+void glyph_gift(const float cx, const float cy, const float s, const float col[4])
+{
+  const float w = stroke_width(s);
+  const float hw = s * 0.38f;
+  const float lid = cy + s * 0.08f;
+
+  box_outline(cx - hw * 0.86f, cx + hw * 0.86f, cy - s * 0.44f, lid, s * 0.06f, col);
+  box_fill(cx - hw, cx + hw, lid, lid + s * 0.16f, s * 0.05f, col);
+  vrule(cy - s * 0.44f, lid, cx, w, col);
+  disc(cx - s * 0.1f, lid + s * 0.27f, s * 0.09f, col);
+  disc(cx + s * 0.1f, lid + s * 0.27f, s * 0.09f, col);
+}
+
+/** Two-pin plug with a short cable — an external connection. */
+void glyph_plug(const float cx, const float cy, const float s, const float col[4])
+{
+  const float w = stroke_width(s);
+  vrule(cy + s * 0.10f, cy + s * 0.43f, cx - s * 0.17f, w, col);
+  vrule(cy + s * 0.10f, cy + s * 0.43f, cx + s * 0.17f, w, col);
+  box_outline(cx - s * 0.34f, cx + s * 0.34f, cy - s * 0.22f,
+              cy + s * 0.10f, s * 0.10f, col);
+  vrule(cy - s * 0.44f, cy - s * 0.22f, cx, w, col);
+}
+
 }  // namespace
 
 void UI_mixar_card_icon_draw(
@@ -211,7 +236,14 @@ void UI_mixar_card_icon_draw(
     case MixarCardIcon::Cross:
       glyph_cross(cx, cy, size, c);
       break;
+    case MixarCardIcon::Gift:
+      glyph_gift(cx, cy, size, c);
+      break;
+    case MixarCardIcon::Plug:
+      glyph_plug(cx, cy, size, c);
+      break;
     case MixarCardIcon::None:
+    case MixarCardIcon::Count:
       break;
   }
 }

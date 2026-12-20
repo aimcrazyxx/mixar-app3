@@ -35,6 +35,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.utils.threads import start_daemon_thread
 from mixar.modules.common.utils.platform_utils import trigger_ui_redraw
 
 logger = get_logger(__name__)
@@ -53,6 +54,10 @@ _options_data: Optional[Dict[str, Any]] = None  # the response "data" object
 _etag: Optional[str] = None
 _cache_error: Optional[str] = None
 _is_loading: bool = False
+# A refresh asked for while a fetch is in flight (e.g. by a UI-language
+# switch, whose new X-Mixar-Locale the running request does not carry):
+# the fetch runs once more when it lands instead of the ask being dropped.
+_refresh_pending: bool = False
 _shutdown_requested: bool = False
 _lifecycle_epoch: int = 0
 
@@ -305,15 +310,15 @@ def clear_chat_generate_options_cache() -> None:
 
 def refresh_chat_generate_options_cache() -> None:
     """Manually trigger an async (re)validation of the cache."""
+    global _refresh_pending
     with _lock:
-        if _shutdown_requested or _is_loading:
-            return  # Fetch already in progress; avoid concurrent hazard
+        if _shutdown_requested:
+            return
+        if _is_loading:
+            _refresh_pending = True  # re-run when the in-flight fetch lands
+            return
 
-    threading.Thread(
-        target=_fetch_data_sync,
-        daemon=True,
-        name="MixarChatGenerateOptionsRefresh",
-    ).start()
+    start_daemon_thread(_fetch_data_sync, name="MixarChatGenerateOptionsRefresh")
 
 
 def _fetch_data_sync() -> None:
@@ -324,7 +329,7 @@ def _fetch_data_sync() -> None:
     An already-loaded cache does NOT skip the fetch: the If-None-Match
     revalidation is the point (304 = keep, 200 = swap).
     """
-    global _options_data, _etag, _cache_error, _is_loading
+    global _options_data, _etag, _cache_error, _is_loading, _refresh_pending
 
     with _lock:
         if _shutdown_requested or _is_loading:
@@ -384,14 +389,19 @@ def _fetch_data_sync() -> None:
 
     finally:
         with _lock:
+            rerun = False
             if epoch == _lifecycle_epoch:
                 _cache_error = new_error
                 _is_loading = False
                 do_notify = swapped and not _shutdown_requested
+                rerun = _refresh_pending and not _shutdown_requested
+                _refresh_pending = False
             else:
                 do_notify = False
         if do_notify:
             _schedule_redraw()
+        if rerun:
+            refresh_chat_generate_options_cache()
 
 
 def _schedule_redraw() -> None:
@@ -418,10 +428,8 @@ def _schedule_redraw() -> None:
 
 def _start_background_fetch() -> None:
     """Timer callback: kick off the background fetch thread (main thread)."""
-    threading.Thread(
-        target=_fetch_data_sync, daemon=True, name="MixarChatGenerateOptionsCache"
-    ).start()
-    return None  # Don't repeat
+    start_daemon_thread(_fetch_data_sync, name="MixarChatGenerateOptionsCache")
+    return None  # Don\'t repeat
 
 
 # Periodic revalidation cadence — same rationale as the catalog cache: an
@@ -437,11 +445,9 @@ def _periodic_revalidate() -> float:
             return _REVALIDATE_INTERVAL_S  # unregistered on shutdown anyway
         busy = _is_loading
     if not busy:
-        threading.Thread(
-            target=_fetch_data_sync,
-            daemon=True,
-            name="MixarChatGenerateOptionsRevalidate",
-        ).start()
+        # A thread that cannot start is retried on the next tick; raising
+        # here would unregister this timer for the rest of the session.
+        start_daemon_thread(_fetch_data_sync, name="MixarChatGenerateOptionsRevalidate")
     return _REVALIDATE_INTERVAL_S  # repeat
 
 

@@ -16,6 +16,7 @@ re-tag, bubble purge) live here too; the store and the jump itself are in
 """
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 
 logger = get_logger(__name__)
 
@@ -26,15 +27,15 @@ def _user_message_count(scene) -> int:
 
 
 def _main_window():
-    """The document's main window. The chat island lives in a temporary
-    companion window that a file read tears down, so the read and the save
-    run with the main window as context whichever window asked."""
+    """The document's main window. The chat island and pill live in companion
+    windows (the pill's screen is not temporary) that a file read tears down,
+    so saves run with the main window as context whichever window asked."""
     import bpy
     try:
-        for window in bpy.context.window_manager.windows:
-            screen = getattr(window, "screen", None)
-            if screen is not None and not getattr(screen, "is_temporary", False):
-                return window
+        from mixar.modules.agent_bubble.core.bubble_windows import document_window
+        window = document_window()
+        if window is not None:
+            return window
     except Exception:  # noqa: BLE001
         pass
     return bpy.context.window
@@ -175,6 +176,11 @@ def describe_jump(line: dict, record: dict) -> tuple:
 
 def _jump_message(verb: str, first: int, last: int) -> str:
     if verb == "bring back":
-        return "Brought back your edits"
-    head = "Reverted" if verb == "revert" else "Reapplied"
-    return f"{head} turn {first}" if first == last else f"{head} turns {first}–{last}"
+        return rpt_("Brought back your edits")
+    if verb == "revert":
+        if first == last:
+            return rpt_("Reverted turn {turn}").format(turn=first)
+        return rpt_("Reverted turns {first}–{last}").format(first=first, last=last)
+    if first == last:
+        return rpt_("Reapplied turn {turn}").format(turn=first)
+    return rpt_("Reapplied turns {first}–{last}").format(first=first, last=last)

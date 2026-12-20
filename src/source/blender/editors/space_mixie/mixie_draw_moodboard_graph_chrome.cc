@@ -13,7 +13,7 @@
 
 #include "mixie_draw_moodboard_intern.hh"
 
-#include "BLI_time.h"
+#include "BLI_time.hh"
 
 #include "DNA_theme_types.h"   /* UI_SCALE_FAC */
 #include "DNA_userdef_types.h" /* extern UserDef U (used by UI_SCALE_FAC) */
@@ -29,7 +29,7 @@
 
 namespace blender::ed::mixie {
 
-float moodboard_card_corner_radius(View2D *v2d, PointerRNA *node)
+float moodboard_card_corner_radius(View2D * /*v2d*/, PointerRNA *node)
 {
   const auto metrics = ui::mixar_density_metrics(ui::MixarDensity::Compact, UI_SCALE_FAC);
   float pixels = metrics.padding;
@@ -41,12 +41,12 @@ float moodboard_card_corner_radius(View2D *v2d, PointerRNA *node)
       /* Result content has square corners and a canvas-space inset. */
       return MOODBOARD_GRAPH_PREVIEW_INSET;
     }
-    /* Concentric with the settings chip: outer radius = inset + inner radius.
-     * Both stay in screen pixels when the board zooms. Asset previews remain
-     * square and therefore use the padding alone as their outer radius. */
+    /* Base the draft curve on the shared padding and chip radius at unit
+     * scale. Keep that shape in canvas units: dividing by zoom would preserve
+     * screen pixels and turn a small card into a capsule when zooming out. */
     pixels += ui::mixar_tokens::radius * UI_SCALE_FAC * 0.65f;
   }
-  return pixels / std::max(ui::view2d_scale_get_x(v2d), 0.001f);
+  return pixels / UI_SCALE_FAC;
 }
 
 void moodboard_draw_card_background(const rctf &rect, const bool selected, const float radius)
@@ -199,7 +199,8 @@ void moodboard_draw_node_header(PointerRNA *node,
   }
 
   /* The user's name if they gave one, otherwise the node type's own label --
-   * resolved from the enum so there is no second copy of those names to drift.
+   * resolved from the enum so there is no second copy of those names to drift,
+   * and translated like any enum label (the user's own name never is).
    */
   char label[MIXIE_GRAPH_LABEL_BUF];
   mixie_rna_string_get_clamped(node, is_action ? "label" : "title", label, sizeof(label));
@@ -207,7 +208,7 @@ void moodboard_draw_node_header(PointerRNA *node,
   if (label[0] == '\0') {
     PropertyRNA *prop = RNA_struct_find_property(node, "action_type");
     const char *name = nullptr;
-    if (prop && RNA_property_enum_name(
+    if (prop && RNA_property_enum_name_gettexted(
                     nullptr, node, prop, RNA_property_enum_get(node, prop), &name))
     {
       title = name;

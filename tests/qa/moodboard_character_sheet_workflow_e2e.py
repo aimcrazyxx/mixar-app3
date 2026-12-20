@@ -6,19 +6,22 @@
 Drags the real "Character Sheet to 3D" shortcut onto a sheet still, checks the
 framed draft graph (cards, labels, links, Assemble rows, frame membership and
 reveal), undoes it with one Ctrl+Z, repeats without Auto Rig, and confirms the
-+ menu hides the entry once the image model publishes no reference limit.
+Shift+A menu hides the entry once the image model publishes no reference limit.
 The catalog fixture replaces only the in-memory snapshot and is restored; no
-Generate is pressed and no job can be queued. Set QA_HARNESS, MIXAR_QA_PORT,
+Generate is pressed and no job can be queued. The template ships hidden
+(`WORKFLOW_TEMPLATES[...]['hidden']`), so the replay lifts that in the app for
+its own run and restores it. Set QA_HARNESS, MIXAR_QA_PORT,
 QA_SCENARIO_OUT; use a clean isolated QA app. Inspect the screenshots.
 """
 
 import json
 import sys
 
+from moodboard_catalog_templates_e2e import open_add_menu
 from moodboard_drawer_e2e import OUT, SCENE, require, run_scenario
+from moodboard_template_scroll_e2e import reveal
 
 ADD = 'MIXIE_OT_moodboard_add_template'
-MENU = 'Start with an editable node template'
 LABEL = 'Character Sheet to 3D'
 UNDO = {'oskey': True} if sys.platform == 'darwin' else {'ctrl': True}
 IMAGE_SPEC = {'inputs': [{'kind': 'image', 'name': 'reference_images', 'multiple': True}],
@@ -119,9 +122,9 @@ result={{
 def drop_workflow(qa, rig):
     before = graph(qa)
     require(not before['cards'] and not before['frames'], f'Use a clean board: {before}')
-    shortcut = [w for w in qa.find(op=ADD, text=LABEL, area_type='MIXIE')['widgets']
-                if w.get('block', '').startswith('MIXIE_PT_canvas_templates')]
-    require(shortcut, 'The Character Sheet to 3D shortcut is not on the canvas strip')
+    # The workflow is the strip's last template, cut off in a narrow window:
+    # page the strip until it is drawn whole, as a user would.
+    reveal(qa, 'MIXIE', LABEL)
     qa.cmd('drag', **{'from': {'op': ADD, 'text': LABEL, 'area_type': 'MIXIE',
                                'region_type': 'WINDOW'},
                      'to': sheet_point(qa), 'steps': 18})
@@ -174,7 +177,7 @@ def undo_once(qa):
 
 
 def menu_hides_workflow(qa):
-    qa.click(text=MENU)
+    open_add_menu(qa, 'MIXIE')
     texts = {w['text'] for w in qa.find(op=ADD, popup=True)['widgets']}
     require('Generate Image' in texts and LABEL not in texts,
             f'Without a reference limit the workflow must be hidden: {texts}')
@@ -191,7 +194,12 @@ def run(qa):
     qa.cmd('ensure_moodboard', sidebar=False)
     qa.eval(f'''
 from mixar.bootstrap import generation_catalog_cache as catalog
+from mixar.modules.moodboard.core.workflow_templates import WORKFLOW_TEMPLATES
 bpy.app.driver_namespace['_qa_sheet_catalog']=catalog._catalog
+# Shipped hidden: lift it for this replay only (restored in `finally`).
+entry=WORKFLOW_TEMPLATES['CHARACTER_SHEET_3D']
+bpy.app.driver_namespace['_qa_sheet_hidden']=entry.get('hidden')
+entry['hidden']=False
 win=drv.main_window()
 area=next(a for a in win.screen.areas if a.type=='MIXIE')
 region=next(r for r in area.regions if r.type=='WINDOW')
@@ -247,6 +255,9 @@ result=True
     finally:
         qa.eval('''
 from mixar.bootstrap import generation_catalog_cache as catalog
+from mixar.modules.moodboard.core.workflow_templates import WORKFLOW_TEMPLATES
+# Before the catalog swap, so its redraw already shows the restored state.
+WORKFLOW_TEMPLATES['CHARACTER_SHEET_3D']['hidden']=bpy.app.driver_namespace.pop('_qa_sheet_hidden')
 with catalog._lock:
     catalog._catalog=bpy.app.driver_namespace.pop('_qa_sheet_catalog')
     catalog._bump_enum_version_locked()

@@ -12,7 +12,7 @@
 #include <algorithm>
 #include <cstring>
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "BLI_string_ref.hh"
 #include "BLI_vector.hh"
 
@@ -20,15 +20,17 @@
 
 #include "BLF_api.hh"
 
+#include "BLT_translation.hh"
+
 #include "DNA_screen_types.h"
-#include "DNA_userdef_types.h"
 
 #include "UI_interface.hh"
 #include "UI_mixar.hh"
 
 #include "agent_ui_layout.hh"
+#include "agent_ui_provider.hh"
 #include "agent_ui_draw.hh"
-#include "BLI_string.h"
+#include "BLI_string.hh"
 #include "agent_ui_text.hh"
 #include "agent_ui_theme.hh"
 
@@ -85,13 +87,14 @@ struct TabMetric {
 };
 
 const TabMetric g_tab_metrics[AGENT_TAB_COUNT] = {
-    {AGENT_TAB_X_AGENT, AGENT_TAB_W_AGENT, "Agent"},
-    {AGENT_TAB_X_3D, AGENT_TAB_W_3D, "3D"},
-    {AGENT_TAB_X_IMAGE, AGENT_TAB_W_IMAGE, "Image"},
-    {AGENT_TAB_X_VIDEO, AGENT_TAB_W_VIDEO, "Video"},
-    {AGENT_TAB_X_SPLAT, AGENT_TAB_W_SPLAT, "Gaussian Splat"},
-    {AGENT_TAB_X_GENERATIONS, AGENT_TAB_W_GENERATIONS, "Library"},
-    {AGENT_TAB_X_QUEUE, AGENT_TAB_W_QUEUE, "Queue"},
+    {AGENT_TAB_X_AGENT, AGENT_TAB_W_AGENT, N_("Agent")},
+    {AGENT_TAB_X_3D, AGENT_TAB_W_3D, N_("3D")},
+    {AGENT_TAB_X_IMAGE, AGENT_TAB_W_IMAGE, N_("Image")},
+    {AGENT_TAB_X_VIDEO, AGENT_TAB_W_VIDEO, N_("Video")},
+    {AGENT_TAB_X_SPLAT, AGENT_TAB_W_SPLAT, N_("Splats")},
+    {AGENT_TAB_X_ADDON, AGENT_TAB_W_ADDON, N_("Add-on")},
+    {AGENT_TAB_X_GENERATIONS, AGENT_TAB_W_GENERATIONS, N_("Library")},
+    {AGENT_TAB_X_QUEUE, AGENT_TAB_W_QUEUE, N_("Queue")},
 };
 
 }  // namespace
@@ -107,52 +110,9 @@ const char *agent_ui_tab_label(const AgentTabId tab)
 /** \name Build
  * \{ */
 
-float agent_ui_composer_wrap_width_px(const int window_w, const int pad_real_w)
-{
-  const bool pad = pad_real_w > 0;
-  const float u = float(window_w) / float(AGENT_ISLAND_W);
-  const float region_w = pad ? float(pad_real_w) : float(window_w);
-  const float island_w = pad ? (region_w / u) : float(AGENT_ISLAND_W);
-  const float card_w = island_w - AGENT_CARD_X * 2.0f;
-  return (card_w - AGENT_SEG_X * 2.0f) * u;
-}
-
-int agent_ui_composer_visual_lines(const char *text, const float wrap_width_px)
-{
-  if (text == nullptr || text[0] == '\0') {
-    return 1;
-  }
-
-  /* Must match widget_draw_text_multiline: native widget font, wrap width
-   * after the 0.4 UI-unit text pad and 4*pixelsize inset. */
-  const int text_pad = int(0.4f * U.widget_unit);
-  const int width = std::max(int(wrap_width_px) - text_pad - int(4.0f * U.pixelsize), 10);
-
-  uiFontStyle fstyle = ui::style_get()->widget;
-  ui::fontstyle_set(&fstyle);
-  const int fontid = fstyle.uifont_id;
-  const int text_len = int(strlen(text));
-  blender::Vector<blender::StringRef> lines = BLF_string_wrap(
-      fontid,
-      blender::StringRef(text, text_len),
-      width,
-      BLFWrapMode(int(BLFWrapMode::Typographical) | int(BLFWrapMode::HardLimit)));
-  int count = int(lines.size());
-  if (text_len > 0 && text[text_len - 1] == '\n') {
-    count++;
-  }
-  return std::clamp(std::max(1, count), 1, AGENT_INPUT_MAX_LINES);
-}
-
-float agent_ui_composer_strip_h(const int visual_lines)
-{
-  const int lines = std::clamp(visual_lines, 1, AGENT_INPUT_MAX_LINES);
-  return float(AGENT_INPUT_H * lines);
-}
-
 float agent_ui_panel_top(const AgentTabId tab)
 {
-  return tab == AGENT_TAB_AGENT ? float(AGENT_PANEL_Y) : float(AGENT_CARD_Y + 12);
+  return agent_ui_tab_shows_chat(tab) ? float(AGENT_PANEL_Y) : float(AGENT_CARD_Y + 12);
 }
 
 void agent_ui_layout_build(const int window_w,
@@ -250,25 +210,25 @@ void agent_ui_layout_build(const int window_w,
   const float text_size = agent_ui_body_font_size();
   const float badge_size = AGENT_NEW_BADGE_FONT * agent_ui_text_unit();
   const float badge_w = std::max(float(AGENT_NEW_BADGE_W),
-                                ui::mixar_text_width("NEW", badge_size) / u +
+                                ui::mixar_text_width(IFACE_("NEW"), badge_size) / u +
                                     2.0f * AGENT_TAB_ICON_GAP);
   TabMetric tabs[AGENT_TAB_COUNT];
   float extra = 0.0f;
   for (int i = 0; i < AGENT_TAB_COUNT; i++) {
     tabs[i] = g_tab_metrics[i];
     const float leading = i == AGENT_TAB_QUEUE ? AGENT_QUEUE_COUNT_W : AGENT_TAB_ICON;
-    const float trailing = i == AGENT_TAB_SPLAT ? badge_w + AGENT_TAB_ICON_GAP : 0.0f;
-    const float wanted = ui::mixar_text_width(tabs[i].label, text_size) / u + leading +
+    const float trailing = i == AGENT_TAB_ADDON ? badge_w + AGENT_TAB_ICON_GAP : 0.0f;
+    const float wanted = ui::mixar_text_width(IFACE_(tabs[i].label), text_size) / u + leading +
                          trailing + 3.0f * AGENT_TAB_ICON_GAP + 2.0f / u;
     tabs[i].w = std::max(tabs[i].w, wanted);
     extra += tabs[i].w - g_tab_metrics[i].w;
   }
-  const float spare = AGENT_TAB_X_GENERATIONS - (AGENT_TAB_X_SPLAT + AGENT_TAB_W_SPLAT) -
+  const float spare = AGENT_TAB_X_GENERATIONS - (AGENT_TAB_X_ADDON + AGENT_TAB_W_ADDON) -
                       6.0f;
   const float growth = extra > 0.0f ? std::min(1.0f, spare / extra) : 0.0f;
   for (int i = 0; i < AGENT_TAB_COUNT; i++) {
     tabs[i].w = g_tab_metrics[i].w + (tabs[i].w - g_tab_metrics[i].w) * growth;
-    if (i > 0 && i <= AGENT_TAB_SPLAT) {
+    if (i > 0 && i <= AGENT_TAB_ADDON) {
       const float gap = g_tab_metrics[i].x -
                         (g_tab_metrics[i - 1].x + g_tab_metrics[i - 1].w);
       tabs[i].x = tabs[i - 1].x + tabs[i - 1].w + gap;
@@ -340,10 +300,11 @@ void agent_ui_layout_build(const int window_w,
   r_layout->hdr_new_chat = f.disc(AGENT_HDR_BTN2_CX, hdr_cy, AGENT_HDR_BTN_R);
   r_layout->hdr_checkpoints = f.disc(AGENT_HDR_BTN3_CX, hdr_cy, AGENT_HDR_BTN_R);
   r_layout->hdr_rules = f.disc(AGENT_HDR_BTN4_CX, hdr_cy, AGENT_HDR_BTN_R);
+  r_layout->hdr_scenes = f.disc(AGENT_HDR_BTN5_CX, hdr_cy, AGENT_HDR_BTN_R);
 
   const float handwriting_cx = AGENT_CARD_X + card_w - AGENT_SEG_X - AGENT_HDR_BTN_R;
   r_layout->hdr_handwriting = f.disc(handwriting_cx, hdr_cy, AGENT_HDR_BTN_R);
-  r_layout->hdr_title_cx = (r_layout->hdr_rules.xmax +
+  r_layout->hdr_title_cx = (r_layout->hdr_scenes.xmax +
                             r_layout->hdr_handwriting.xmin) * 0.5f;
   r_layout->hdr_title_y = f.y(AGENT_CARD_Y + AGENT_CARD_HEADER_H * 0.5f);
 
@@ -397,6 +358,8 @@ void agent_ui_layout_build(const int window_w,
   r_layout->chip_auto = f.box(scribble_x, chip_y, AGENT_CHIP_AUTO_W, AGENT_CHIP_H);
   r_layout->chip_model = f.box(scribble_x, chip_y, AGENT_CHIP_MODEL_W, AGENT_CHIP_H);
   r_layout->model_form = AgentModelChipForm::Full;
+  r_layout->chip_engine = f.box(scribble_x, chip_y, AGENT_CHIP_MODEL_W, AGENT_CHIP_H);
+  r_layout->engine_icon_only = false;
   r_layout->chip_reading = f.box(scribble_x, chip_y, AGENT_CHIP_READING_W, AGENT_CHIP_H);
   r_layout->chip_clear = f.box(scribble_x, chip_y, AGENT_CHIP_CLEAR_W, AGENT_CHIP_H);
   /* Generate keeps the artboard's right inset against whatever card width
@@ -426,24 +389,59 @@ void agent_ui_layout_fit_controls(AgentIslandLayout &layout, const AgentIslandSt
   in.voice_capturing = state.voice_capturing;
   in.voice_status = state.voice_status;
   in.model_available = state.model_available;
-  in.model_label = state.model_label;
+  in.chip_badge = state.model_source_label;
+  in.chip_name = state.model_chip_name;
+  in.engine_available = state.engine_available;
+  in.engine_name = state.engine_chip_name;
+  in.translate = [](const char *msgid) -> const char * { return IFACE_(msgid); };
   const AgentChipMetrics metrics{AGENT_CHIP_ICON * u,
                                  AGENT_CHIP_ICON_GAP * u,
                                  AGENT_CHIP_PAD_X * u,
                                  AGENT_SWITCH_W * u,
                                  AGENT_CHIP_CLEAR_W * u,
                                  AGENT_CHIP_WAVE_W * u,
-                                 size};
+                                 size,
+                                 u};
+  /* The provider controls set their words semibold (agent_ui_provider.cc),
+   * the badge a size down: measured at the size it is drawn. */
+  const auto measure = [&](const char *label) { return ui::mixar_text_width(label, size); };
+  const auto measure_strong = [&](const char *label, const float ratio) {
+    return agent_ui_provider_text_width(label, size * ratio, AGENT_PROVIDER_WEIGHT_STRONG);
+  };
   AgentChipForms chips[AGENT_CHIP_SLOT_COUNT];
-  agent_chip_forms(
-      in, metrics, [&](const char *label) { return ui::mixar_text_width(label, size); }, chips);
+  agent_chip_forms(in, metrics, measure, measure_strong, chips);
 
-  const float span = layout.btn_generate.xmin - layout.chip_upload.xmin;
+  /* Refine, then Revert while a refinement can be undone, step leftwards off
+   * Send at the row's own gap — the moodboard node's arrangement. Square at
+   * the chip height. Chat tabs only: the generation panes have no composer. */
+  layout.btn_refine = {};
+  layout.btn_revert = {};
+  float row_end = layout.btn_generate.xmin;
+  if (agent_ui_tab_shows_chat(AgentTabId(state.active_tab))) {
+    const float side = BLI_rctf_size_y(&layout.btn_generate);
+    auto step_left = [&](rctf &rect) {
+      rect = layout.btn_generate;
+      rect.xmax = row_end - gap;
+      rect.xmin = rect.xmax - side;
+      row_end = rect.xmin;
+    };
+    if (state.prompt_refined) {
+      step_left(layout.btn_revert);
+    }
+    step_left(layout.btn_refine);
+  }
+
+  const float span = row_end - layout.chip_upload.xmin;
   const AgentChipFit fit = agent_chip_fit(chips, span, gap);
   layout.compact_reference = fit.compact_reference;
   std::copy_n(fit.form, int(AGENT_CHIP_SLOT_COUNT), layout.chip_form);
+  /* Model forms: Full, Full with the name elided, Label, Icon (the painter
+   * elides the name into the width); past them the chip is dropped. */
   const int model_form = fit.form[AGENT_CHIP_SLOT_MODEL];
-  layout.model_form = model_form < 3 ? AgentModelChipForm(model_form) : AgentModelChipForm::Icon;
+  layout.model_form = model_form <= 1 ? AgentModelChipForm::Full :
+                      model_form == 2 ? AgentModelChipForm::Label :
+                                        AgentModelChipForm::Icon;
+  layout.engine_icon_only = fit.form[AGENT_CHIP_SLOT_ENGINE] >= 1;
 
   float x = layout.chip_upload.xmin;
   auto place = [&](rctf &rect, const float w) {
@@ -457,6 +455,7 @@ void agent_ui_layout_fit_controls(AgentIslandLayout &layout, const AgentIslandSt
   place(layout.chip_voice, fit.width[AGENT_CHIP_SLOT_VOICE]);
   place(layout.chip_auto, fit.width[AGENT_CHIP_SLOT_AUTO]);
   place(layout.chip_model, fit.width[AGENT_CHIP_SLOT_MODEL]);
+  place(layout.chip_engine, fit.width[AGENT_CHIP_SLOT_ENGINE]);
   place(layout.chip_reading, fit.width[AGENT_CHIP_SLOT_READING]);
   place(layout.chip_clear, fit.width[AGENT_CHIP_SLOT_CLEAR]);
 }

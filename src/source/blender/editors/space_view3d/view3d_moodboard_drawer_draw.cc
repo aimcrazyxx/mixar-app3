@@ -19,12 +19,13 @@
 #include <cmath>
 #include <cstring>
 
-#include "BLI_math_base.h"
-#include "BLI_rect.h"
+#include "BLI_math_base_c.hh"
+#include "BLI_rect.hh"
 
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
 #include "BLF_api.hh"
+#include "BLT_translation.hh"
 
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
@@ -95,7 +96,7 @@ void draw_grip(const float x_right, const float y_centre)
     GPU_scissor(pane.xmin, pane.ymin, clip_w, BLI_rcti_size_y(&pane));
     rctf tab;
     BLI_rctf_rcti_copy(&tab, &pane);
-    MIXAR_THEME_LOAD(outer_green, CinemaPillOnB);
+    MIXAR_THEME_LOAD(outer_green, Selected);
     MIXAR_THEME_LOAD(inner_dark, ViewportFill);
     /* Fade across the visible tab, reaching near-black at the panel seam.
      * Only the outer corners round; extending a hidden right cap would leave
@@ -108,7 +109,7 @@ void draw_grip(const float x_right, const float y_centre)
 
   const int font = BLF_default();
   BLF_size(font, 12.0f * scale);
-  const char *label = "Moodboard";
+  const char *label = IFACE_("Moodboard");
   const size_t label_len = strlen(label);
   const float text_w = BLF_width(font, label, label_len);
   const float text_h = BLF_height_max(font);
@@ -212,9 +213,11 @@ void view3d_moodboard_drawer_region_draw(const bContext *C, ARegion *region)
     const float radius = std::min(VIEW3D_MOODBOARD_DRAWER_RADIUS * scale,
                                   0.5f * (panel.xmax - panel.xmin));
     ui::draw_roundbox_corner_set(ui::CNR_TOP_LEFT | ui::CNR_BOTTOM_LEFT);
+    float canvas[4];
+    ui::mixar_moodboard_canvas_color(canvas);
     ui::draw_roundbox_4fv_ex(&panel,
-                             /*inner1 (right)*/ ui::mixar_tokens::mixar_zen().canvas,
-                             /*inner2 (left)*/ ui::mixar_tokens::mixar_zen().canvas,
+                             /*inner1 (right)*/ canvas,
+                             /*inner2 (left)*/ canvas,
                              /*shade_dir*/ 0.0f,
                              ui::mixar_tokens::mixar_zen().border,
                              U.pixelsize,

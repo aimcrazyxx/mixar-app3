@@ -98,6 +98,9 @@ echo [4/8] Generating environment config header for: %MIXAR_ENV%...
 if not exist "%SOURCE_DIR%\source\creator" mkdir "%SOURCE_DIR%\source\creator"
 
 set "HEADER_FILE=%SOURCE_DIR%\source\creator\mixar_env_config.h"
+REM The crash log's symbolication block names the build (mixar_crash_info.cc).
+set "MIXAR_GIT_SHA=unknown"
+for /f "usebackq delims=" %%s in (`git -C "%ROOT_DIR%" rev-parse HEAD 2^>nul`) do set "MIXAR_GIT_SHA=%%s"
 set "HEADER_TMP=%HEADER_FILE%.tmp"
 
 REM Write to temp file first; only overwrite if content changed (preserves timestamp when unchanged,
@@ -110,6 +113,8 @@ echo.
 echo #define MIXAR_BASE_URL "%MIXAR_BACKEND_URL%"
 echo #define MIXAR_FRONTEND_BASE_URL "%MIXAR_FRONTEND_URL%"
 echo #define MIXAR_CURRENT_ENV "%MIXAR_ENV%"
+echo #define MIXAR_APP_VERSION "%MIXAR_VERSION%"
+echo #define MIXAR_GIT_SHA "%MIXAR_GIT_SHA%"
 echo.
 echo // Environment-specific macros for conditional compilation
 ) > "%HEADER_TMP%"
@@ -154,6 +159,7 @@ if not exist "%SOURCE_DIR%\scripts\mixar\config" mkdir "%SOURCE_DIR%\scripts\mix
 
 REM --- Visual Studio Environment (Ninja only) ---
 REM vcvarsall must be set up before cmake configure and before the build step.
+set "TOOLCHAIN_CMAKE_ARGS="
 if defined BUILD_WITH_NINJA (
     set "VCVARSALL="
     for %%E in (Community Professional Enterprise BuildTools) do (
@@ -168,12 +174,34 @@ if defined BUILD_WITH_NINJA (
         echo Error: Visual Studio 2022 not found. Install VS2022 with C++ workload.
         exit /b 1
     )
+    for %%V in ("!VCVARSALL!") do set "VC_TOOLS_VERSION_FILE=%%~dpVMicrosoft.VCToolsVersion.default.txt"
+    set "VS_TOOLSET_VERSION="
+    if exist "!VC_TOOLS_VERSION_FILE!" set /p VS_TOOLSET_VERSION=<"!VC_TOOLS_VERSION_FILE!"
+    if not defined VS_TOOLSET_VERSION (
+        echo Error: Visual Studio's default C++ toolset version was not found.
+        exit /b 1
+    )
     echo Setting up Visual Studio toolchain for Ninja...
-    call "!VCVARSALL!" x64
+    call "!VCVARSALL!" x64 -vcvars_ver=!VS_TOOLSET_VERSION!
     if !ERRORLEVEL! neq 0 (
         echo Error: Failed to initialize Visual Studio environment
         exit /b 1
     )
+    if not "!VCToolsVersion!"=="!VS_TOOLSET_VERSION!" (
+        echo Error: Could not activate MSVC !VS_TOOLSET_VERSION!. Open a fresh terminal and retry.
+        exit /b 1
+    )
+    REM A previous configure may still pin an older installed MSVC toolset.
+    REM Give CMake the active compiler explicitly so an update is discovered.
+    set "ACTIVE_CL=!VCToolsInstallDir!bin\Hostx64\x64\cl.exe"
+    if not exist "!ACTIVE_CL!" (
+        echo Error: Active Visual Studio x64 compiler was not found: !ACTIVE_CL!
+        exit /b 1
+    )
+    echo Compiler     : !ACTIVE_CL!
+    set "TOOLCHAIN_CMAKE_ARGS=-DCMAKE_C_COMPILER:FILEPATH="!ACTIVE_CL!" -DCMAKE_CXX_COMPILER:FILEPATH="!ACTIVE_CL!""
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%prepare_toolchain.ps1" -RootDir "%ROOT_DIR%" -BuildDir "%BUILD_ENV_DIR%" -Compiler "!ACTIVE_CL!"
+    if !ERRORLEVEL! neq 0 exit /b 1
 )
 
 REM --- CUDA / OptiX Selection ---
@@ -317,6 +345,12 @@ if defined BUILD_WITH_NINJA (
     )
 )
 
+REM Release PDBs for crash symbolication: on when the release pipeline sets
+REM MIXAR_DEBUG_SYMBOLS=1 (see cmake/mixar_overrides.cmake). The PDB is never
+REM installed (MIXAR_INSTALL_RELEASE_PDB stays OFF); CI uploads it instead.
+set "RELEASE_PDB=OFF"
+for %%F in (1 on yes y true) do if /i "%MIXAR_DEBUG_SYMBOLS%"=="%%F" set "RELEASE_PDB=ON"
+
 REM --- [5/8] CMake Configure ---
 REM Always configure after overlay, as build.sh does. Restored upstream CMake
 REM files can be older than build.ninja, so Ninja's timestamp check alone can
@@ -329,8 +363,9 @@ cmake -C "%CMAKE_DIR%\mixar_overrides.cmake" ^
     -S "%SOURCE_DIR%" ^
     -B "%BUILD_ENV_DIR%" ^
     -DCMAKE_BUILD_TYPE=%BLENDER_BUILD_ENV% ^
-    -DWITH_WINDOWS_RELEASE_PDB=OFF ^
+    -DWITH_WINDOWS_RELEASE_PDB=%RELEASE_PDB% ^
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ^
+    %TOOLCHAIN_CMAKE_ARGS% ^
     %CUDA_CMAKE_ARGS%
 
 if %ERRORLEVEL% neq 0 (
@@ -388,7 +423,7 @@ echo Found Python: %PYTHON_BIN%
 REM --- [7/8] Config File ---
 echo [7/8] Generating runtime configuration for bundle...
 set "BUNDLE_CONFIG_DIR=%BUILD_ENV_DIR%\bin\%BLENDER_VERSION%\config"
-"!PYTHON_BIN!" "%ROOT_DIR%\scripts\generate_config.py" --output "%BUNDLE_CONFIG_DIR%\mixar.json"
+"!PYTHON_BIN!" -s -B "%ROOT_DIR%\scripts\generate_config.py" --output "%BUNDLE_CONFIG_DIR%\mixar.json"
 if !ERRORLEVEL! neq 0 (
     echo Error: Failed to generate runtime configuration
     exit /b 1
@@ -400,10 +435,14 @@ set "SITE_PACKAGES=%PY_BASE%\%BLENDER_VERSION%\python\lib\site-packages"
 set "REQUIREMENTS_FILE=%SCRIPT_DIR%..\python_requirements.txt"
 
 REM Bootstrap pip if not available (Blender's embedded Python may lack it)
-"!PYTHON_BIN!" -m pip --version >nul 2>&1
+REM Ignore user-site packages so unrelated tools cannot satisfy or conflict with
+REM bundled dependencies; import checks must inspect the embedded installation.
+REM -B / --no-compile: the install ships no bytecode. The app caches it per user
+REM (PyConfig.pycache_prefix), so shipped .pyc files would never be read.
+"!PYTHON_BIN!" -s -B -m pip --version >nul 2>&1
 if !ERRORLEVEL! neq 0 (
     echo Bootstrapping pip with ensurepip...
-    "!PYTHON_BIN!" -m ensurepip --upgrade
+    "!PYTHON_BIN!" -s -B -m ensurepip --upgrade
     if !ERRORLEVEL! neq 0 (
         echo Error: Failed to bootstrap pip in embedded Python
         exit /b 1
@@ -413,23 +452,32 @@ if !ERRORLEVEL! neq 0 (
 echo Site-packages: %SITE_PACKAGES%
 if not exist "%SITE_PACKAGES%" mkdir "%SITE_PACKAGES%"
 
-"!PYTHON_BIN!" -m pip install --upgrade --target "%SITE_PACKAGES%" -r "%REQUIREMENTS_FILE%"
+"!PYTHON_BIN!" -s -B -m pip install --upgrade --no-compile --target "%SITE_PACKAGES%" -r "%REQUIREMENTS_FILE%"
 if !ERRORLEVEL! neq 0 (
     echo Error: Failed to install Python packages
     exit /b 1
 )
 
 REM Verify critical packages are importable by Blender's Python
-"!PYTHON_BIN!" -c "import websocket; print('  websocket-client:', websocket.__version__)"
+"!PYTHON_BIN!" -s -B -c "import websocket; print('  websocket-client:', websocket.__version__)"
 if !ERRORLEVEL! neq 0 (
     echo Error: websocket-client installed but not importable — site-packages path mismatch
     exit /b 1
 )
-"!PYTHON_BIN!" -c "import truststore; print('  truststore:', truststore.__version__)"
+"!PYTHON_BIN!" -s -B -c "import truststore; print('  truststore:', truststore.__version__)"
 if !ERRORLEVEL! neq 0 (
     echo Error: truststore installed but not importable — enterprise TLS trust would silently fall back to certifi
     exit /b 1
 )
+"!PYTHON_BIN!" -s -B "%ROOT_DIR%\scripts\check_python_runtime.py"
+if !ERRORLEVEL! neq 0 (
+    echo Error: Bundled MCP or PDF runtime dependencies failed to import
+    exit /b 1
+)
+REM The install ships no bytecode: a reused build tree keeps __pycache__ from
+REM older builds, and ensurepip (only when the embedded Python lacks pip) runs
+REM pip in a child Python without -B. Sweep whatever is left.
+for /d /r "%PY_BASE%\%BLENDER_VERSION%" %%D in (__pycache__) do if exist "%%D" rmdir /s /q "%%D"
 echo Successfully installed and verified Python packages
 
 echo.

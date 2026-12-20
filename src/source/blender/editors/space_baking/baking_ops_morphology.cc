@@ -20,6 +20,7 @@
 #include "BKE_image.hh"
 
 #include "IMB_imbuf.hh"
+#include "IMB_partial_update.hh"
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
@@ -88,7 +89,7 @@ static wmOperatorStatus dilate_exec(bContext *C, wmOperator *op)
     }
   }
 
-  BKE_image_mark_dirty(image, ibuf);
+  IMB_mark_dirty(ibuf);
   BKE_image_release_ibuf(image, ibuf, lock);
 
   WM_event_add_notifier(C, NC_IMAGE | NA_EDITED, image);
@@ -156,7 +157,7 @@ static wmOperatorStatus erode_exec(bContext *C, wmOperator *op)
     }
   }
 
-  BKE_image_mark_dirty(image, ibuf);
+  IMB_mark_dirty(ibuf);
   BKE_image_release_ibuf(image, ibuf, lock);
 
   WM_event_add_notifier(C, NC_IMAGE | NA_EDITED, image);
@@ -235,7 +236,7 @@ static wmOperatorStatus sobel_edge_detect_exec(bContext *C, wmOperator *op)
     }
   }
 
-  BKE_image_mark_dirty(image, ibuf);
+  IMB_mark_dirty(ibuf);
   BKE_image_release_ibuf(image, ibuf, lock);
 
   WM_event_add_notifier(C, NC_IMAGE | NA_EDITED, image);
@@ -266,7 +267,7 @@ void BAKING_OT_dilate(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  blender::ed::baking::define_image_name_property(ot->srna, "image", "Image");
+  blender::ed::baking::define_image_name_property(ot->srna, "image", N_("Image"));
   RNA_def_int(ot->srna, "width", 1024, 1, 32768, "Width", "", 1, 32768);
   RNA_def_int(ot->srna, "height", 1024, 1, 32768, "Height", "", 1, 32768);
   RNA_def_int(ot->srna, "radius", 1, 1, 50, "Radius", "", 1, 50);
@@ -284,7 +285,7 @@ void BAKING_OT_erode(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  blender::ed::baking::define_image_name_property(ot->srna, "image", "Image");
+  blender::ed::baking::define_image_name_property(ot->srna, "image", N_("Image"));
   RNA_def_int(ot->srna, "width", 1024, 1, 32768, "Width", "", 1, 32768);
   RNA_def_int(ot->srna, "height", 1024, 1, 32768, "Height", "", 1, 32768);
   RNA_def_int(ot->srna, "radius", 1, 1, 50, "Radius", "", 1, 50);
@@ -302,7 +303,7 @@ void BAKING_OT_sobel_edge_detect(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  blender::ed::baking::define_image_name_property(ot->srna, "image", "Image");
+  blender::ed::baking::define_image_name_property(ot->srna, "image", N_("Image"));
   RNA_def_int(ot->srna, "width", 1024, 1, 32768, "Width", "", 1, 32768);
   RNA_def_int(ot->srna, "height", 1024, 1, 32768, "Height", "", 1, 32768);
 }

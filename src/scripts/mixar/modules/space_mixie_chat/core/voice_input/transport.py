@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 import websocket
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_
 from mixar.modules.common.network.core.errors import classify_network_error, log_network_failure
 from ...constants import VOICE_FINAL_TIMEOUT_S, VOICE_SESSION_GRACE_S, VOICE_BUFFER_SECONDS
 from .audio_buffer import AudioBuffer
@@ -70,7 +71,7 @@ class Transport:
             self.token = current
         try:
             return websocket.create_connection(self.url, timeout=10,
-                                                header={'Authorization': 'Bearer ' + self.token})
+                                                header=self._upgrade_headers())
         except websocket.WebSocketBadStatusException as exc:
             # FastAPI rejects unauthenticated WebSocket upgrades with HTTP 403.
             # Retry only that handshake (or 401), before Start or any audio.
@@ -92,7 +93,18 @@ class Transport:
             self.token = token
             # A rejection here propagates: no refresh loop or audio replay.
             return websocket.create_connection(self.url, timeout=10,
-                                                header={'Authorization': 'Bearer ' + self.token})
+                                                header=self._upgrade_headers())
+
+    def _upgrade_headers(self):
+        """Bearer token plus the build's version: a backend deploy routes a
+        client version to its fleet by ``X-Client-Version``."""
+        headers = {'Authorization': 'Bearer ' + self.token}
+        try:
+            from mixar.modules.common.api.client_version import client_version_headers
+            headers.update(client_version_headers())
+        except Exception:
+            pass
+        return headers
 
     def run(self):
         ws = None
@@ -113,7 +125,7 @@ class Transport:
                                 'buffered_audio_seconds': self.audio.bytes_pending / 32000}))
             ready = json.loads(ws.recv())
             if ready.get('type') != 'ready':
-                self.emit({'type': 'error', 'message': ready.get('message', 'Voice input unavailable.')})
+                self.emit({'type': 'error', 'message': ready.get('message', n_('Voice input unavailable.'))})
                 return
             max_seconds = ready.get('max_duration_seconds')
             if type(max_seconds) is not int or not 1 <= max_seconds <= 600:
@@ -186,7 +198,10 @@ class Transport:
                 failure = classify_network_error(exc, self.url)
                 log_network_failure(logger, failure, 'dictation')
                 try:
-                    self.emit({'type': 'error', 'message': f'Voice connection failed ({failure.support_code}). Please try again.'})
+                    # The coordinator translates this on the main thread (no bpy here).
+                    self.emit({'type': 'error', 'support_code': failure.support_code,
+                               'message': n_('Voice connection failed ({code}). Please try again.').format(
+                                   code=failure.support_code)})
                 except queue.Full:
                     pass
         finally:

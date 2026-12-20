@@ -12,8 +12,8 @@
 #include <algorithm>
 #include <cmath>
 
-#include "BLI_rect.h"
-#include "BLI_utildefines.h"
+#include "BLI_rect.hh"
+#include "BLI_utildefines.hh"
 
 #include "GPU_immediate.hh"
 #include "GPU_state.hh"
@@ -440,8 +440,12 @@ void agent_ui_icon_draw(const AgentIcon icon,
       glyph_agent(cx, cy, s, color);
       break;
     case AGENT_ICON_VIDEO:
+    case AGENT_ICON_ADDON:
+    case AGENT_ICON_ATTACH:
+    case AGENT_ICON_FOLDER:
     case AGENT_ICON_RULES:
     case AGENT_ICON_SIGNATURE:
+    case AGENT_ICON_SPARKLE:
       agent_ui_tab_icon_draw(icon, cx, cy, s, color);
       break;
     case AGENT_ICON_SPLAT:

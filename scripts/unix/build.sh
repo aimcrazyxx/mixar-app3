@@ -12,6 +12,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/settings.sh"
 
+# GUI terminals can omit Homebrew from PATH even when CMake is installed.
+# Keep an explicitly configured CMake first; only discover a fallback if absent.
+if ! command -v cmake >/dev/null 2>&1 && [ "$(uname -s)" = Darwin ]; then
+    for mixar_cmake_bin in /opt/homebrew/bin /usr/local/bin /Applications/CMake.app/Contents/bin; do
+        if [ -x "$mixar_cmake_bin/cmake" ]; then
+            export PATH="$PATH:$mixar_cmake_bin"
+            break
+        fi
+    done
+fi
+if ! command -v cmake >/dev/null 2>&1; then
+    echo "CMake is required but was not found on PATH. Install CMake, then run make build again." >&2
+    exit 1
+fi
+
 # Use MIXAR_ENV directly from settings.sh (already exported there)
 # Blender always builds in Release mode for optimal performance
 BLENDER_BUILD_ENV="Release"
@@ -28,6 +43,8 @@ mkdir -p "${BUILD_ENV_DIR}"
 
 # Generate environment configuration header
 echo "Generating environment configuration for: $MIXAR_ENV"
+# The crash log's symbolication block names the build (mixar_crash_info.cc).
+MIXAR_GIT_SHA="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
 mkdir -p "$SOURCE_DIR/source/creator"
 cat > "$SOURCE_DIR/source/creator/mixar_env_config.h" << EOF
 #pragma once
@@ -37,6 +54,8 @@ cat > "$SOURCE_DIR/source/creator/mixar_env_config.h" << EOF
 #define MIXAR_BASE_URL "$MIXAR_BACKEND_URL"
 #define MIXAR_FRONTEND_BASE_URL "$MIXAR_FRONTEND_URL"
 #define MIXAR_CURRENT_ENV "$MIXAR_ENV"
+#define MIXAR_APP_VERSION "$MIXAR_VERSION"
+#define MIXAR_GIT_SHA "$MIXAR_GIT_SHA"
 
 // Environment-specific macros for conditional compilation
 EOF
@@ -239,17 +258,20 @@ if [[ -n "$PYTHON_BIN" ]]; then
         # Force pip to install to the embedded Python's site-packages
         # Use --no-user to prevent installation to user site-packages
         # Use --target to specify the exact location
-        if "$PYTHON_BIN" -m pip install --no-user --target "$SITE_PACKAGES" -r "$REQUIREMENTS_FILE"; then
+        # --target alone leaves old package files beside newly resolved metadata.
+        # -B / --no-compile: the bundle ships no bytecode. The app caches it per
+        # user (PyConfig.pycache_prefix), so shipped .pyc files are never read.
+        if "$PYTHON_BIN" -B -m pip install --upgrade --no-user --no-compile --target "$SITE_PACKAGES" -r "$REQUIREMENTS_FILE"; then
             echo "Successfully installed Python packages to embedded Python site-packages"
             # truststore is what lets the app trust corporate root CAs; a
             # silent fallback to certifi would only surface at a customer.
-            if ! "$PYTHON_BIN" -c "import truststore" 2>/dev/null; then
+            if ! "$PYTHON_BIN" -B -c "import truststore" 2>/dev/null; then
                 echo "Error: truststore installed but not importable from the embedded Python"
                 exit 1
             fi
         elif command -v pip3 >/dev/null 2>&1; then
             echo "Embedded pip failed, trying system pip with --target..."
-            if pip3 install --target "$SITE_PACKAGES" -r "$REQUIREMENTS_FILE"; then
+            if pip3 install --upgrade --no-compile --target "$SITE_PACKAGES" -r "$REQUIREMENTS_FILE"; then
                 echo "Successfully installed Python packages using system pip"
             else
                 echo "Warning: Failed to install Python packages from requirements file"
@@ -261,44 +283,25 @@ if [[ -n "$PYTHON_BIN" ]]; then
         echo "Warning: Requirements file not found at: $REQUIREMENTS_FILE"
         exit 1
     fi
+    "$PYTHON_BIN" -B "$ROOT_DIR/scripts/check_python_runtime.py"
 else
-    echo "Warning: Python binary not found under: $PY_BASE/$BLENDER_VERSION/python/bin"
+    echo "Error: Python binary not found under: $PY_BASE/$BLENDER_VERSION/python/bin" >&2
+    exit 1
 fi
 
 # Re-sign the dev build with a stable identity so macOS Keychain "Always
 # Allow" persists across rebuilds (opt-in via MIXAR_DEV_SIGN_ID in .env; see
-# scripts/unix/setup_dev_codesign.sh). Without this the linker's ad-hoc
-# signature changes every build, and Keychain re-prompts for the
-# MixarSafeStorage login tokens on each rebuild. Only the main executable is
-# signed — the process's code identity is what Keychain ACLs match on.
-# Release/notarization signing lives in package.sh and is unaffected.
-if [[ "$PLATFORM" == "macOS" && -n "${MIXAR_DEV_SIGN_ID:-}" ]]; then
-    MIXAR_APP_BINARY="$BUILD_ENV_DIR/bin/Mixar.app/Contents/MacOS/Mixar"
-    # get-task-allow keeps the binary attachable by lldb, matching what an
-    # ad-hoc dev signature allows.
-    DEV_SIGN_ENTITLEMENTS="$BUILD_ENV_DIR/dev_codesign_entitlements.plist"
-    cat > "$DEV_SIGN_ENTITLEMENTS" << 'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.get-task-allow</key>
-    <true/>
-</dict>
-</plist>
-EOF
-    echo "Signing dev build with identity: $MIXAR_DEV_SIGN_ID"
-    if codesign --force --sign "$MIXAR_DEV_SIGN_ID" \
-        --entitlements "$DEV_SIGN_ENTITLEMENTS" "$MIXAR_APP_BINARY"; then
-        echo "Dev codesign OK — Keychain 'Always Allow' will persist across rebuilds."
-    else
-        echo "Warning: dev codesign failed. The build is still usable, but Keychain"
-        echo "will re-prompt after every rebuild. Create the identity with:"
-        echo "  ./scripts/unix/setup_dev_codesign.sh"
-    fi
+# scripts/unix/setup_dev_codesign.sh). install.sh runs the same step, since the
+# CMake install target re-copies the executable ad-hoc signed.
+if [[ "$PLATFORM" == "macOS" ]]; then
+    "$SCRIPT_DIR/dev_codesign.sh" "$BUILD_ENV_DIR/bin/Mixar.app/Contents/MacOS/Mixar"
 fi
 
 # Done
 echo "=== Build Complete ==="
 echo "Python packages installed from: $REQUIREMENTS_FILE"
-echo "Run Mixar using: $BUILD_ENV_DIR/bin/Mixar.app/Contents/MacOS/Mixar"
+if [[ "$PLATFORM" == "macOS" ]]; then
+    echo "Run Mixar using: $BUILD_ENV_DIR/bin/Mixar.app/Contents/MacOS/Mixar"
+else
+    echo "Run Mixar using: $BUILD_ENV_DIR/bin/mixar"
+fi

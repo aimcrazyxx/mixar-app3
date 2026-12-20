@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "GPU_immediate.hh"
 #include "UI_interface.hh"
 #include "agent_ui_icons.hh"
@@ -145,6 +145,49 @@ void agent_ui_tab_icon_draw(AgentIcon icon, float cx, float cy, float size, cons
       const float line[][2] = {{-.12f, y}, {.12f, y}};
       stroke_path(line, 2, cx, cy, size, weight, false, color);
     }
+    return;
+  }
+  if (icon == AGENT_ICON_ATTACH) {
+    static const float clip[][2] = {
+        {.18f, .04f}, {-.12f, -.26f}, {-.23f, -.28f}, {-.32f, -.22f},
+        {-.35f, -.12f}, {-.30f, -.02f}, {.10f, .38f}, {.23f, .41f},
+        {.35f, .35f}, {.40f, .23f}, {.37f, .10f}, {-.03f, -.30f},
+        {-.18f, -.40f}, {-.34f, -.37f}, {-.44f, -.24f}, {-.45f, -.08f},
+        {-.37f, .06f}, {-.02f, .41f}};
+    stroke_path(clip, 18, cx, cy, size, weight * 0.8f, false, color);
+    return;
+  }
+  if (icon == AGENT_ICON_FOLDER) {
+    /* A folder: the body with its tab raised on the upper left. */
+    static const float folder[][2] = {
+        {-.38f, -.28f}, {-.38f, .28f}, {-.08f, .28f}, {.02f, .18f}, {.38f, .18f}, {.38f, -.28f},
+    };
+    static const float lip[][2] = {{-.38f, .06f}, {.38f, .06f}};
+    stroke_path(folder, 6, cx, cy, size, weight, true, color);
+    stroke_path(lip, 2, cx, cy, size, weight, false, color);
+    return;
+  }
+  if (icon == AGENT_ICON_SPARKLE) {
+    /* One large four-point star and a small one above right: the outline
+     * pinches between the points, so it reads as a sparkle, not a cross. */
+    static const float big[][2] = {
+        {-.08f, .38f}, {.02f, .06f}, {.30f, -.04f}, {.02f, -.14f},
+        {-.08f, -.42f}, {-.18f, -.14f}, {-.44f, -.04f}, {-.18f, .06f}};
+    static const float small[][2] = {
+        {.28f, .44f}, {.31f, .31f}, {.42f, .28f}, {.31f, .25f},
+        {.28f, .12f}, {.25f, .25f}, {.14f, .28f}, {.25f, .31f}};
+    stroke_path(big, 8, cx, cy, size, weight, true, color);
+    stroke_path(small, 8, cx, cy, size, weight * 0.8f, true, color);
+    return;
+  }
+  if (icon == AGENT_ICON_ADDON) {
+    /* A puzzle piece: a square with one tab on top and one on the right. */
+    static const float piece[][2] = {
+        {-.34f, -.34f}, {-.34f, .22f}, {-.10f, .22f}, {-.10f, .34f},
+        {.10f, .34f},   {.10f, .22f},  {.22f, .22f},  {.22f, .10f},
+        {.34f, .10f},   {.34f, -.10f}, {.22f, -.10f}, {.22f, -.34f},
+    };
+    stroke_path(piece, 12, cx, cy, size, weight, true, color);
     return;
   }
   if (icon != AGENT_ICON_VIDEO) {

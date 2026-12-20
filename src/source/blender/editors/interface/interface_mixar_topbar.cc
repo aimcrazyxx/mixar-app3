@@ -13,12 +13,13 @@
  * them out, sizes them and dispatches their clicks — only the pixels are
  * ours. Colours and chrome label scale live in `UI_mixar_chrome.hh`
  * (UI.svg 1x: slider track 225x28 rx7 #1D1D1D with a 106x23 rx7 #393939
- * thumb inset 2px; Cinema pill 150x27 fully rounded, #3F3F3F hairline
- * border, flat label and flat green fill). Geometry stays on the layout.
+ * thumb inset 2px; Cinema pill with shared toolbar-height rounded geometry, #3F3F3F hairline
+ * border, shared horizontal Cinema gradients, film-strip icon and small rounded
+ * "BETA" stage-tag label). Geometry stays on the layout.
  * Compact is the chrome host; these widgets keep the UI.svg sizes rather
  * than Compact's 32-unit control height.
  *
- * Cinema, viewport shading, and account chips are panes (`MIXAR_GLASS_PILL`);
+ * Viewport shading and account chips are panes (`MIXAR_GLASS_PILL`);
  * the slider track/thumb and the account avatar disc stay flat — grooves and
  * pictures must not show the bar through them.
  */
@@ -35,9 +36,9 @@
 #include "WM_types.hh"
 #include "UI_view2d.hh"
 
-#include "BLI_math_base.h"
-#include "BLI_rect.h"
-#include "BLI_string.h"
+#include "BLI_math_base_c.hh"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
 
 #include "GPU_state.hh"
 
@@ -50,17 +51,23 @@
 #include "interface_mixar_card_paint.hh"
 #include "interface_mixar_profile_card.hh"
 #include "UI_mixar_theme.hh"
+#include "mixar/cinema_label.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender::ui {
 
 /* Resolve against the whole window after native layout. Paint, hit tests and
- * QA all receive these final button rectangles. Workspace tabs keep their
- * natural widths; the Workspaces menu owns access to the ones that overflow. */
+ * QA all receive these final button rectangles. Workspace tabs that would
+ * reach the switch overflow into a dropdown placed, with the New Workspace
+ * "+", right after the last visible tab (`interface_mixar_topbar_tabs.cc`). */
 void mixar_topbar_center_mode_slider(const bContext *C, ARegion *region, Block *block)
 {
   const ScrArea *area = C ? CTX_wm_area(C) : nullptr;
+  /* Only the topbar's own header: a popup opened from it (the splash from the
+   * Mixar icon) keeps the topbar as context area, and centring its Zen/Engine
+   * buttons would move them out of the popup. */
   if (!area || area->spacetype != SPACE_TOPBAR || !region ||
+      region->regiontype != RGN_TYPE_HEADER ||
       RGN_ALIGN_ENUM_FROM_MASK(region->alignment) == RGN_ALIGN_RIGHT)
   {
     return;
@@ -89,14 +96,16 @@ void mixar_topbar_center_mode_slider(const bContext *C, ARegion *region, Block *
                       view2d_scale_get_x(&region->v2d);
   BLI_rctf_translate(&left->rect, delta, 0);
   BLI_rctf_translate(&right->rect, delta, 0);
+  /* Keep the native hit rectangles and painted track equally tall, with the
+   * original header center retained at every UI scale. */
+  const float center_y = BLI_rctf_cent_y(&left->rect);
+  const float half_height = mixar_chrome::slider_height * UI_SCALE_FAC * 0.5f /
+                            view2d_scale_get_y(&region->v2d);
+  left->rect.ymin = right->rect.ymin = center_y - half_height;
+  left->rect.ymax = right->rect.ymax = center_y + half_height;
   const float limit = left->rect.xmin - 8.0f * UI_SCALE_FAC;
-  for (Button &but : block->buttons()) {
-    const bool workspace = but.type == ButtonType::Tab ||
-                          (but.optype && STREQ(but.optype->idname, "WORKSPACE_OT_add"));
-    if (workspace && but.rect.xmax > limit) {
-      but.flag |= UI_HIDDEN;
-    }
-  }
+  /* Tabs past the switch overflow into the dropdown; "+" stays beside them. */
+  mixar_topbar_fit_workspace_tabs(C, block, limit);
   block_bounds_calc(block);
 }
 
@@ -180,64 +189,20 @@ void draw_slider_right(Button *but, const rcti *rect)
   draw_label_centred(rect, but->drawstr.c_str(), slider_label, label_scale);
 }
 
-/**
- * "Cinema Mode": fully rounded pill — the design's dark chip at rest, the
- * whole pill filled green while directing.
- *
- * No separate switch widget: the fill is the state. A knob read as "here is
- * a control inside a button" when the button already IS the control.
- *
- * FLAT, fill and label alike. The green used to ramp top to bottom
- * (`CinemaPillOnB` -> `CinemaPillOnA`) and the resting label left to right
- * (#505050 -> white); both read as decoration on a control whose only job is
- * to say on or off. One colour per state: the fill is `CinemaPillOnB`, and
- * the label is white while directing and a step short of it at rest.
- */
+/** Cinema shares horizontal background and text ramps in Zen and Engine,
+ * with independently blended active endpoints. Native semantic selection remains separate from pressing. */
 void draw_cinema_pill(Button *but, const rcti *rect)
 {
-  uchar pill_on[4], pill_border[4], pill_border_on[4], pill_label_a[4], pill_label_b[4];
-  mixar_theme_copy_u(MixarThemeSlot::CinemaPillOnB, mixar_chrome::cinema_pill_fill_on_b, pill_on);
-  mixar_theme_copy_u(MixarThemeSlot::CinemaPillBorder, mixar_chrome::cinema_pill_border, pill_border);
-  mixar_theme_copy_u(MixarThemeSlot::CinemaPillBorderOn, mixar_chrome::cinema_pill_border_on, pill_border_on);
-  mixar_theme_copy_u(MixarThemeSlot::CinemaPillLabel, mixar_chrome::cinema_pill_label_a, pill_label_a);
-  mixar_theme_copy_u(MixarThemeSlot::CinemaPillLabelOn, mixar_chrome::cinema_pill_label_b, pill_label_b);
   rctf pill;
   mixar_card_rect_to_rctf(rect, &pill);
-  /* The design's pill is shorter than the topbar's button height; inset so
-   * it reads as a floating chip rather than a full-height slab. */
-  const float inset = 1.0f * UI_SCALE_FAC;
-  BLI_rctf_pad(&pill, -inset, -inset);
-
-  const float rad = BLI_rctf_size_y(&pill) * 0.5f;
   /* Operator press is separate from the semantic selected state. The central
-   * sampler reads `lit`, so holding the mouse never turns an idle pill green. */
+   * sampler reads `lit`, so holding the mouse never activates Cinema Mode. */
   const MixarInteraction motion = mixar_button_motion(*but);
   const float emphasis = motion.hover + (1.0f - motion.hover) * motion.press;
-  const float boost = 1.0f + 0.12f * motion.hover + (0.22f - 0.12f * motion.hover) * motion.press;
-  float fill[4];
-  mixar_card_to_float(pill_on, fill);
-  for (int i = 0; i < 3; i++) {
-    fill[i] = std::min(1.0f, fill[i] * boost);
-  }
-  /* Only semantic selection reveals the green, over the glass bed. */
-  fill[3] = motion.selected;
+  mixar_cinema_background(pill, motion.selected, emphasis);
 
-  GPU_blend(GPU_BLEND_ALPHA);
-  mixar_card_glass_round(&pill, rad, MIXAR_GLASS_PILL, 0.84f + 0.16f * emphasis);
-  draw_roundbox_corner_set(CNR_ALL);
-  draw_roundbox_4fv(&pill, true, rad, fill);
-  uchar border[4];
-  blend_color(pill_border,
-              pill_border_on,
-              motion.selected,
-              border);
-  const float border_alpha = 0.85f + 0.05f * motion.selected;
-  mixar_card_outline_round(&pill, rad, border, border_alpha + (1.0f - border_alpha) * emphasis);
-
-  /* One colour: white while directing, a step short of it at rest. */
-  uchar label[4];
-  blend_color(pill_label_a, pill_label_b, 0.8f + 0.2f * motion.selected, label);
-  draw_label_centred(rect, but->drawstr.c_str(), label, label_scale);
+  mixar_cinema_label(*rect, but->drawstr.c_str(), motion.selected,
+                      (but->flag & (BUT_DISABLED | BUT_INACTIVE)) != 0, but->icon);
 }
 
 /** Zen viewport shading pill: "Solid" / "Rendered". */

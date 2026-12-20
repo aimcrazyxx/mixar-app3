@@ -16,7 +16,8 @@ are a cross-language contract.
 
 **The dict's `mixar_agent_model_label` is the MODEL-ONLY label; the WM property
 of the same name receives the COMPOSED chip text** (`chip_text()`, built by
-`model_menu.chip_label` from the label, the saved thinking level and the BYOK
+`model_menu.chip_label` from the label, the level the turn runs at (saved,
+else the catalog default) and the BYOK
 flag: "GPT 5.6 Sol · High", or the BYOK indicator while a user key overrides
 the pick). Composing at the mirror boundary keeps the C++ side a plain string
 reader and the dict a faithful copy of the server payload.
@@ -36,6 +37,7 @@ import threading
 from typing import Any, Dict, Optional
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_
 
 from . import model_menu, preference_client
 
@@ -69,7 +71,7 @@ _epoch: int = 0
 _request_serial: int = 0
 _mutating: bool = False
 _RETRY_DELAY_S = 15.0
-PENDING_MESSAGE = "Saving agent model… Please wait before sending or changing models."
+PENDING_MESSAGE = n_("Saving agent model… Please wait before sending or changing models.")
 
 
 def mutation_pending() -> bool:
@@ -85,6 +87,7 @@ def begin_mutation() -> bool:
             return False
         _mutating = True
         _request_serial += 1
+    _mirror_busy()
     _redraw()
     return True
 
@@ -96,8 +99,29 @@ def end_mutation(epoch: int) -> bool:
         if epoch != _epoch:
             return False
         _mutating = False
+    _mirror_busy()
     _redraw()
     return True
+
+
+def _mirror_busy() -> None:
+    """The island picker's BUSY state follows the write barrier (the card
+    words its gate from it); the field mirror itself is unchanged."""
+    try:
+        from . import picker_mirror
+
+        picker_mirror.apply_to_wm()
+    except Exception as exc:  # noqa: BLE001 — a mirror write never blocks a save
+        logger.debug("Agent model picker mirror not refreshed: %s", exc)
+
+
+def invalidate_reads() -> None:
+    """Drop every read (and its retry) issued before now: the island toggle
+    and the key save / remove know a newer `byok_active` than a GET that was
+    already in flight, which would otherwise flip the thumb back."""
+    global _request_serial
+    with _lock:
+        _request_serial += 1
 
 
 def snapshot() -> Dict[str, Any]:
@@ -197,7 +221,9 @@ def chip_text() -> str:
     current = snapshot()
     return model_menu.chip_label(
         current["mixar_agent_model_label"],
-        current["mixar_agent_model_thinking"],
+        model_menu.effective_thinking(current["mixar_agent_model_provider"],
+                                      current["mixar_agent_model_id"],
+                                      current["mixar_agent_model_thinking"]),
         bool(current["mixar_agent_model_byok_active"]),
     )
 
@@ -225,6 +251,8 @@ def apply_to_wm(wm=None) -> None:
             # Properties not registered yet (UI auto-discovery is batched) —
             # the dict keeps the value and a later apply_to_wm picks it up.
             return
+    from . import picker_mirror
+    picker_mirror.apply_to_wm(target)
 
 
 # ---------------------------------------------------------------------------

@@ -39,9 +39,11 @@
 #include <ctime>
 #include <string>
 
-#include "BLI_listbase.h"
-#include "BLI_string.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_string.hh"
+#include "BLI_utildefines.hh"
+
+#include "BLT_translation.hh"
 
 #include "BKE_context.hh"
 #include "BKE_idtype.hh"
@@ -83,19 +85,22 @@ bool item_push(GenPaneData *data, GenItem **r_item)
   return true;
 }
 
-/** Every registered library, in preferences order, for the rail's list. */
+/** Every connected library, in preferences order, for the rail's list.
+ * "Mixar Generations" is left out: it is the AI generations source, and
+ * listing it again among the user's folders read as a second, stray copy. */
 void gather_libraries(GenPaneData *data)
 {
   for (const bUserAssetLibrary &lib_ref : U.asset_libraries) {
     const bUserAssetLibrary *lib = &lib_ref;
-    if (!lib->name[0]) {
+    if (!lib->name[0] || STREQ(lib->name, GENERATIONS_LIBRARY_NAME)) {
       continue;
     }
     data->lib_names.emplace_back(lib->name);
   }
 }
 
-/** What the caption calls an asset.
+/** What the caption calls an asset, translated (the gather runs per draw;
+ * `id_dir` keeps Blender's untranslated name for `wm.append`).
  *
  * Blender's own name for #ID_OB is "Object", but every Object in the
  * generations library is a generated mesh and the design's caption reads
@@ -104,14 +109,15 @@ void gather_libraries(GenPaneData *data)
 const char *asset_type_label(const ID_Type id_type)
 {
   if (id_type == ID_OB) {
-    return "Mesh";
+    return IFACE_("Mesh");
   }
   const char *name = BKE_idtype_idcode_to_name(short(id_type));
-  return name ? name : "Asset";
+  return name ? IFACE_(name) : IFACE_("Asset");
 }
 
 /** Read one library into the item list. \a only_name limits it to that
- * library; null takes every registered one.
+ * library; null takes every connected USER library (never the generations
+ * archive, which belongs to the AI generations source).
  *
  * \a reload drops the cached read first. Blender's asset list reads a library
  * ONCE and never notices a .blend appearing underneath it — which is exactly
@@ -122,7 +128,9 @@ void gather_assets(const bContext *C, GenPaneData *data, const char *only_name, 
 {
   for (const bUserAssetLibrary &lib_ref : U.asset_libraries) {
     const bUserAssetLibrary *lib = &lib_ref;
-    if (only_name && !STREQ(lib->name, only_name)) {
+    if (only_name ? !STREQ(lib->name, only_name) :
+                    STREQ(lib->name, GENERATIONS_LIBRARY_NAME))
+    {
       continue;
     }
     if (!lib->name[0] || !lib->dirpath[0]) {
@@ -213,7 +221,7 @@ void gather_media(const bContext *C, GenPaneData *data)
     BLI_strncpy(item->name, image->id.name + 2, sizeof(item->name));
     BLI_snprintf(item->key, sizeof(item->key), "media:%s", image->id.name + 2);
     BLI_strncpy(item->type_label,
-                (item->kind == GEN_ITEM_VIDEO) ? "Video" : "Image",
+                (item->kind == GEN_ITEM_VIDEO) ? IFACE_("Video") : IFACE_("Image"),
                 sizeof(item->type_label));
     BLI_strncpy(item->detail, prompt, sizeof(item->detail));
     BLI_strncpy(item->path, image->filepath, sizeof(item->path));
@@ -253,8 +261,8 @@ void gather_splats(const bContext *C, GenPaneData *data)
     item->kind = GEN_ITEM_SPLAT;
     BLI_strncpy(item->name, collection->id.name + 2, sizeof(item->name));
     BLI_snprintf(item->key, sizeof(item->key), "splat:%s", collection->id.name + 2);
-    BLI_strncpy(item->type_label, "Splat world", sizeof(item->type_label));
-    BLI_strncpy(item->detail, "In this file", sizeof(item->detail));
+    BLI_strncpy(item->type_label, IFACE_("Splat world"), sizeof(item->type_label));
+    BLI_strncpy(item->detail, IFACE_("In this file"), sizeof(item->detail));
   }
 }
 
@@ -302,7 +310,9 @@ void gather_jobs(const bContext *C, GenPaneData *data)
     gen_read_string(&row, "display_label", display, sizeof(display));
     gen_read_string(&row, "label", label, sizeof(label));
     BLI_strncpy(
-        item->name, display[0] ? display : (label[0] ? label : "Generating"), sizeof(item->name));
+        item->name,
+        display[0] ? display : (label[0] ? label : IFACE_("Generating")),
+        sizeof(item->name));
     BLI_snprintf(item->key, sizeof(item->key), "job:%s", job_id);
     gen_read_string(&row, "type_label", item->type_label, sizeof(item->type_label));
     gen_read_string(&row, "model_label", item->model_label, sizeof(item->model_label));
@@ -392,6 +402,7 @@ void agent_ui_generations_gather(const bContext *C, GenPaneData *r_data)
         &wm_ptr, "mixar_generations_selected", r_data->selected, sizeof(r_data->selected));
     gen_read_string(
         &wm_ptr, "mixar_generations_library", r_data->library, sizeof(r_data->library));
+    agent_ui_generations_read_multi(&wm_ptr, r_data);
     r_data->scroll = gen_read_float(&wm_ptr, "mixar_generations_scroll");
     r_data->library_scroll = gen_read_float(&wm_ptr, "mixar_generations_library_scroll");
     if (PropertyRNA *rev = RNA_struct_find_property(&wm_ptr, "mixar_generations_revision");
@@ -422,7 +433,12 @@ void agent_ui_generations_gather(const bContext *C, GenPaneData *r_data)
   gather_libraries(r_data);
 
   if (r_data->source == GEN_SOURCE_LIBRARY) {
-    gather_assets(C, r_data, r_data->library[0] ? r_data->library : nullptr, reload);
+    const char *only = r_data->library[0] ? r_data->library : nullptr;
+    gather_assets(C, r_data, only, reload);
+    /* Plain images and videos in the same folders: the asset list only sees
+     * datablocks marked inside .blend files, so a folder of pictures read
+     * as an empty library. */
+    agent_ui_generations_gather_files(C, r_data, only);
   }
   else {
     gather_jobs(C, r_data);

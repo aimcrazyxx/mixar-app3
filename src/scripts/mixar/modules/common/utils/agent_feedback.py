@@ -22,7 +22,14 @@ _REASON_KEY = "mixar_agent_gen_reason"
 
 
 def set_agent_gen_reason(context, message: str) -> None:
-    """Record why an agent-dispatched generation operator failed."""
+    """Record why an agent-dispatched generation operator failed. A job the
+    queue just refused for this connection keeps that reason over the
+    operator's own follow-up text ("already queued")."""
+    try:
+        from mixar.modules.common.job_queue.core.blocked_features import refusal
+        message = refusal() or message
+    except Exception:
+        pass
     try:
         context.window_manager[_REASON_KEY] = str(message)
     except Exception:
@@ -32,26 +39,57 @@ def set_agent_gen_reason(context, message: str) -> None:
 def clear_agent_gen_reason(context) -> None:
     """Clear any prior reason (call at the start of an agent-path execute)."""
     try:
+        from mixar.modules.common.job_queue.core.blocked_features import forget_refusal
+        forget_refusal()
+    except Exception:
+        pass
+    try:
         context.window_manager[_REASON_KEY] = ""
     except Exception:
         pass
 
 
 _REF_KEY = "mixar_agent_ref"
+_ORIGIN_KEY = "mixar_job_origin"
 
 
 def clear_agent_ref(context=None) -> None:
-    """Discard an unclaimed ref when its synchronous agent script ends."""
+    """Discard an unclaimed ref (and its MCP origin) when its synchronous agent
+    script ends, so a later manual generation never inherits either."""
     try:
         if context is None:
             import bpy
 
             context = bpy.context
         wm = context.window_manager
-        if _REF_KEY in wm.keys():
-            del wm[_REF_KEY]
+        for key in (_REF_KEY, _ORIGIN_KEY):
+            if key in wm.keys():
+                del wm[key]
     except Exception:
         pass
+
+
+def _read_agent_ref(context, clear: bool) -> dict:
+    raw = ""
+    try:
+        wm = context.window_manager
+        raw = wm.get(_REF_KEY, "") or ""
+        if clear and _REF_KEY in wm.keys():
+            del wm[_REF_KEY]
+    except Exception:
+        return {}
+
+    if not raw:
+        return {}
+    try:
+        import json
+
+        ref = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return {}
+    if not isinstance(ref, dict) or not ref.get("generation_id"):
+        return {}
+    return {str(k): v for k, v in ref.items()}
 
 
 def take_agent_ref(context) -> dict:
@@ -69,23 +107,30 @@ def take_agent_ref(context) -> dict:
     unreadable/unparseable/not-an-object yields ``{}`` (reporting is
     best-effort — it can never block an enqueue).
     """
-    raw = ""
+    return _read_agent_ref(context, clear=True)
+
+
+def peek_agent_ref(context) -> dict:
+    """The ref ``take_agent_ref`` will claim, left in place for the enqueue.
+
+    For an operator that must judge its input against the job's session (its
+    scene) before it enqueues."""
+    return _read_agent_ref(context, clear=False)
+
+
+def take_job_origin(context) -> str:
+    """Read and CLEAR the backend's MCP marker for this enqueue: ``"mcp"`` or "".
+
+    The backend's enqueue script sets ``mixar_job_origin`` beside the agent ref
+    when an external AI app (MCP) asked for the generation, so the job submit
+    can say so (``X-Mixar-Job-Origin``). Cleared like the ref so a later manual
+    generation never inherits it.
+    """
     try:
         wm = context.window_manager
-        raw = wm.get(_REF_KEY, "") or ""
-        if _REF_KEY in wm.keys():
-            del wm[_REF_KEY]
+        value = str(wm.get(_ORIGIN_KEY, "") or "")
+        if _ORIGIN_KEY in wm.keys():
+            del wm[_ORIGIN_KEY]
     except Exception:
-        return {}
-
-    if not raw:
-        return {}
-    try:
-        import json
-
-        ref = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        return {}
-    if not isinstance(ref, dict) or not ref.get("generation_id"):
-        return {}
-    return {str(k): v for k, v in ref.items()}
+        return ""
+    return "mcp" if value == "mcp" else ""

@@ -77,6 +77,10 @@ def test_the_stage_test_is_geometric_not_a_hover_state():
     neither can answer the very first press."""
     stage = _stage()
     assert "ui::region_but_find_rect_over(region, &point)" in stage
+    # This API accepts WINDOW pixels and does its own region/block conversion.
+    # The Scenes drawer and timeline offset the viewport, exposing a local-XY
+    # mistake even while the same control is visibly drawn at the right place.
+    assert "const rcti point = {event->xy[0], event->xy[0] + 1, event->xy[1], event->xy[1] + 1};" in stage
     assert "region_active_but_get" not in MOVE
 
 
@@ -119,8 +123,22 @@ def test_a_movement_key_pressed_off_the_stage_is_not_the_cameras():
     keys = modal[modal.index("director_move_from_key(event->type)") :]
     press = keys[keys.index("if (event->val == KM_PRESS) {") :]
     press = press[: press.index("data->held |= bit;")]
-    assert "if (!director_pointer_on_stage(C, event)) {" in press
+    assert "if (!data->looking && !director_pointer_on_stage(C, event)) {" in press
     assert "return OPERATOR_PASS_THROUGH;" in press
+
+
+def test_a_movement_key_pressed_during_a_look_drag_is_the_cameras():
+    """Driving while looking: the drag began on the stage, so the pointer is
+    the look handle until the button comes up, wherever it was dragged. The
+    stage test used to hand W to the chat bar or a card the drag crossed."""
+    modal = _modal()
+    keys = modal[modal.index("director_move_from_key(event->type)") :]
+    press = keys[keys.index("if (event->val == KM_PRESS) {") :]
+    press = press[: press.index("data->held |= bit;")]
+    guard = "if (!data->looking && !director_pointer_on_stage(C, event)) {"
+    assert guard in press
+    # `looking` is asked first, so a drag in flight never consults the stage.
+    assert guard.index("data->looking") < guard.index("director_pointer_on_stage")
 
 
 def test_a_key_the_walk_never_claimed_passes_its_release_on():
@@ -173,8 +191,9 @@ def test_a_timeline_move_is_not_undone_by_the_next_key():
     resync = _block(WALK, "bool walk_resync(")
     assert "data->matrix = camera->object_to_world();" in resync
     # Never through a stale pointer: the camera is re-resolved first.
-    assert "director_move_camera(CTX_data_scene(C), &locked)" in resync
-    assert resync.index("camera != data->camera") < resync.index("object_to_world()")
+    follow = "director_follow_move_camera(CTX_data_scene(C), data->camera, data->matrix)"
+    assert follow in resync
+    assert resync.index(follow) < resync.index("data->matrix = camera->object_to_world();")
     modal = _block(WALK, "wmOperatorStatus director_walk_modal(")
     assert "if (data->held == 0 && !walk_resync(C, data)) {" in modal
     assert "if (data->held == 0 && !data->looking && !walk_resync(C, data)) {" in modal

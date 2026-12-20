@@ -28,9 +28,11 @@
 #include <algorithm>
 #include <cstring>
 
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_utildefines.h"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_utildefines.hh"
+
+#include "BLT_translation.hh"
 
 #include "MEM_guardedalloc.h"
 
@@ -378,12 +380,12 @@ static const char *mention_kind_label(int kind)
 {
   switch (kind) {
     case 1:
-      return "Material";
+      return IFACE_("Material");
     case 2:
-      return "Asset";
+      return IFACE_("Asset");
     case 0:
     default:
-      return "Object";
+      return IFACE_("Object");
   }
 }
 

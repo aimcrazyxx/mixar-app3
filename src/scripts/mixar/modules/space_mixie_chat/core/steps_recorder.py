@@ -15,7 +15,7 @@ Runs on the main thread only (called from the executor timer callback).
 
 from mixar.config.logging_config import get_logger
 
-from ..constants import TEMP_PLACEHOLDER_PREFIX
+from ..constants import is_agent_reply
 from .capture_store import fetch_backend_image, save_captures
 from .steps_format import (
     apply_activity_to_bubble,
@@ -31,13 +31,13 @@ logger = get_logger(__name__)
 
 
 def _find_active_agent_bubble(scene):
-    """Return the most recent non-placeholder AGENT bubble, or None."""
+    """Return the latest agent response that can own tool activity."""
     messages = getattr(scene, "mixie_chat_messages", None)
     if not messages:
         return None
     for idx in range(len(messages) - 1, -1, -1):
         msg = messages[idx]
-        if msg.sender == 'AGENT' and not msg.bubble_id.startswith(TEMP_PLACEHOLDER_PREFIX):
+        if is_agent_reply(msg):
             return msg
     return None
 
@@ -138,10 +138,9 @@ def record_step_end(scene, request_id: str, result: dict, session_id: str = "") 
 def record_step_captures(scene, request_id: str, result: dict, session_id: str = "") -> None:
     """Attach capture tiles to an ALREADY finished step row.
 
-    The final render (`render_viewport(quality="final")`) replies late: the
-    executor closes the row with the deferral marker and the pixels arrive
-    minutes later from preview_deferral's poller. This hangs them under the
-    same row by request id.
+    For callers that receive image bytes after a terminal result. Deferred
+    preview renders instead call record_step_end with their terminal result,
+    so their row stays RUNNING until the native job finishes.
     """
     try:
         bubble = _find_bubble_with_step(scene, request_id)

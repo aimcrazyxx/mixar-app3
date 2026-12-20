@@ -8,24 +8,30 @@
 
 #include <cstring>
 
+#include <fmt/format.h>
+
 #include "MEM_guardedalloc.h"
 
-#include "BLI_listbase.h"
-#include "BLI_string_utf8.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_string_utf8.hh"
+#include "BLI_utildefines.hh"
 
 #include "BLT_translation.hh"
 
+#include "BKE_blender_project.hh"
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
 #include "BKE_undo_system.hh"
+#include "BKE_undo_tabs.hh"
 
+#include "ED_mixar_undo.hh"
 #include "ED_screen.hh"
 #include "ED_space_api.hh"
 
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
 #include "UI_mixar_chrome.hh"
+#include "UI_mixar_credits_banner.hh"
 #include "UI_resources.hh"
 #include "UI_view2d.hh"
 
@@ -98,7 +104,14 @@ static void topbar_main_region_init(wmWindowManager *wm, ARegion *region)
   WM_event_add_keymap_handler(&region->runtime->handlers, keymap);
 }
 
-static void topbar_operatortypes() {}
+static void topbar_operatortypes()
+{
+  /* Mixar: the whole-window out-of-credits banner. The top bar is the one
+   * space every main window has, so it hosts the registration. */
+  ED_mixar_credits_banner_register();
+  /* Mixar per-tab undo (M4): Edit > Undo Whole Document. */
+  WM_operatortype_append(ED_OT_undo_whole_document);
+}
 
 static void topbar_keymap(wmKeyConfig * /*keyconf*/) {}
 
@@ -189,6 +202,51 @@ static void topbar_header_region_message_subscribe(const wmRegionMessageSubscrib
       mbus, &workspace->id, workspace, WorkSpace, tools, &msg_sub_value_region_tag_redraw);
 }
 
+static void recent_files_menu_label(ui::Layout &layout, const StringRef text)
+{
+  /* Label without icon space, fully aligned to the left. */
+  ui::Block *block = layout.block();
+  ui::block_layout_set_current(block, &layout);
+  ui::Button *but = ui::uiDefBut(
+      block, ui::ButtonType::Label, text, 0, 0, 200, UI_UNIT_Y, nullptr, 0.0, 0.0, "");
+  ui::button_drawflag_enable(but, ui::BUT_TEXT_LEFT);
+}
+
+static int recent_files_menu_list(const bContext *C, ui::Layout &layout, const int rows)
+{
+  const std::optional<std::string> project_name = BKE_blender_project_read_callback(
+      CTX_data_main(C), [](const bke::BlenderProject *project) -> std::optional<std::string> {
+        if (project == nullptr) {
+          return std::nullopt;
+        }
+        return std::string(project->get_name());
+      });
+  if (!project_name) {
+    return template_recent_files(&layout, rows);
+  }
+
+  /* Project and other recent files separately. Project and other labels
+   * are added afterwards, so we can hide them if they are empty. */
+  ui::Layout &project_title = layout.column(false);
+  const int found_project = template_recent_files(&layout, rows, ui::RecentFilesFilter::Project);
+  ui::Layout &other_title = layout.column(false);
+  const int found_other = template_recent_files(&layout, rows, ui::RecentFilesFilter::Other);
+
+  if (found_project) {
+    recent_files_menu_label(project_title,
+                            fmt::format(fmt::runtime(IFACE_("Project: {}")), *project_name));
+  }
+  if (found_other) {
+    if (found_project) {
+      other_title.separator();
+    }
+    recent_files_menu_label(other_title,
+                            found_project ? IFACE_("Other Recent Files") : IFACE_("Recent Files"));
+  }
+
+  return found_project + found_other;
+}
+
 static void recent_files_menu_draw(const bContext *C, Menu *menu)
 {
   ui::Layout &layout = *menu->layout;
@@ -199,7 +257,7 @@ static void recent_files_menu_draw(const bContext *C, Menu *menu)
   }
   else {
     const int limit = std::min<int>(U.recent_files, 20);
-    if (template_recent_files(&layout, limit) != 0) {
+    if (recent_files_menu_list(C, layout, limit) != 0) {
       layout.separator();
       PointerRNA search_props = layout.op(
           "WM_OT_search_single_menu", IFACE_("More..."), ICON_VIEWZOOM);
@@ -231,11 +289,27 @@ static void undo_history_draw_menu(const bContext *C, Menu *menu)
     return;
   }
 
+  /* Mixar per-tab undo: under the flag the menu of a tab's window lists that
+   * tab's steps only. A document step ("Original", a file load) is not a
+   * per-tab jump target (BKE_undosys_tab_step_load refuses it), so listing it
+   * was a row that always failed (review 2026-09-30, finding 5). A window on
+   * no tab lists everything. */
+  const bool per_tab = BKE_undo_tabs_enabled();
+  /* The window's tab, as the undo operators read it (review 2026-10-01). */
+  wmWindow *menu_win = CTX_wm_window(C);
+  const uint32_t current_tab = (per_tab && menu_win && menu_win->scene &&
+                                !BKE_undo_tab_scene_is_lane(menu_win->scene)) ?
+                                   BKE_undo_tab_uid_for_scene(CTX_data_main(C), menu_win->scene) :
+                                   UNDO_TAB_DOCUMENT;
+  auto step_hidden = [&](const UndoStep &us) {
+    return per_tab && current_tab != UNDO_TAB_DOCUMENT && us.mixar_tab_uid != current_tab;
+  };
+
   int undo_step_count = 0;
   int undo_step_count_all = 0;
   for (UndoStep &us : wm->runtime->undo_stack->steps.items_reversed()) {
     undo_step_count_all += 1;
-    if (us.skip) {
+    if (us.skip || step_hidden(us)) {
       continue;
     }
     undo_step_count += 1;
@@ -250,16 +324,19 @@ static void undo_history_draw_menu(const bContext *C, Menu *menu)
 
   /* Reverse the order so the most recent state is first in the menu. */
   int i = undo_step_count_all - 1;
-  for (UndoStep *us = static_cast<UndoStep *>(wm->runtime->undo_stack->steps.last); us;
-       us = us->prev, i--)
-  {
-    if (us->skip) {
+  for (UndoStep *us = wm->runtime->undo_stack->steps.last(); us; us = us->prev, i--) {
+    if (us->skip || step_hidden(*us)) {
       continue;
     }
     if (!(undo_step_count % col_size)) {
       column = &split.column(false);
     }
-    const bool is_active = (us == wm->runtime->undo_stack->step_active);
+    /* Mixar per-tab undo: the marker is the tab's cursor, the step this tab
+     * currently reflects, not the document's active step. */
+    const UndoStep *active_step = (current_tab != UNDO_TAB_DOCUMENT) ?
+                                      BKE_undosys_tab_cursor(wm->runtime->undo_stack, current_tab) :
+                                      wm->runtime->undo_stack->step_active;
+    const bool is_active = (us == active_step);
     ui::Layout &row = column->row(false);
     row.enabled_set(!is_active);
     PointerRNA op_ptr = row.op("ED_OT_undo_history",
@@ -294,6 +371,7 @@ void ED_spacetype_topbar()
 
   st->spaceid = SPACE_TOPBAR;
   STRNCPY_UTF8(st->name, "Top Bar");
+  st->struct_size = sizeof(SpaceTopBar);
 
   st->create = topbar_create;
   st->free = topbar_free;

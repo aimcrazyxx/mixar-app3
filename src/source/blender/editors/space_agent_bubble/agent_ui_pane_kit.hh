@@ -40,7 +40,7 @@
 
 #pragma once
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "UI_mixar_theme.hh"
 #include "UI_mixar_tokens.hh"
 
@@ -97,8 +97,6 @@ struct Block;
 #define PANE_COL_WASH_BOTTOM MIXAR_THEME_BRACE(PaneWash) /* #131413 */
 #define PANE_COL_CHIP {ui::mixar_tokens::mixar_zen().control[0], ui::mixar_tokens::mixar_zen().control[1], ui::mixar_tokens::mixar_zen().control[2], ui::mixar_tokens::mixar_zen().control[3]}        /* #313131 params chip / track */
 #define PANE_COL_PILL {ui::mixar_tokens::mixar_zen().selected[0], ui::mixar_tokens::mixar_zen().selected[1], ui::mixar_tokens::mixar_zen().selected[2], ui::mixar_tokens::mixar_zen().selected[3]}        /* #484848 value pill / thumb */
-#define PANE_COL_PILL_DIM MIXAR_THEME_BRACE(PanePillDim)    /* #3C3C3C recessed value */
-#define PANE_COL_PILL_ON MIXAR_THEME_BRACE(PanePillOn)     /* #474747 ON pill */
 #define PANE_COL_ACTION {ui::mixar_tokens::mixar_zen().action[0], ui::mixar_tokens::mixar_zen().action[1], ui::mixar_tokens::mixar_zen().action[2], ui::mixar_tokens::mixar_zen().action[3]}      /* #1D1D1D bottom chips */
 #define PANE_COL_GENERATE {ui::mixar_tokens::mixar_zen().primary[0], ui::mixar_tokens::mixar_zen().primary[1], ui::mixar_tokens::mixar_zen().primary[2], ui::mixar_tokens::mixar_zen().primary[3]}    /* #1A4026 */
 #define PANE_COL_BOX {ui::mixar_tokens::mixar_zen().input[0], ui::mixar_tokens::mixar_zen().input[1], ui::mixar_tokens::mixar_zen().input[2], ui::mixar_tokens::mixar_zen().input[3]}         /* #121212 prompt box */
@@ -179,11 +177,12 @@ rctf pane_prompt_field_rect(const rctf &box, float u);
  * overlapping clicks, so a floating row makes the params unreachable). */
 float pane_bottom_row_ymin(const rctf &box, float u);
 /**
- * Generate chip rect, sized for \a label (defaults to "Generate"). Busy labels
- * like "Generating (3)" outgrow the idle chip, so every pane that paints a
- * live queue label must pass it here — thumbs stop at this rect's left edge.
+ * Generate chip rect, sized for \a label (null: the translated "Generate").
+ * Busy labels like "Generating (3)" outgrow the idle chip, so every pane that
+ * paints a live queue label must pass it here — thumbs stop at this rect's
+ * left edge. \a label is measured as given: pass it already translated.
  */
-rctf pane_generate_rect(const rctf &box, float u, const char *label = "Generate");
+rctf pane_generate_rect(const rctf &box, float u, const char *label = nullptr);
 
 /** True when \a prop_id has no catalog `visible_if`, or the live sibling
  * values match. Missing `mixar_visible_if` metadata fails open. */
@@ -200,7 +199,7 @@ float pane_dropdown_chip_w(const char *label, float u);
 rctf pane_segmented_layout(
     float x, float y_top, const char *const *labels, int count, float u, rctf *r_segs);
 
-/** Measured ON/OFF toggle width. */
+/** Measured ON/OFF toggle width (\a label as drawn; ON/OFF translated). */
 float pane_onoff_chip_w(const char *label, float u);
 
 /** \} */
@@ -305,7 +304,8 @@ float pane_ref_thumbs_paint(Image *const *images,
 void pane_but_tooltip_owned(ui::Button *but, const char *text);
 
 /**
- * The Generate button's label for \a active_jobs already in the queue.
+ * The Generate button's label for \a active_jobs already in the queue,
+ * translated (it is both measured and drawn).
  *
  * "Generate" when nothing is active; "Generating (N)" when any matched job is
  * already RUNNING_*; "Queued (N)" when every matched job is still PENDING /

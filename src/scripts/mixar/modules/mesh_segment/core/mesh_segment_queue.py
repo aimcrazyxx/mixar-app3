@@ -19,9 +19,12 @@ from mixar.modules.common.analytics.draft_events import note_generation_submitte
 from mixar.modules.common.api.services.job_queue_service import (
     get_job_queue_service,
 )
+from mixar.modules.common.i18n import n_, rpt_
 from mixar.modules.common.job_queue import Job, get_queue
 from mixar.modules.common.job_queue.core.job import FAILED_BACKEND_STATUSES
 from mixar.modules.common.job_queue.constants import FEATURE_MESH_SEGMENT
+from mixar.modules.common.job_queue.core.helpers import create_scene_flag_listener
+from mixar.modules.common.job_queue.core.queue_download import job_scene
 from mixar.modules.common.job_queue.core.queue_manager import FeatureQueue
 
 logger = get_logger(__name__)
@@ -100,24 +103,14 @@ class MeshSegmentJob(Job):
         self.queue_position = inner.get("queue_position") or 0
 
         if status == "PENDING":
-            try:
-                scene = bpy.context.scene
-                scene.mixie_mesh_segment_status = "pending"
-                scene.mixie_mesh_segment_current_step = "Queued"
-            except Exception:
-                pass
+            self._set_scene_status("pending", n_("Queued"))
             return ("WAIT", [])
         if status in ("SUBMITTED", "POLLING"):
             if not self._processing_started:
                 self._processing_started = True
                 import time
                 self.poll_start_time = time.time()
-            try:
-                scene = bpy.context.scene
-                scene.mixie_mesh_segment_status = "processing"
-                scene.mixie_mesh_segment_current_step = "Processing..."
-            except Exception:
-                pass
+            self._set_scene_status("processing", n_("Processing..."))
             return ("RUN", [])
         if status == "DONE":
             result = inner.get("result") or {}
@@ -125,7 +118,7 @@ class MeshSegmentJob(Job):
                 self._result_data = result
             return ("DONE", [])
         if status in FAILED_BACKEND_STATUSES:
-            self.error = inner.get("error", "Mesh segmentation failed")
+            self.error = (inner.get("error") or "Mesh segmentation failed")
             self.user_message = inner.get("user_message", "") or "Mesh segmentation failed"
             return ("FAIL", [])
         return ("WAIT", [])
@@ -164,9 +157,9 @@ class MeshSegmentJob(Job):
             on_error("Mesh has no UV map — segmentation results need UVs to apply")
             return True
 
-        # Update scene properties
+        # Update the job's tab, not whichever tab the window shows.
         try:
-            scene = bpy.context.scene
+            scene = job_scene(self)
             scene.mixie_mesh_segment_is_processing = False
             scene.mixie_mesh_segment_status = "completed"
             scene.mixie_mesh_segment_result = str(island_labels)
@@ -179,17 +172,30 @@ class MeshSegmentJob(Job):
     def get_poll_interval(self):
         return 2.0
 
+    def _set_scene_status(self, status: str, step: str) -> None:
+        """Progress for the job's own tab (gone tab: nothing to update)."""
+        try:
+            scene = job_scene(self)
+            scene.mixie_mesh_segment_status = status
+            scene.mixie_mesh_segment_current_step = step
+        except Exception:
+            pass
+
 
 # ---------------------------------------------------------------------------
 # Enqueue helpers
 # ---------------------------------------------------------------------------
 
 
-def _reject(message: str) -> None:
-    """Log + surface an enqueue rejection on the scene's error property."""
-    logger.error("[MeshSegment] %s", message)
+def _reject(message: str, **fields) -> None:
+    """Log + surface an enqueue rejection on the scene's error property.
+
+    ``message`` is an English template: the log keeps English, the error
+    shown in the UI is translated.
+    """
+    logger.error("[MeshSegment] %s", message.format(**fields))
     try:
-        bpy.context.scene.mixie_mesh_segment_error = message
+        bpy.context.scene.mixie_mesh_segment_error = rpt_(message).format(**fields)
     except Exception:  # noqa: BLE001 — no scene (headless) — logging is enough
         pass
 
@@ -208,10 +214,10 @@ def enqueue_mesh_segment_job(
     # would spend a job and then apply nothing (see MeshSegmentJob.handle_result).
     mesh_obj = bpy.data.objects.get(mesh_object_name)
     if mesh_obj is None or mesh_obj.type != 'MESH' or mesh_obj.data is None:
-        _reject(f"Mesh object '{mesh_object_name}' not found")
+        _reject(n_("Mesh object '{name}' not found"), name=mesh_object_name)
         return None
     if not mesh_obj.data.uv_layers:
-        _reject("Mesh has no UV map — segmentation results need UVs to apply")
+        _reject(n_("Mesh has no UV map — segmentation results need UVs to apply"))
         return None
 
     try:
@@ -251,31 +257,18 @@ def enqueue_mesh_segment_job(
 _listener_attached = False
 
 
-def _on_queue_changed(queue: FeatureQueue) -> None:
-    """Sync mesh segment progress to queue activity."""
+def _clear_error(scene) -> None:
     try:
-        scene = bpy.context.scene
-    except Exception:
-        return
-    if scene is None:
-        return
+        scene.mixie_mesh_segment_error = ""
+    except (AttributeError, TypeError):
+        pass
 
-    has_work = queue.has_active_work()
-    was_processing = bool(getattr(scene, "mixie_mesh_segment_is_processing", False))
 
-    if has_work and not was_processing:
-        try:
-            scene.mixie_mesh_segment_is_processing = True
-            scene.mixie_mesh_segment_error = ""
-        except (AttributeError, TypeError):
-            pass
-        return
-
-    if not has_work and was_processing:
-        try:
-            scene.mixie_mesh_segment_is_processing = False
-        except (AttributeError, TypeError):
-            pass
+# Flags the tabs that submitted the active jobs, never the shown tab, and
+# clears each tab's old error as it starts (also while another tab's job runs).
+_on_queue_changed = create_scene_flag_listener(
+    "mixie_mesh_segment_is_processing", on_scene_start=_clear_error,
+)
 
 
 def _get_mesh_segment_queue() -> FeatureQueue:

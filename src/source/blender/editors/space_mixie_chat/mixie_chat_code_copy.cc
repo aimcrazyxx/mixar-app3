@@ -30,10 +30,12 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_rect.h"
-#include "BLI_time.h"
+#include "BLI_rect.hh"
+#include "BLI_time.hh"
 
 #include "BKE_context.hh"
+
+#include "BLT_translation.hh"
 
 #include "DNA_scene_types.h"
 #include "DNA_space_types.h"
@@ -47,6 +49,7 @@
 #include "WM_api.hh"
 
 #include "mixie_chat_intern.hh"
+#include "mixie_chat_markdown_intern.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -75,7 +78,7 @@ static SpaceMixieChat *get_space_mixie_chat(const bContext *C)
   /* SPACE_AGENT_BUBBLE has a layout-compatible spacedata struct. */
   if (area && (area->spacetype == SPACE_AGENT_BUBBLE))
   {
-    return static_cast<SpaceMixieChat *>(area->spacedata.first);
+    return area->spacedata.first_as<SpaceMixieChat>();
   }
   return nullptr;
 }
@@ -104,7 +107,8 @@ void mixie_chat_code_hits_forget(const MixieChatRuntime *rt)
   }
 }
 
-void mixie_chat_md_seg_record(const rctf *text_rect, bool mono, int font_size)
+void mixie_chat_md_seg_record(const rctf *text_rect, bool mono, int font_size, int item,
+                              MarkdownTextLayout layout)
 {
   if (!g_collect_rt || g_collect_msg < 0 || g_collect_seg < 0) {
     return;
@@ -112,7 +116,8 @@ void mixie_chat_md_seg_record(const rctf *text_rect, bool mono, int font_size)
   MarkdownSegHit hit;
   hit.text_rect = *text_rect;
   hit.message_index = g_collect_msg;
-  hit.seg_index = g_collect_seg;
+  hit.seg_index = mixie_chat_md_unit(g_collect_seg, item);
+  hit.layout = layout;
   hit.mono = mono;
   hit.font_size = font_size;
   g_collect_rt->md_seg_hits.append(hit);
@@ -183,7 +188,7 @@ void mixie_chat_code_chip_draw(float right_x, float top_y, float scale_factor, i
    * SIZE, not scale_factor: the markdown draw path always passes
    * scale_factor 1.0, so px constants scaled by it ignore the UI scale and
    * the label came out illegibly small on scaled displays. */
-  const char *label = copied ? "Copied \xE2\x9C\x94" : "Copy";
+  const char *label = copied ? IFACE_("Copied \xE2\x9C\x94") : IFACE_("Copy");
   int label_size = int(float(font_size) * 0.95f);
   if (label_size < 12) {
     label_size = 12;
@@ -271,10 +276,54 @@ bool mixie_chat_code_hits_hover(MixieChatRuntime *rt,
 /** \name Click Dispatch
  * \{ */
 
+const char *chat_ui_markdown_segment_text(const char *metadata_json,
+                                          int seg_index,
+                                          bool code_only,
+                                          bool display_text)
+{
+  if (!metadata_json || metadata_json[0] == '\0' || seg_index < 0) {
+    return nullptr;
+  }
+  const int item = (seg_index >> 16) - 1;
+  seg_index &= 0xFFFF;
+  int segment_count = 0;
+  const MarkdownSegment *segments = markdown_segments_get_cached(metadata_json, &segment_count);
+  if (seg_index >= segment_count) {
+    return nullptr;
+  }
+  const MarkdownSegmentType type = segments[seg_index].type;
+  if (item >= 0) {
+    if (code_only) {
+      return nullptr;
+    }
+    if (type == MD_SEGMENT_LIST) {
+      if (item >= segments[seg_index].item_count) {
+        return nullptr;
+      }
+      const char *raw = segments[seg_index].items[item];
+      return display_text ? chat_ui_rich_plain_text(raw) : raw;
+    }
+    return type == MD_SEGMENT_TABLE ? chat_ui_table_cell_text(segments[seg_index].text, item) :
+                                      nullptr;
+  }
+  if (code_only) {
+    if (type != MD_SEGMENT_CODE_BLOCK) {
+      return nullptr;
+    }
+  }
+  else if (type != MD_SEGMENT_CODE_BLOCK && type != MD_SEGMENT_PARAGRAPH &&
+           type != MD_SEGMENT_HEADING && type != MD_SEGMENT_QUOTE)
+  {
+    return nullptr;
+  }
+  return segments[seg_index].text;
+}
+
 const char *mixie_chat_message_segment_text(const bContext *C,
                                             int message_index,
                                             int seg_index,
-                                            bool code_only)
+                                            bool code_only,
+                                            bool display_text)
 {
   Scene *scene = CTX_data_scene(C);
   if (!scene) {
@@ -306,7 +355,7 @@ const char *mixie_chat_message_segment_text(const bContext *C,
   RNA_property_string_get(&msg_ptr, meta_prop, meta_buf);
   /* The parse cache keys on content, so the text stays valid after the
    * buffer is freed (it points into the cached segments). */
-  const char *text = chat_ui_markdown_segment_text(meta_buf, seg_index, code_only);
+  const char *text = chat_ui_markdown_segment_text(meta_buf, seg_index, code_only, display_text);
   MEM_delete_void(static_cast<void *>(meta_buf));
   return text;
 }

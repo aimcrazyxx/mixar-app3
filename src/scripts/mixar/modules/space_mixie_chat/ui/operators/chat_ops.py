@@ -10,8 +10,7 @@ Core send-message operator for Agent mode with WebSocket streaming.
 Generate mode is delegated to generate_ops.py.
 """
 
-import os
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor
 
 import bpy
 from bpy.types import Operator
@@ -19,22 +18,28 @@ from bpy.types import Operator
 from mixar.config.logging_config import get_logger
 from mixar.modules.common.analytics.capture import capture
 from mixar.modules.common.analytics.constants import EVENT_MESSAGE_SENT
+from mixar.modules.common.analytics.essential_events import capture_agent_message, capture_generate_message
+from mixar.modules.common.analytics.journey_events import note_deferred
+from mixar.modules.common.i18n import iface_, rpt_
 
 from ...constants import DEV_MODE, MAX_MESSAGE_LENGTH, SessionState
 from ...core.performance_metrics import get_metrics
 from ...core import (
-    encode_attachment_for_upload,
     get_session_manager,
 )
+from ...core.attachment_encoding import encode_outgoing_attachments
 from ...core.attachment_names import resolve_attachment_names
+from ...core.attachment_pairing import legacy_attachment_names, pair_names_with_images
 from ...core.composer_send import (
-    HINT_QUEUED,
     OutgoingMessage,
+    can_compose,
     can_send,
+    joins_running_task,
     model_change_pending,
     is_interjection,
     send_user_message,
 )
+from ...core import held_sends
 from ...core.connection_manager import get_connection_manager
 from ...core.jsonrpc_client import get_jsonrpc_client
 from ...core.message_helpers import add_turn_placeholder
@@ -95,18 +100,33 @@ class MIXIE_CHAT_OT_send_message(Operator):
         description="Send shortcut text while preserving the main composer draft",
     )
 
+    preserve_composer: bpy.props.BoolProperty(
+        options={'HIDDEN', 'SKIP_SAVE'},
+        description="Leave draft text, media, and viewport marks in the composer",
+    )
+
     @classmethod
     def poll(cls, context):
-        """Idle, modifying, awaiting input — or busy while the run is open
-        (the message joins the run). One predicate for every send surface."""
-        allowed, reason = can_send(context.scene)
+        """Idle, modifying, awaiting input — or busy: the message joins the
+        open run, or waits for it (core/held_sends.py). One predicate for
+        every send surface."""
+        allowed, reason = can_compose(context.scene)
         if not allowed:
+            # Signed out while a refused guest session is retried: let the
+            # send through so it can say why in the chat (`execute`).
+            from .auth_ops import guest_seat_pending
+            if guest_seat_pending():
+                return True
             cls.poll_message_set(reason)
         return allowed
 
     def execute(self, context):
         from ...core.attachment_validation import pending_video_attachments
-        if model_change_pending(context.scene) or pending_video_attachments(context.scene):
+        if self.preserve_composer and not self.message_override.strip():
+            return {'CANCELLED'}
+        if model_change_pending(context.scene) or (
+            not self.preserve_composer and pending_video_attachments(context.scene)
+        ):
             self.report({'WARNING'}, can_send(context.scene)[1])
             return {'CANCELLED'}
         metrics = get_metrics()
@@ -114,19 +134,13 @@ class MIXIE_CHAT_OT_send_message(Operator):
 
         scene = context.scene
 
-        # Check if Generate mode - delegate to generate_ops
-        if scene.mixie_chat_mode == 'GENERATE':
-            capture(EVENT_MESSAGE_SENT, {
-                "mode": "generate",
-                "has_attachments": bool(len(scene.mixie_chat_pending_attachments)),
-                "generate_type": getattr(scene, "mixie_chat_generate_type", "") or None,
-            }, context=context)
+        if not self.preserve_composer and scene.mixie_chat_mode == 'GENERATE':
+            capture_generate_message(context)
             metrics.stop_timer('send_message_total')
             return generate_ops.execute_generate_mode(self, context)
 
-        # Library mode: the typed text searches the asset library (empty = show
-        # everything); results render as clickable thumbnails, no backend call.
-        if scene.mixie_chat_mode == 'LIBRARY':
+        # Library mode searches locally and renders the results as thumbnails.
+        if not self.preserve_composer and scene.mixie_chat_mode == 'LIBRARY':
             from ...core import library_browse
             capture(EVENT_MESSAGE_SENT, {"mode": "library"}, context=context)
             metrics.stop_timer('send_message_total')
@@ -144,6 +158,10 @@ class MIXIE_CHAT_OT_send_message(Operator):
         # A turn is streaming and the run is open: this message joins it. The
         # streaming turn's loader and bubbles stay untouched.
         interjecting = is_interjection(scene)
+        steering = joins_running_task(scene)
+        held = held_sends.is_flushing()  # a queued message: text only, never the composer's media
+        keep_media = held or self.preserve_composer
+        plain = is_modify or is_awaiting_input or keep_media
 
         # Scribble: handwriting still on the chat canvas, or still being
         # converted, belongs to THIS message. Flush the canvas and, if a
@@ -158,6 +176,7 @@ class MIXIE_CHAT_OT_send_message(Operator):
                 scribble.flush_pending_ink()
                 if scribble.defer_until_idle(_send_when_handwriting_lands):
                     self.report({'INFO'}, "Converting handwriting…")
+                    note_deferred(self.bl_idname)
                     metrics.stop_timer('send_message_total')
                     return {'CANCELLED'}
             except Exception as e:  # noqa: BLE001
@@ -167,7 +186,7 @@ class MIXIE_CHAT_OT_send_message(Operator):
         message_text = (self.message_override or scene.mixie_chat_input).strip()
         pending_attachments = scene.mixie_chat_pending_attachments
 
-        if not (is_modify or is_awaiting_input):
+        if not plain:
             try:
                 from mixar.modules.scribble_mark.core import chat_bridge
                 chat_bridge.flush_for_send(context)
@@ -197,7 +216,8 @@ class MIXIE_CHAT_OT_send_message(Operator):
         mark_context = None
 
         project_context = None
-        if scene.mixie_chat_mode == 'ADDON_PROJECT' and not (is_modify or is_awaiting_input):
+        if (scene.mixie_chat_mode == 'ADDON_PROJECT'
+            and not (is_modify or is_awaiting_input or self.preserve_composer)):
             if not str(getattr(scene, "mixie_addon_project_id", "") or ""):
                 from mixar.modules.addon_project.ui.operators import (
                     ensure_addon_project_ready,
@@ -225,49 +245,67 @@ class MIXIE_CHAT_OT_send_message(Operator):
         if len(message_text) > MAX_MESSAGE_LENGTH:
             self.report(
                 {'WARNING'},
-                f"Message too long: {len(message_text)} chars (max {MAX_MESSAGE_LENGTH})"
+                rpt_("Message too long: {count} chars (max {max})").format(
+                    count=len(message_text), max=MAX_MESSAGE_LENGTH)
             )
             return {'CANCELLED'}
 
-        capture(EVENT_MESSAGE_SENT, {
-            "mode": "addon_project" if scene.mixie_chat_mode == 'ADDON_PROJECT' else "agent",
-            "has_attachments": bool(len(pending_attachments)),
-            "is_modify": is_modify,
-            "is_awaiting_input": is_awaiting_input,
-            "plan_enabled": bool(getattr(scene, "mixie_chat_plan_enabled", False)),
-            "auto_mode": bool(getattr(scene, "mixie_chat_auto_mode", False)),
-            "model": getattr(scene, "mixie_chat_model", "") or None,
-        }, context=context)
-
-        # Dev mode: simulate response without backend
         if DEV_MODE:
+            capture_agent_message(context, [] if self.preserve_composer else pending_attachments,
+                                  is_modify, is_awaiting_input,
+                                  message_bytes=len(message_text.encode('utf-8')))
             return self._execute_dev_mode(context, message_text)
 
         connection_manager = get_connection_manager()
         ws_client = get_jsonrpc_client()
 
         if not connection_manager.is_connected or not ws_client:
-            self.report({'ERROR'}, "Not connected to server")
+            # Signed out with no guest (its retry is pending): the chat says
+            # why instead of a bare status-bar error. The draft is kept.
+            from .auth_ops import guest_seat_unavailable
+            if not guest_seat_unavailable(scene):
+                self.report({'ERROR'}, "Not connected to server")
             return {'CANCELLED'}
 
         if not ws_client.connection_id:
             self.report({'ERROR'}, "WebSocket not ready — no connection ID")
             return {'CANCELLED'}
 
+        # The turn is streaming but its run is not open yet: nothing to join.
+        # Hold the words (a "Queued" bubble) and send them the moment the run
+        # opens or the turn ends. Attachments and marks stay in the composer
+        # and go with that send.
+        if not self.message_override and held_sends.should_hold(scene):
+            if not message_text:
+                self.report({'WARNING'}, "Add a message to send while Mixie works")
+                return {'CANCELLED'}
+            held_sends.hold(scene, message_text)
+            scene.mixie_chat_input = ""
+            redraw_chat_areas()
+            self.report({'INFO'}, "Message queued")
+            return {'FINISHED'}
+
         # Finalize the annotated previews after preflight. Clean companions
         # belong only to the outgoing encoding list, never the composer/history.
-        outgoing_attachments = list(pending_attachments)
-        if not (is_modify or is_awaiting_input):
+        outgoing_attachments = [] if keep_media else list(pending_attachments)
+        if not plain:
             try:
                 from mixar.modules.scribble_mark.core import chat_bridge
                 mark_context, mark_notes = chat_bridge.prepare_for_send(scene)
                 outgoing_attachments = chat_bridge.preview.outgoing_attachments(scene)
                 for note in mark_notes:
-                    self.report({'INFO'}, f"Marks: {note}")
+                    self.report({'INFO'}, rpt_("Marks: {note}").format(note=rpt_(note)))
             except Exception as e:  # noqa: BLE001
                 # The words are a complete request on their own; never lose a
                 # message because the marks could not be assembled.
                 logger.debug("scribble marks skipped on send: %s", e, exc_info=True)
+
+        # The finalized outgoing payload determines usage, not merely opening
+        # Sketch or keeping a previously sent drawing in the scene.
+        capture_agent_message(context, [] if keep_media else pending_attachments, is_modify,
+                              is_awaiting_input, mark_context,
+                              message_bytes=len(message_text.encode('utf-8')),
+                              interjecting=steering, held=held)
 
         fresh_turn = not (is_modify or is_awaiting_input or interjecting)
         if fresh_turn:
@@ -290,23 +328,20 @@ class MIXIE_CHAT_OT_send_message(Operator):
             from ...core import turn_checkpoints
             checkpoint = turn_checkpoints.capture(scene, message_text)
 
-        # OPTIMISTIC UPDATE: Add user message immediately for instant feedback
         user_msg = scene.mixie_chat_messages.add()
+        user_index = len(scene.mixie_chat_messages) - 1
         user_msg.sender = 'USER'
         user_msg.text = message_text
-        if interjecting:
-            # Settled by the backend's `joined` ack (composer_send).
-            user_msg.delivery_hint = HINT_QUEUED
 
-        if not is_modify and not is_awaiting_input:
+        if not plain:
             # Copy attachments to message history (not for modify/input responses)
             for att in pending_attachments:
                 msg_att = user_msg.attachments.add()
                 msg_att.image_path = att.image_path
                 msg_att.image_source = att.image_source
-                msg_att.display_name = "Sketch" if att.scribble_view else att.display_name
+                msg_att.display_name = iface_("Sketch") if att.scribble_view else att.display_name
 
-        # Clear input field immediately for better UX
+        # Clear input field only for sends using the main draft.
         if not self.message_override:
             scene.mixie_chat_input = ""
 
@@ -316,78 +351,37 @@ class MIXIE_CHAT_OT_send_message(Operator):
         # interjection answers inside the turn already streaming.
         if fresh_turn:
             add_turn_placeholder(scene)
+            # A collection add() reallocates the IDProperty array: every item
+            # reference taken before it points into freed memory (ASAN,
+            # 2026-09-30: heap-use-after-free writing request_id through the
+            # stale bubble). Resolve the user bubble again by index.
+            user_msg = scene.mixie_chat_messages[user_index]
 
-        # Trigger immediate redraw to show user message + loader together
         metrics.start_timer('optimistic_ui_redraw')
         redraw_chat_areas()
         metrics.stop_timer('optimistic_ui_redraw')
 
-        # Encode pending attachments to base64 asynchronously
-        encoded_attachments = []
-        if not is_modify and not is_awaiting_input and len(outgoing_attachments) > 0:
-            metrics.start_timer('image_encoding_total')
-            executor = get_image_encoder()
-
-            # Submit encoding tasks to thread pool
-            encoding_futures = []
-            attachment_data = []  # Store (path, source) tuples
-
-            for att in outgoing_attachments:
-                att_data = (att.image_path, att.image_source)
-                attachment_data.append(att_data)
-
-                if att.image_source == 'FILE':
-                    # FILE images (read + PIL compress) are safe off the main thread
-                    future = executor.submit(
-                        encode_attachment_for_upload, att.image_path, att.image_source
-                    )
-                    encoding_futures.append(future)
-                else:
-                    # BLEND_DATA images access bpy.data — must stay on main thread
-                    encoding_futures.append(None)
-
-            # Per-image budget. Compression bounds the work (a 12MP photo is
-            # decoded at reduced scale and re-encoded in well under a second),
-            # so a timeout here means something is genuinely wrong with that
-            # one image — drop it and send the rest, never the whole set.
-            timeout_per_image = 10.0
-
-            for idx, future in enumerate(encoding_futures):
-                att_path, att_source = attachment_data[idx]
-                try:
-                    if future is None:
-                        # BLEND_DATA: encode on main thread (bpy.data access)
-                        encoded = encode_attachment_for_upload(att_path, att_source)
-                    else:
-                        encoded = future.result(timeout=timeout_per_image)
-                except FuturesTimeoutError:
-                    logger.error(f"Image encoding timeout for {att_path}")
-                    self.report({'WARNING'},
-                                f"Skipped slow image: {os.path.basename(att_path)}")
-                    continue
-                except Exception as e:
-                    logger.error(f"Image encoding error for {att_path}: {e}")
-                    self.report({'WARNING'}, f"Image encoding failed: {str(e)}")
-                    continue
-
-                if encoded:
-                    b64, mime_type = encoded
-                    encoded_attachments.append({"base64": b64, "mime_type": mime_type})
-                else:
-                    logger.warning(f"Failed to encode attachment index {idx}")
-
-            total_encode_time = metrics.stop_timer('image_encoding_total')
-            if encoded_attachments and total_encode_time is not None:
-                logger.info(f"Encoded {len(encoded_attachments)} image attachment(s) in {total_encode_time*1000:.1f}ms")
-
-        # Stable bpy.data.images names (and #1268 imported object names) the
-        # backend inlines into the user message — core/attachment_names.py.
+        # Encode the outgoing attachments (one slot per attachment, None when
+        # skipped) and resolve their stable bpy.data.images names (plus #1268
+        # imported object names). Each name then rides with exactly the image
+        # it was resolved for — core/attachment_pairing.py — so one skipped
+        # image can never shift the labels of the rest.
+        encoded_attachments: list = []
         attachment_names: list = []
         imported_object_names: list = []
         if not is_modify and not is_awaiting_input and len(outgoing_attachments) > 0:
-            attachment_names, imported_object_names = resolve_attachment_names(
+            metrics.start_timer('image_encoding_total')
+            encoded = encode_outgoing_attachments(
+                outgoing_attachments, get_image_encoder(), self.report
+            )
+            names, imported_object_names = resolve_attachment_names(
                 outgoing_attachments
             )
+            encoded_attachments = pair_names_with_images(encoded, names)
+            attachment_names = legacy_attachment_names(encoded_attachments)
+            total_encode_time = metrics.stop_timer('image_encoding_total')
+            if encoded_attachments and total_encode_time is not None:
+                logger.info(f"Encoded {len(encoded_attachments)} image attachment(s) in {total_encode_time*1000:.1f}ms")
 
         metrics.start_timer('agent_send')
 
@@ -432,7 +426,8 @@ class MIXIE_CHAT_OT_send_message(Operator):
             from mixar.modules.moodboard.core.chat_sync import (
                 deselect_all_moodboard_origin_attachments,
             )
-            deselect_all_moodboard_origin_attachments(scene)
+            if not keep_media:
+                deselect_all_moodboard_origin_attachments(scene)
         except Exception as e:  # noqa: BLE001
             # Moodboard module may not be loaded — never block the send.
             logger.debug(
@@ -445,17 +440,16 @@ class MIXIE_CHAT_OT_send_message(Operator):
         # Unconditional: sending is the end of the gesture whether or not
         # anything was drawn. Gated on mark_context, arming and then sending
         # without marking left the viewport frozen with no marks to explain it.
-        if not is_modify and not is_awaiting_input:
+        if not plain:
             try:
                 from mixar.modules.scribble_mark.core import chat_bridge
                 chat_bridge.finish_send(scene)
             except Exception as e:  # noqa: BLE001
                 logger.debug("scribble mark settle skipped: %s", e, exc_info=True)
 
-        # Clear pending attachments (input already cleared above for optimistic update)
-        pending_attachments.clear()
+        if not keep_media:
+            pending_attachments.clear()
 
-        # Final UI refresh (already did optimistic redraw above)
         metrics.start_timer('final_ui_redraw')
         redraw_chat_areas()
         metrics.stop_timer('final_ui_redraw')
@@ -468,12 +462,7 @@ class MIXIE_CHAT_OT_send_message(Operator):
         return {'FINISHED'}
 
     def _execute_dev_mode(self, context, message_text: str):
-        """Handle message sending in dev mode with a scripted streaming turn.
-
-        Streams a realistic agent turn (thinking → plan → tools → Markdown
-        answer) through the real slot pipeline so the output UI can be
-        evaluated without a backend.
-        """
+        """Stream a scripted turn through the real slot pipeline without a backend."""
         from ...core.dev_stream import start_demo_stream
 
         scene = context.scene
@@ -481,7 +470,7 @@ class MIXIE_CHAT_OT_send_message(Operator):
 
         # Copy any pending attachments onto a user bubble before streaming,
         # matching the live path. start_demo_stream adds the user text bubble.
-        if len(pending_attachments) > 0:
+        if not self.preserve_composer and len(pending_attachments) > 0:
             user_msg = scene.mixie_chat_messages.add()
             user_msg.sender = 'USER'
             user_msg.text = message_text
@@ -489,14 +478,14 @@ class MIXIE_CHAT_OT_send_message(Operator):
                 msg_att = user_msg.attachments.add()
                 msg_att.image_path = att.image_path
                 msg_att.image_source = att.image_source
-                msg_att.display_name = "Sketch" if att.scribble_view else att.display_name
+                msg_att.display_name = iface_("Sketch") if att.scribble_view else att.display_name
             start_demo_stream(scene, user_text="")
         else:
             start_demo_stream(scene, user_text=message_text)
 
-        # Clear input field and pending attachments
-        scene.mixie_chat_input = ""
-        pending_attachments.clear()
+        if not self.preserve_composer:
+            scene.mixie_chat_input = ""
+            pending_attachments.clear()
         redraw_chat_areas()
 
         logger.debug(f"Dev mode: streaming demo turn for: {message_text[:50]}...")

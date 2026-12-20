@@ -36,6 +36,7 @@ unresolved, never allowed to fail the send.
 from __future__ import annotations
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 
 from . import coverage as cov
 from . import vertex_groups as vgroups
@@ -234,6 +235,23 @@ def _ground_fallback(region, rv3d, polygon, anchor, sample_count):
     }
 
 
+def strokes_world(context, region, rv3d, strokes):
+    """World paths for a stroke group joining an existing mark, or None.
+
+    ``marks.join_newest`` keeps the mark's resolution and only needs the new
+    lines placed. None when there is no view or depsgraph to cast against —
+    the join still keeps the ink, it just carries no world path.
+    """
+    if rv3d is None:
+        return None
+    try:
+        depsgraph = context.evaluated_depsgraph_get()
+        return _strokes_world(context.scene, depsgraph, region, rv3d, strokes)
+    except Exception as exc:  # noqa: BLE001 — a bad sample is not a bad session
+        logger.warning("Scribble mark: joined strokes left unplaced: %s", exc)
+        return None
+
+
 def _strokes_world(scene, depsgraph, region, rv3d, strokes):
     """Each stroke as a short world-space path, or None when none were given.
 
@@ -338,11 +356,11 @@ def commit_message(resolved):
     landed on must be read off the same record the agent is sent.
     """
     if not resolved or not resolved.get("hit"):
-        return "Mark added — nothing under it"
+        return n_("Mark added — nothing under it")
     objects = resolved.get("objects") or []
     if not objects:
-        return "Mark added"
+        return n_("Mark added")
     name = objects[0].get("name")
     if objects[0].get("vertex_group"):
-        return f"Mark added on {name} (part of it)"
-    return f"Mark added on {name}"
+        return rpt_("Mark added on {name} (part of it)").format(name=name)
+    return rpt_("Mark added on {name}").format(name=name)

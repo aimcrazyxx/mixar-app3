@@ -29,10 +29,10 @@
 #include <algorithm>
 #include <cmath>
 
-#include "BLI_listbase.h"
-#include "BLI_rect.h"
-#include "BLI_time.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_rect.hh"
+#include "BLI_time.hh"
+#include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
@@ -64,12 +64,12 @@ static SpaceMixieChat *ink_space_from_area(ScrArea *area)
 {
   /* SPACE_AGENT_BUBBLE reuses these callbacks via its layout-compatible
    * spacedata struct (same as the rules/history overlays). */
-  if (!area || !area->spacedata.first ||
+  if (!area || !area->spacedata.first() ||
       (area->spacetype != SPACE_AGENT_BUBBLE))
   {
     return nullptr;
   }
-  return static_cast<SpaceMixieChat *>(area->spacedata.first);
+  return area->spacedata.first_as<SpaceMixieChat>();
 }
 
 ARegion *mixie_chat_ink_area_main_region(ScrArea *area)
@@ -326,6 +326,13 @@ static int mixie_chat_ink_footer_ui_handler(bContext *C, const wmEvent *event, v
   }
 
   if (rt->ink_overlay_active) {
+    if (event->type == EVT_ESCKEY && event->val == KM_PRESS) {
+      /* Escape over the composer closes Handwriting as over the pad body.
+       * Passed on, it reached the Window keymap's mixar.scribble_done and
+       * ended Sketch instead, leaving Handwriting open. */
+      ink_flush_and_close(C, rt);
+      return WM_UI_HANDLER_BREAK;
+    }
     ARegion *main_region = ink_area_main_region(area);
     if (main_region) {
       const float mx = float(event->mval[0] + region->winrct.xmin - main_region->winrct.xmin);
@@ -390,6 +397,11 @@ int mixie_chat_ink_header_ui_handler(bContext *C, const wmEvent *event, void * /
   MixieChatRuntime *rt = mixie_chat_ensure_runtime(smixie);
   if (!rt->ink_overlay_active) {
     return WM_UI_HANDLER_CONTINUE;
+  }
+  if (event->type == EVT_ESCKEY && event->val == KM_PRESS) {
+    /* Same as the pad body and the composer: Escape closes Handwriting. */
+    ink_flush_and_close(C, rt);
+    return WM_UI_HANDLER_BREAK;
   }
 
   ARegion *main_region = ink_area_main_region(area);

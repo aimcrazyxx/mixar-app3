@@ -51,22 +51,35 @@ def handle_server_notification(params: dict) -> None:
         return
 
     if notif_type == "credit_upgrade":
-        # Surface #1 — the sticky "Upgrade" toast (thread-safe store).
-        from ...common.notifications.credit_upgrade import push_credit_upgrade
-        push_credit_upgrade(params)
-        # Surface #2 — a Mixie chat message with the same CTA. This
-        # mutates scene data, so marshal it onto the main thread.
+        # The banner and a chat message with the same CTA, both on the main
+        # thread (the tabs are read, the chat is scene data). The backend
+        # sends the push to every connection of the user: one naming a
+        # session opens them only in the instance that owns that tab.
         from .main_thread_executor import run_on_main_thread
 
-        def _add_chat_notice(p=params):
-            from .credits_notice import add_credit_upgrade_chat_message
-            add_credit_upgrade_chat_message(
-                title=p.get("title"),
-                body=p.get("body", p.get("message")),
-                action_url=p.get("action_url"),
-            )
+        def _deliver(p=params):
+            import bpy
 
-        run_on_main_thread(_add_chat_notice)
+            from mixar.modules.common.agent_execution.document import scene_for_session
+
+            from ...common.notifications.credit_upgrade import (
+                push_credit_upgrade,
+                push_is_for_this_instance,
+            )
+            from .credits_notice import add_credit_upgrade_chat_message
+            if push_is_for_this_instance(p, bpy.data.scenes):
+                push_credit_upgrade(p)
+                add_credit_upgrade_chat_message(
+                    scene=scene_for_session(str(p.get("session_id") or "")),
+                    title=p.get("title"),
+                    body=p.get("body", p.get("message")),
+                    action_url=p.get("action_url"),
+                    request_banner=False,
+                )
+            else:
+                logger.info("credit_upgrade push for a tab of another instance: not shown")
+
+        run_on_main_thread(_deliver)
         return
 
     from ...common.notifications import get_notification_store
@@ -285,7 +298,9 @@ class ConnectionManager:
                 # header, so the PUT and the header can never disagree.
                 version = get_runtime_version()
                 token = get_access_token()
-                if token and version:
+                # A guest has no account record to stamp (the route is 403).
+                from ...auth.core.guest import is_guest
+                if token and version and not is_guest():
                     report_client_version(
                         base_url, token, version, device_id=get_device_id()
                     )
@@ -324,6 +339,13 @@ class ConnectionManager:
                 redraw_chat_areas()
             run_on_main_thread(_set_offline)
             logger.info(f"JSON-RPC WebSocket disconnected: {reason}")
+            if terminal:
+                # The pair is gone for good or the backend refuses it: hand the
+                # session back to the auth check (a guest is replaced silently,
+                # an account gets the session-expired sign-in) instead of
+                # sitting OFFLINE with no token until a relaunch.
+                from ..ui.operators.auth_ops import recover_session
+                recover_session()
 
         def on_script_execute(
             script: str,
@@ -334,7 +356,9 @@ class ConnectionManager:
             envelope: Optional[dict] = None,
         ) -> Optional[dict]:
             """Queue script for main thread execution (non-blocking)."""
-            if not session.has_active_session():
+            request_sid = (agent_ctx or {}).get("chat_session_id") or session_id or ""
+            from mixar.modules.mcp_bridge.core.lease import is_inspection
+            if not session.has_active_session(request_sid) and not is_inspection(request_sid, agent_ctx):
                 logger.warning(
                     "Rejecting script %s (id: %s) — no active agent session",
                     tool_name, request_id,
@@ -440,7 +464,7 @@ class ConnectionManager:
 
             if not request_id:
                 return None
-            if not session.has_active_session():
+            if not session.has_active_session(str((params or {}).get("session_id") or "")):
                 return {"success": False, "error": {
                     "code": "session_inactive",
                     "message": "Agent session not active",
@@ -456,7 +480,9 @@ class ConnectionManager:
 
             def _worker() -> None:
                 from mixar.modules.addon_project.constants import (
+                    RPC_COMMIT_PATCH,
                     RPC_RUN_CHECKS,
+                    RPC_RUN_TESTS,
                     RPC_SET_ENABLED,
                 )
                 from mixar.modules.addon_project.service import get_addon_project_service
@@ -467,9 +493,11 @@ class ConnectionManager:
                 # enable/disable (register()/unregister(), prefs writes).
                 # Static checks and every other project operation stay on
                 # this worker.
-                needs_main_thread = method == RPC_SET_ENABLED or (
+                # run_tests too: the add-on's tests drive Blender's API.
+                # A verified commit runs reload and tests inside the commit.
+                needs_main_thread = method in (RPC_SET_ENABLED, RPC_RUN_TESTS) or (
                     method == RPC_RUN_CHECKS and bool(params.get("reload_blender"))
-                )
+                ) or (method == RPC_COMMIT_PATCH and bool(params.get("verify")))
                 if needs_main_thread:
                     if method == RPC_RUN_CHECKS:
                         static_params = dict(params)

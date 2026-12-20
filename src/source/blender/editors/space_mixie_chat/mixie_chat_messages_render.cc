@@ -9,20 +9,23 @@
  * Cached message rendering, interaction state, and cursor updates.
  */
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_time.h"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_context.hh"
 #include "BKE_main.hh"
 
 #include "BLF_api.hh"
+
+#include "BLT_translation.hh"
 
 #include "ED_screen.hh"
 
@@ -161,13 +164,14 @@ void mixie_chat_render_messages(const bContext *C,
         text_buffer[0] = '\0';
       }
 
-      float label_y = layout.y_pos - metrics.label_height;
-      const char *label = mixie_chat_sender_label(layout, &msg_ptr);
-      float label_x = layout.is_user ? (layout.bubble_x + layout.bubble_width)
-                                     : layout.bubble_x;
-      chat_ui_draw_sender_label(label, label_x,
-                                label_y + 8.0f * metrics.scale_factor, &metrics,
-                                layout.is_user);
+      if (const char *label = mixie_chat_sender_label(layout, &msg_ptr)) {
+        float label_y = layout.y_pos - metrics.label_height;
+        float label_x = layout.is_user ? (layout.bubble_x + layout.bubble_width)
+                                       : layout.bubble_x;
+        chat_ui_draw_sender_label(label, label_x,
+                                  label_y + 8.0f * metrics.scale_factor, &metrics,
+                                  layout.is_user);
+      }
 
       mixie_chat_render_message_content(layout, &msg_ptr, text_len, text_buffer);
 
@@ -339,7 +343,7 @@ void mixie_chat_render_messages(const bContext *C,
           if (ml.has_content && ml.has_loader) {
             /* Use the same loader text and fallback measured by layout. */
             const char *status = chat_ui_loader_status_text(
-                &ml.loader, ml.has_loader, "Working\xE2\x80\xA6");
+                &ml.loader, ml.has_loader, RPT_("Working\xE2\x80\xA6"));
             chat_ui_draw_live_thinking(&think_style, status, spin,
                                        ml.bubble_x,
                                        stack_y - ml.thinking_height,
@@ -419,16 +423,24 @@ void mixie_chat_render_messages(const bContext *C,
             const char *seg_text = mixie_chat_message_segment_text(
                 C, message_index, rt->sel_md_seg, /*code_only=*/false);
             if (seg_text && seg_text[0] != '\0') {
-              const int sel_font = seg_hit.mono ? chat_ui_mono_font() : BLF_default();
-              BLF_size(sel_font, seg_hit.font_size);
-              const float line_h = seg_hit.mono ?
-                                       float(BLF_height_max(sel_font)) :
-                                       float(BLF_height_max(sel_font)) * 1.15f;
-              chat_ui_draw_text_selection(&seg_hit.text_rect, seg_text,
-                                          smixie->sel_start, smixie->sel_end,
-                                          seg_hit.font_size, sel_font, line_h,
-                                          seg_hit.mono ? BLFWrapMode::HardLimit :
-                                                         BLFWrapMode::Minimal);
+              if (seg_hit.layout != MarkdownTextLayout::Wrapped) {
+                ChatRunSelection selection;
+                selection.start = std::min(smixie->sel_start, smixie->sel_end);
+                selection.end = std::max(smixie->sel_start, smixie->sel_end);
+                chat_ui_select_unit(seg_hit, seg_text, selection);
+              }
+              else {
+                const int sel_font = seg_hit.mono ? chat_ui_mono_font() : BLF_default();
+                BLF_size(sel_font, seg_hit.font_size);
+                const float line_h = seg_hit.mono ?
+                                         float(BLF_height_max(sel_font)) :
+                                         float(BLF_height_max(sel_font)) * 1.15f;
+                chat_ui_draw_text_selection(&seg_hit.text_rect, seg_text,
+                                            smixie->sel_start, smixie->sel_end,
+                                            seg_hit.font_size, sel_font, line_h,
+                                            seg_hit.mono ? BLFWrapMode::HardLimit :
+                                                           CHAT_PROSE_WRAP);
+              }
             }
           }
         }
@@ -450,9 +462,13 @@ void mixie_chat_render_messages(const bContext *C,
             layout.y_pos + layout.bubble_height - layout.style.v_padding;
 
         for (const AttachmentLayout &att : layout.attachments) {
+          /* Same left edge and column as the bubble text. Pixel-space
+           * blits (PixelBitmapDrawer) ignore View2D and clip a tall sheet
+           * to a sliver; the attachment widget draws a View2D quad. */
           chat_ui_draw_image_attachment(bmain, att.path, att.source,
-                                        layout.bubble_x, att_y,
-                                        layout.bubble_width, &image_style);
+                                        layout.bubble_x + layout.style.h_padding,
+                                        att_y, layout.content_width,
+                                        &image_style);
           att_y -= att.height;
         }
       }

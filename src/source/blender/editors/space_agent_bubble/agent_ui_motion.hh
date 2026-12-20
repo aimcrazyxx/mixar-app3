@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "agent_ui_cat_activity.hh"
 
 namespace blender {
@@ -18,12 +18,14 @@ enum class AgentIslandControl {
   Image,
   Video,
   Splat,
+  Addon,
   Generations,
   Queue,
   History,
   NewChat,
   Checkpoints,
   Rules,
+  Scenes,
   Handwriting,
   Upload,
   Scribble,
@@ -31,8 +33,11 @@ enum class AgentIslandControl {
   Clear,
   Voice,
   Auto,
-  Model,
+  Model,  /* The model chip (opens the model popup). */
+  Engine, /* The engine chip (opens the engine card). */
   Generate,
+  Refine,
+  Revert,
   Count,
 };
 

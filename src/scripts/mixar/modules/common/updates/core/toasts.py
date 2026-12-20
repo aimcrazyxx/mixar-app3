@@ -13,6 +13,7 @@ successive renderings of the same toast instead of a pile-up.
 """
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 
 from .update_checker import is_forced
 
@@ -45,12 +46,17 @@ def _format_size(num_bytes) -> str:
 def _download_body(state) -> str:
     """Progress line for a download the user is waiting on."""
     transferred, total = state.download_bytes
-    percent = int(round(state.download_progress * 100))
+    if total > 0 and transferred >= total:
+        # Bytes are in; the worker is verifying the signature and the
+        # state stays DOWNLOADING until it returns.
+        return "Verifying download…"
+    percent = int(state.download_progress * 100)
     if total > 0:
-        return f"{percent}% — {_format_size(transferred)} of {_format_size(total)}"
+        return rpt_("{percent}% — {transferred} of {total}").format(
+            percent=percent, transferred=_format_size(transferred), total=_format_size(total))
     if transferred > 0:
-        return f"{_format_size(transferred)} downloaded"
-    return "Starting download…"
+        return rpt_("{size} downloaded").format(size=_format_size(transferred))
+    return rpt_("Starting download…")
 
 
 def push_downloading_toast(info) -> None:
@@ -66,15 +72,15 @@ def push_downloading_toast(info) -> None:
 
     forced = is_forced(info)
     actions = [] if forced else [NotificationAction(
-        label="Cancel", operator="mixar.cancel_update_download", style="secondary",
+        label=n_("Cancel"), operator="mixar.cancel_update_download", style="secondary",
     )]
 
     get_notification_store().push(
         type_str="update",
-        title=f"Downloading Mixar {info.latest_version}",
+        title=rpt_("Downloading Mixar {version}").format(version=info.latest_version),
         body=(
             f"{_download_body(get_update_state())}\n"
-            "Mixar will restart to finish updating."
+            + rpt_("Mixar will restart to finish updating.")
         ),
         priority="critical" if forced else "normal",
         actions=actions,
@@ -107,6 +113,12 @@ def push_update_available_toast(info) -> None:
         tag_topbar_redraw()
         return None
 
+    from .install_gate import is_waiting
+
+    if install_state is InstallState.READY and is_waiting():
+        push_background_wait_toast()
+        return None
+
     forced = is_forced(info)
     # IDLE counts when the release ships a verifiable installer and nothing
     # has ruled self-install out — that is the state after a cancelled
@@ -116,44 +128,52 @@ def push_update_available_toast(info) -> None:
     can_self_install = install_state in (
         InstallState.READY, InstallState.DOWNLOADING, InstallState.INSTALLING,
     ) or (
-        install_state is InstallState.IDLE
+        (install_state is InstallState.IDLE
+         or (install_state is InstallState.FAILED and state.install_retryable))
         and not state.blocked_reason
         and bool(info.download_url and info.download_sha256)
     )
 
     if install_state is InstallState.READY:
-        title = "Mixar Update Ready"
-        body = f"Version {info.latest_version} is ready to install."
+        title = n_("Mixar Update Ready")
+        body = rpt_("Version {version} is ready to install.").format(version=info.latest_version)
     else:
-        # No percentage here, deliberately. Staging runs in the background
-        # and the user has not asked to wait on it; the topbar badge shows
-        # "Downloading 45%" for anyone who wants the detail. Progress
+        # No percentage here, deliberately. Staging runs silently in the
+        # background (the topbar badge is hidden until the installer is
+        # ready) and the user has not asked to wait on it. Progress
         # belongs in the toast only once the user has pressed Restart &
         # Update and is actually waiting — see push_downloading_toast.
-        title = "Mixar Update Required" if forced else "Mixar Update Available"
-        body = f"Version {info.latest_version} is available."
+        title = n_("Mixar Update Required") if forced else n_("Mixar Update Available")
+        body = rpt_("Version {version} is available.").format(version=info.latest_version)
 
     if forced:
-        body += " This update is required to continue using Mixar."
+        body += " " + rpt_("This update is required to continue using Mixar.")
     if can_self_install:
-        body += " Mixar will restart to apply it."
+        body += " " + rpt_("Mixar will restart to apply it.")
     if info.changelog_summary:
         body += f"\n{info.changelog_summary}"
     # The reason the primary button fell back to the browser. Without it a
     # failed background download is indistinguishable from a release that
     # never supported self-install — invisible unless a console is open.
     if install_state is InstallState.FAILED and state.install_error:
-        body += f"\n{state.install_error} — use Download to update via your browser."
+        body += "\n" + rpt_("{error} — use Download to update via your browser.").format(
+            error=rpt_(state.install_error))
 
     actions = []
     if can_self_install:
         actions.append(NotificationAction(
-            label="Restart & Update", operator="mixar.restart_to_update",
+            label=n_("Retry") if install_state is InstallState.FAILED else n_("Restart & Update"),
+            operator="mixar.restart_to_update",
             style="primary",
         ))
     else:
         actions.append(NotificationAction(
-            label="Download", operator="mixar.open_downloads_page", style="primary",
+            label=n_("Download"), operator="mixar.open_downloads_page", style="primary",
+        ))
+
+    if install_state is InstallState.FAILED and can_self_install:
+        actions.append(NotificationAction(
+            label=n_("Download"), operator="mixar.open_downloads_page", style="secondary",
         ))
 
     get_notification_store().push(
@@ -186,18 +206,19 @@ def push_install_aborted_toast() -> None:
     from .state import get_update_state
 
     info = get_update_state().update_info
-    version = f" {info.latest_version}" if info else ""
+    if info:
+        retry = rpt_("Click Restart & Update to install {version} again.").format(
+            version=info.latest_version)
+    else:
+        retry = rpt_("Click Restart & Update to install again.")
 
     get_notification_store().push(
         type_str="warning",
-        title="Update paused",
-        body=(
-            "Mixar didn't close, so the update was not installed.\n"
-            f"Click Restart & Update to install{version} again."
-        ),
+        title=n_("Update paused"),
+        body=rpt_("Mixar didn't close, so the update was not installed.") + "\n" + retry,
         priority="normal",
         actions=[NotificationAction(
-            label="Restart & Update", operator="mixar.restart_to_update",
+            label=n_("Restart & Update"), operator="mixar.restart_to_update",
             style="primary",
         )],
         ttl_ms=0,
@@ -237,8 +258,9 @@ def push_up_to_date_toast() -> None:
 
     get_notification_store().push(
         type_str="success",
-        title="Mixar is up to date",
-        body=f"You're running the latest version ({get_current_version()}).",
+        title=n_("Mixar is up to date"),
+        body=rpt_("You're running the latest version ({version}).").format(
+            version=get_current_version()),
         priority="normal",
         ttl_ms=6000,
         id=UPDATE_NOTIFICATION_ID,
@@ -252,102 +274,128 @@ def push_check_failed_toast() -> None:
 
     get_notification_store().push(
         type_str="error",
-        title="Could not check for updates",
-        body="Check your internet connection and try again.",
+        title=n_("Could not check for updates"),
+        body=n_("Check your internet connection and try again."),
         priority="normal",
         ttl_ms=6000,
         id=UPDATE_NOTIFICATION_ID,
     )
 
 
-def report_previous_update_result() -> None:
-    """Tell the user what happened to an update we started last session.
+def push_close_apps_toast(apps) -> None:
+    """Restart & Update found programs the user must close first.
 
-    Called once at startup.  An install that failed after the app quit is
-    otherwise completely silent: the user clicked "Restart & Update", the
-    app came back, and nothing changed.
+    Installing over them would end in "restart Windows" at best and the old
+    build relaunching at worst, so nothing was started; the user closes them
+    and clicks again. *apps* are ``(kind, name, ...)`` holders from
+    ``win_processes`` (the user-closable kinds); each line is shown once.
     """
-    from .install_flow import read_previous_result
-    from .installer import result_is_success
-    from .update_checker import get_runtime_version
+    from ...notifications.store import NotificationAction, get_notification_store
+    from ..constants import UPDATE_NOTIFICATION_ID
+    from . import win_processes
 
-    try:
-        result = read_previous_result()
-    except Exception:  # noqa: BLE001 - startup must never fail on this
-        logger.debug("Could not read the previous update result", exc_info=True)
-        return
+    lines = []
+    for kind, name, *_ in apps:
+        if kind == win_processes.MIXAR_WINDOW:
+            line = rpt_("Another Mixar window")
+        elif kind == win_processes.CONNECTOR and name:
+            line = rpt_("{app} (using the Mixar connector)").format(app=name)
+        elif kind == win_processes.CONNECTOR:
+            line = rpt_("An AI app using the Mixar connector")
+        else:
+            line = name
+        if line not in lines:
+            lines.append(line)
 
-    if not result:
-        return
+    get_notification_store().push(
+        type_str="warning",
+        title=n_("Close other apps to update"),
+        body=(
+            rpt_("Windows can't replace Mixar's files while these are using them:")
+            + "".join(f"\n• {line}" for line in lines)
+            + "\n" + rpt_("Close them, then click Restart & Update.")
+        ),
+        priority="normal",
+        actions=[NotificationAction(
+            label=n_("Restart & Update"), operator="mixar.restart_to_update",
+            style="primary",
+        )],
+        ttl_ms=0,
+        id=UPDATE_NOTIFICATION_ID,
+        dismissible=True,
+    )
+    tag_topbar_redraw()
 
-    target = result.get("version", "")
-    running = get_runtime_version() or ""
 
-    _capture_result(result, target, running)
+def push_background_wait_toast() -> None:
+    """Restart & Update is waiting for Mixar's own background work.
 
-    if result_is_success(result):
-        if target and running and target != running:
-            # The installer reported success but we booted the old build:
-            # on Windows this is what a relaunch of a stale path looks like.
-            _push_update_outcome_toast(
-                "error",
-                "Update didn't take effect",
-                f"Mixar {target} was installed but version {running} started. "
-                "Reinstall from the downloads page.",
-            )
-            return
-        _push_update_outcome_toast(
-            "success",
-            f"Updated to Mixar {target or running}",
-            "The update was installed successfully.",
-            ttl_ms=8000,
-        )
-        return
+    Mixar stays usable meanwhile and the update continues by itself
+    (``install_gate``). Not dismissible: a hidden wait would end in a quit
+    the user never saw coming, so Cancel is the way out.
+    """
+    from ...notifications.store import NotificationAction, get_notification_store
+    from ..constants import OP_CANCEL_UPDATE_WAIT, UPDATE_NOTIFICATION_ID
+    from .install_gate import waiting_for
 
-    _push_update_outcome_toast(
-        "error",
-        "Update was not installed",
-        f"{_failure_reason(result)} You can download {target or 'the update'} "
-        "from the downloads page.",
+    get_notification_store().push(
+        type_str="update",
+        title=n_("Finishing background work"),
+        body=rpt_("The update starts when this work finishes: {work}.").format(work=waiting_for()),
+        priority="normal",
+        actions=[NotificationAction(
+            label=n_("Cancel"), operator=OP_CANCEL_UPDATE_WAIT, style="secondary",
+        )],
+        ttl_ms=0,
+        id=UPDATE_NOTIFICATION_ID,
+        dismissible=False,
+    )
+    tag_topbar_redraw()
+
+
+def push_background_busy_toast(work):
+    from ...notifications.store import NotificationAction, get_notification_store
+    from ..constants import UPDATE_NOTIFICATION_ID
+
+    get_notification_store().push(
+        type_str="warning",
+        title=n_("Update paused"),
+        body=rpt_("Still running: {work}. Click Restart & Update when it finishes.").format(work=work),
+        actions=[NotificationAction(label=n_("Restart & Update"), operator="mixar.restart_to_update",
+                                    style="primary")],
+        ttl_ms=0, id=UPDATE_NOTIFICATION_ID,
+    )
+    tag_topbar_redraw()
+
+
+def push_finishing_update_toast() -> None:
+    """This launch found an update still being installed and is quitting.
+
+    No actions: the app closes a few seconds later, and the helper opens
+    the updated Mixar when it is done.
+    """
+    from ...notifications.store import get_notification_store
+    from ..constants import UPDATE_NOTIFICATION_ID
+
+    get_notification_store().push(
+        type_str="update",
+        title=n_("Mixar is finishing an update"),
+        body=n_("It will reopen automatically when it's done."),
+        priority="normal",
+        ttl_ms=0,
+        id=UPDATE_NOTIFICATION_ID,
+        dismissible=False,
     )
 
 
-def _capture_result(result, target, running) -> None:
-    """Close the update funnel: what actually happened on the user's machine."""
-    from .installer import result_is_success
+def report_previous_update_result() -> None:
+    """Tell the user what happened to an update we started last session.
 
-    if result_is_success(result):
-        outcome = "success"
-        if target and running and target != running:
-            outcome = "no_effect"
-    else:
-        outcome = "failed"
+    Called once at startup; the logic lives in :mod:`result_report`.
+    """
+    from .result_report import report_previous_update_result as _report
 
-    try:
-        from ...analytics.update_events import capture_update_result
-
-        capture_update_result(target, outcome, result.get("stage", ""))
-    except Exception:  # noqa: BLE001 - telemetry is fail-open
-        logger.debug("Update result telemetry failed", exc_info=True)
-
-
-def _failure_reason(result) -> str:
-    """One human sentence for a helper failure record."""
-    stage = result.get("stage", "")
-    code = result.get("exit", "")
-    if stage == "wait":
-        return "Mixar was still running when the installer tried to start."
-    if stage == "verify":
-        return "The downloaded installer failed its signature check."
-    if stage in ("mount", "unpack"):
-        return "The downloaded installer could not be opened."
-    if stage in ("copy", "swap"):
-        return "Mixar could not be replaced on disk."
-    if code == "1602":
-        return "The installation was cancelled."
-    if code == "1603":
-        return "Windows Installer reported a fatal error."
-    return "The installer did not finish."
+    _report()
 
 
 def _push_update_outcome_toast(type_str, title, body, ttl_ms=0) -> None:
@@ -357,7 +405,7 @@ def _push_update_outcome_toast(type_str, title, body, ttl_ms=0) -> None:
     actions = None
     if type_str == "error":
         actions = [NotificationAction(
-            label="Download", operator="mixar.open_downloads_page", style="primary",
+            label=n_("Download"), operator="mixar.open_downloads_page", style="primary",
         )]
 
     get_notification_store().push(

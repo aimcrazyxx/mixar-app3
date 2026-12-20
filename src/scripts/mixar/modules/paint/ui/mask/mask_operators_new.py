@@ -13,6 +13,7 @@ color ID, and procedural masks.
 import random
 
 import bpy
+from mixar.modules.paint.ui.properties.named_item_properties import MPaintNamedItem
 from bpy.props import (
     BoolProperty,
     CollectionProperty,
@@ -24,6 +25,7 @@ from bpy.props import (
 )
 
 from .....config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 
 logger = get_logger(__name__)
 
@@ -138,7 +140,7 @@ class MNewLayerMask(bpy.types.Operator):
     )
 
     uv_name: StringProperty(default="", update=update_new_mask_uv_map)
-    uv_map_coll: CollectionProperty(type=bpy.types.PropertyGroup)
+    uv_map_coll: CollectionProperty(type=MPaintNamedItem)
 
     use_udim: BoolProperty(
         name="Use UDIM Tiles", description="Use UDIM Tiles", default=False
@@ -352,7 +354,7 @@ class MNewLayerMask(bpy.types.Operator):
             try:
                 bpy.ops.image.save_all_modified()
             except RuntimeError as e:
-                self.report({"WARNING"}, f"Could not save modified images before creating mask: {e}")
+                self.report({"WARNING"}, rpt_("Could not save modified images before creating mask: {error}").format(error=e))
 
         obj = get_active_object()
         mat = obj.active_material
@@ -378,13 +380,13 @@ class MNewLayerMask(bpy.types.Operator):
         if has_duplicate:
             if duplicate_type == "IMAGE":
                 self.report(
-                    {"ERROR"}, "Image named '" + self.name + "' is already available!"
+                    {"ERROR"}, rpt_("Image named '{name}' is already available!").format(name=self.name)
                 )
                 return {"CANCELLED"}
             elif duplicate_type == "VCOL":
                 self.report(
                     {"ERROR"},
-                    "Vertex Color named '" + self.name + "' is already available!",
+                    rpt_("Vertex Color named '{name}' is already available!").format(name=self.name),
                 )
                 return {"CANCELLED"}
             elif self.options.is_repeat:
@@ -393,7 +395,7 @@ class MNewLayerMask(bpy.types.Operator):
                 remove_mask(layer, same_name_mask, obj)
             else:
                 self.report(
-                    {"ERROR"}, "Mask named '" + self.name + "' is already available!"
+                    {"ERROR"}, rpt_("Mask named '{name}' is already available!").format(name=self.name)
                 )
                 return {"CANCELLED"}
 

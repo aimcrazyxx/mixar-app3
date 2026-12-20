@@ -11,8 +11,15 @@ failure after resources were acquired runs ``stop`` so no draw handler,
 clock or texture outlives a failed start. ``stop`` is idempotent and
 never raises; it distinguishes deliberate endings (``completed``,
 ``exited`` → mark seen, run the completion cleanup that leaves the
-moodboard open) from interruptions (``cancelled``, ``host-closed``,
-``error``, ``file-loaded`` → restore the pre-tour state).
+moodboard open) from interruptions (``quit``, ``window-closed``,
+``cancelled``, ``host-closed``, ``error``, ``file-loaded`` → restore the
+pre-tour state; the reasons are ``telemetry.STOP_*``). The seen flag is
+also written as soon as the first beat is over, so a user who quits midway
+is not shown the tour again on the next launch.
+
+Blender has no "quitting" flag, so ``note_app_exiting`` (an ``exit_pre``
+handler, ``ui/properties/tour_props.py``) records it: the modal's
+``cancel`` then reports ``quit`` rather than ``window-closed``.
 """
 
 import time
@@ -35,6 +42,9 @@ DRAW_TARGETS = (
     # The Zen moodboard drawer is an overlapping TOOL_PROPS region painted
     # after WINDOW, so overlays on its tools must be drawn there too.
     ("SpaceView3D", "TOOL_PROPS"),
+    # The Zen Scenes drawer is its own left region (RGN_TYPE_NAV_BAR); its
+    # draw runs POST_PIXEL handlers so the Scenes beat can ring its panel.
+    ("SpaceView3D", "NAVIGATION_BAR"),
     ("SpaceTopBar", "HEADER"), ("SpaceStatusBar", "HEADER"),
     ("SpaceAgentBubble", "WINDOW"), ("SpaceAgentBubble", "HEADER"),
     ("SpaceAgentBubble", "TOOLS"),
@@ -49,6 +59,36 @@ FALLBACK_TICK_INTERVAL_S = 1.0 / 30.0
 
 # Endings the user chose or reached: the tour has been seen.
 DELIBERATE_ENDINGS = ("completed", "exited")
+
+_app_exiting = False
+
+
+def note_app_exiting() -> None:
+    """The app is quitting (``exit_pre``): a modal cancel from now on is a quit."""
+    global _app_exiting
+    _app_exiting = True
+
+
+def cancel_reason() -> str:
+    """Stop reason for a cancelled modal: ``quit`` once the app is exiting,
+    otherwise its window closed."""
+    from . import telemetry
+    return telemetry.STOP_QUIT if _app_exiting else telemetry.STOP_WINDOW_CLOSED
+
+
+def _subtitles_for(language: str, narration: str):
+    """Subtitles are for a user whose language is not the one narrating
+    (English playing while their pack is missing); ``MIXAR_TOUR_SUBTITLES=
+    always`` forces them so QA can screenshot the band, including English."""
+    import os
+    from . import srt, language as language_mod
+    forced = os.environ.get(config.ENV_SUBTITLES, "").lower() == "always"
+    if language_mod.narration_code(language) == narration and not forced:
+        return None
+    subs = srt.load(language)
+    if subs is None:
+        logger.info("Tour: no subtitles bundled for %r", language)
+    return subs
 
 
 def _telemetry():
@@ -65,9 +105,91 @@ class SessionLifecycleMixin:
     # -- start -----------------------------------------------------------
 
     def start(self, window, area, region) -> bool:
+        """Bind to the host and either begin playing or, for a language
+        whose pack is still downloading, show a loading card for up to
+        ``config.PACK_WAIT_S`` first (``_tick_loading`` then begins)."""
         from . import session as session_mod
-        path = config.video_path()
-        if not path:
+        from . import language as language_mod
+        from . import media as media_mod
+        self.language = language_mod.current()
+        self._host_window_ptr = anchors.normalize_ptr(window.as_pointer())
+        self._host_region_ptr = anchors.normalize_ptr(region.as_pointer())
+        self._refresh_host(window, region)
+        plan = media_mod.resolve(self.tour, self.language)
+        if (plan.narration != language_mod.narration_code(self.language)
+                and self._pack_may_arrive(self.language)):
+            self._loading = True
+            self._loading_deadline = time.monotonic() + config.PACK_WAIT_S
+            self._loading_label = config.LOADING_TEXT.format(
+                language=language_mod.get(self.language).english)
+            try:
+                self._install_draw_handlers()
+                self.running = True
+                self._start_fallback_ticker()
+                session_mod._current = self
+                self._started_wall = time.monotonic()
+                self._last_wall = self._started_wall
+                self._publish(force=True)
+                self._tag_redraw_all()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Tour: loading card failed (%s); starting now", exc)
+                self._loading = False
+                return self._begin(plan)
+            logger.info("Tour: waiting up to %.0fs for the %s pack",
+                        config.PACK_WAIT_S, self.language)
+            return True
+        return self._begin(plan)
+
+    @staticmethod
+    def _pack_may_arrive(code: str) -> bool:
+        """A download for ``code`` is running (or just started): worth a wait."""
+        from . import language as language_mod
+        if language_mod.narration_code(code) in (None, "en"):
+            return False
+        try:
+            from . import pack_fetch
+            pack_fetch.prefetch(code)
+            return pack_fetch.state(code).get("status") == "downloading"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Tour: pack fetch unavailable: %s", exc)
+            return False
+
+    def _tick_loading(self) -> None:
+        """Poll for the pack; begin localized when its first part lands,
+        or in English (with subtitles) at the deadline or on a failed fetch."""
+        from . import media as media_mod
+        plan = media_mod.resolve(self.tour, self.language)
+        from . import language as language_mod
+        if plan.narration == language_mod.narration_code(self.language):
+            self._loading = False
+            self._finish_loading(plan)
+            return
+        failed = False
+        try:
+            from . import pack_fetch
+            failed = pack_fetch.state(self.language).get("status") not in ("downloading", "ready")
+        except Exception:  # noqa: BLE001
+            failed = True
+        if failed or time.monotonic() >= self._loading_deadline:
+            logger.info("Tour: %s pack not ready in time; narrating in English with subtitles",
+                        self.language)
+            self._loading = False
+            self._finish_loading(plan)
+
+    def _finish_loading(self, plan) -> None:
+        # The loading phase installed handlers and the ticker; _begin
+        # installs again, so take them down first.
+        self._remove_draw_handlers()
+        if not self._begin(plan):
+            self.stop("start-failed")
+
+    def _begin(self, plan) -> bool:
+        from . import session as session_mod
+        from . import media as media_mod
+        self.tour = plan.tour
+        self.narration = plan.narration
+        self.subtitles = _subtitles_for(self.language, self.narration)
+        if not plan.video_paths or not plan.video_paths[0]:
             logger.warning("Tour: no video asset; refusing to start")
             return False
         try:
@@ -75,14 +197,7 @@ class SessionLifecycleMixin:
                 if hasattr(actions, "snapshot_state") else None
             if hasattr(actions, "reset_session_state"):
                 actions.reset_session_state()
-            from .video import MovieTexture
-            self.video = MovieTexture(path)
-            from .clock import make_clock
-            self.clock = make_clock(path, self.video.duration_ms,
-                                    silent=self.silent, rate=self.rate)
-            self._host_window_ptr = anchors.normalize_ptr(window.as_pointer())
-            self._host_region_ptr = anchors.normalize_ptr(region.as_pointer())
-            self._refresh_host(window, region)
+            self.video, self.clock = media_mod.open_media(plan, self.silent, self.rate)
             from .runner import TourRunner
             self.runner = TourRunner(self._tour_for_platform(), self.clock,
                                      on_action=self._on_action,
@@ -104,11 +219,13 @@ class SessionLifecycleMixin:
         t = _telemetry()
         if t is not None:
             try:
-                t.started(self.tour.id)
+                t.started(self.tour.id, self.language, self.narration,
+                          tour_run_id=self.tour_run_id,
+                          start_source=getattr(self, "start_source", ""))
             except Exception:  # noqa: BLE001
                 pass
-        logger.info("Tour %s started (rate=%.2f silent=%s)",
-                    self.tour.id, self.rate, self.silent)
+        logger.info("Tour %s started (rate=%.2f silent=%s narration=%s)",
+                    self.tour.id, self.rate, self.silent, self.narration)
         return True
 
     def _tour_for_platform(self):
@@ -131,18 +248,24 @@ class SessionLifecycleMixin:
 
     # -- stop ------------------------------------------------------------
 
-    def stop(self, reason: str = "stopped") -> None:
+    def stop(self, reason: str = "stopped", *, defer_ui: bool = False) -> None:
+        """End the tour. ``defer_ui`` (from ``load_pre``): do only the
+        synchronous, non-operator teardown now — draw handlers, clock and
+        video (the movie Image is about to be freed), runner, publish,
+        telemetry — and leave the operator-driven transient reset and UI
+        restore to ``deferred_restore`` after the load."""
         from . import session as session_mod
         if not self.running:
             return
         self.running = False
         beat_id = self.runner.beat.id if (self.runner and self.runner.beat) else ""
         self._remove_draw_handlers()
-        try:
-            from . import actions_extra
-            actions_extra.reset_transients()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Tour: transient reset skipped: %s", exc)
+        if not defer_ui:
+            try:
+                from . import actions_extra
+                actions_extra.reset_transients()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Tour: transient reset skipped: %s", exc)
         try:
             if self.runner is not None and self.runner.status != STATUS_ENDED:
                 self.runner.status = STATUS_ENDED
@@ -158,6 +281,12 @@ class SessionLifecycleMixin:
         if reason in DELIBERATE_ENDINGS:
             self._mark_seen()
             self._safe_action("tour_cleanup", {})
+        elif defer_ui:
+            try:
+                from . import deferred_restore
+                deferred_restore.schedule(getattr(self, "_pre_tour_state", None))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Tour: deferred restore not scheduled: %s", exc)
         elif reason != "start-failed":
             snap = getattr(self, "_pre_tour_state", None)
             if snap is not None and hasattr(actions, "restore_state"):
@@ -173,7 +302,10 @@ class SessionLifecycleMixin:
         if t is not None:
             try:
                 elapsed = time.monotonic() - getattr(self, "_started_wall", time.monotonic())
-                t.finished(self.tour.id, reason, beat_id, elapsed)
+                t.finished(self.tour.id, reason, beat_id, elapsed,
+                           tour_run_id=self.tour_run_id,
+                           step_index=self.runner.index if self.runner else -1,
+                           start_source=getattr(self, "start_source", ""))
             except Exception:  # noqa: BLE001
                 pass
         logger.info("Tour %s stopped: %s", self.tour.id, reason)
@@ -185,10 +317,22 @@ class SessionLifecycleMixin:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Tour: action %s failed: %s", name, exc)
 
+    def _mark_seen_past_first_beat(self) -> None:
+        """Write the seen flag once the runner has left the first beat:
+        finishing the first step counts as seeing the tour, so quitting
+        midway (or closing the app) never brings it back next launch."""
+        if getattr(self, "_seen_written", False):
+            return
+        runner = getattr(self, "runner", None)
+        if runner is None or runner.index < 1:
+            return
+        self._seen_written = True
+        self._mark_seen()
+
     def _mark_seen(self) -> None:
         try:
-            from mixar.modules.onboarding.core import mark_current_user_seen
-            mark_current_user_seen()
+            from mixar.modules.onboarding.core import mark_seen
+            mark_seen()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Tour: could not mark the tour seen: %s", exc)
 
@@ -257,10 +401,15 @@ class SessionLifecycleMixin:
         """Republish the QA state/targets. Throttled to ~5 Hz unless the
         status changed or ``force`` (start/stop)."""
         try:
-            state = self.runner.state() if self.runner else {"status": "idle"}
+            state = self.runner.state() if self.runner else {
+                "status": "loading" if getattr(self, "_loading", False) else "idle"}
             state["running"] = self.running
             state["exit_confirm"] = self.exit_confirm
             state["completed"] = self.completed
+            state["language"] = self.language
+            state["narration"] = self.narration
+            subs = self.subtitles
+            state["subtitle"] = subs.text_at(state.get("ms", 0) or 0) if subs else ""
             if final:
                 state["status"] = STATUS_ENDED
             key = (state.get("status"), state.get("beat"), state.get("paused"),

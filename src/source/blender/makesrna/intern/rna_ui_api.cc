@@ -47,6 +47,21 @@ static const EnumPropertyItem popup_draw_direction_items[] = {
      "Draw popup panel to the side of the button"},
     {0, nullptr, 0, nullptr, nullptr},
 };
+
+static const EnumPropertyItem recent_files_filter_items[] = {
+    {int(ui::RecentFilesFilter::All), "ALL", 0, "All", "All recent files"},
+    {int(ui::RecentFilesFilter::Project),
+     "PROJECT",
+     0,
+     "Project",
+     "Recent files in the active project"},
+    {int(ui::RecentFilesFilter::Other),
+     "OTHER",
+     0,
+     "Other",
+     "Recent files not in the active project"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
 }  // namespace blender
 
 enum class TextAlignAnchor : int {
@@ -72,6 +87,7 @@ enum class TextAlignAnchor : int {
 /* Mixar custom section widget. */
 #  include "../../editors/interface/interface_mixar_profile_card.hh"
 #  include "../../editors/interface/interface_mixar_section.hh"
+#  include "../../editors/interface/interface_mixar_sheet.hh"
 #  include "UI_mixar.hh"
 
 namespace blender {
@@ -108,10 +124,11 @@ static void rna_uiItemTextBox(Layout *layout,
                               bContext *C,
                               PointerRNA *ptr,
                               const char *propname,
-                              const int initial_visible_lines,
-                              const char *placeholder,
+                              const char *name,
                               const char *text_ctxt,
-                              bool translate)
+                              bool translate,
+                              const int initial_visible_lines,
+                              const char *placeholder)
 {
   PropertyRNA *prop = RNA_struct_find_property(ptr, propname);
 
@@ -121,20 +138,25 @@ static void rna_uiItemTextBox(Layout *layout,
                      propname);
     return;
   }
+
+  std::optional<StringRefNull> text = rna_translate_ui_text(
+      name, text_ctxt, nullptr, prop, translate);
+
   std::optional<StringRefNull> placeholder_opt = std::nullopt;
   if (placeholder) {
     placeholder_opt = rna_translate_ui_text(placeholder, text_ctxt, nullptr, prop, translate);
   }
-  layout->textbox(C, ptr, propname, placeholder_opt, initial_visible_lines);
+  layout->textbox(C, ptr, propname, text, placeholder_opt, initial_visible_lines);
 }
 
 static void rna_uiItemTextBoxWithState(Layout *layout,
                                        PointerRNA *ptr,
                                        const char *propname,
-                                       PointerRNA *state_ptr,
-                                       const char *placeholder,
+                                       const char *name,
                                        const char *text_ctxt,
-                                       bool translate)
+                                       bool translate,
+                                       PointerRNA *state_ptr,
+                                       const char *placeholder)
 {
   PropertyRNA *prop = RNA_struct_find_property(ptr, propname);
 
@@ -145,13 +167,17 @@ static void rna_uiItemTextBoxWithState(Layout *layout,
     return;
   }
 
+  std::optional<StringRefNull> text = rna_translate_ui_text(
+      name, text_ctxt, nullptr, prop, translate);
+
   std::optional<StringRefNull> placeholder_opt = std::nullopt;
 
   if (placeholder) {
     placeholder_opt = rna_translate_ui_text(placeholder, text_ctxt, nullptr, prop, translate);
   }
 
-  layout->textbox_with_state(ptr, propname, state_ptr->data_as<TextboxState>(), placeholder_opt);
+  layout->textbox_with_state(
+      ptr, propname, state_ptr->data_as<TextboxState>(), text, placeholder_opt);
 }
 
 static void rna_uiItemR(Layout *layout,
@@ -350,7 +376,7 @@ static void rna_uiItemTabsEnumR(Layout *layout,
 
   /* Get the highlight property used to gray out some of the tabs. */
   PropertyRNA *prop_highlight = nullptr;
-  if (!RNA_pointer_is_null(ptr_highlight)) {
+  if (*ptr_highlight) {
     prop_highlight = RNA_struct_find_property(ptr_highlight, propname_highlight);
     if (!prop_highlight) {
       RNA_warning_bare("UILayout.prop_tabs_enum(): property not found: %s.%s",
@@ -475,7 +501,7 @@ static PointerRNA rna_uiItemO(Layout *layout,
   if (!ot || !ot->srna) {
     RNA_warning_bare(
         "UILayout.operator(): %s '%s'", ot ? "operator missing srna" : "unknown operator", opname);
-    return PointerRNA_NULL;
+    return {};
   }
 
   /* Get translated name (label). */
@@ -530,7 +556,7 @@ static PointerRNA rna_uiItemOMenuHold(Layout *layout,
     RNA_warning_bare("UILayout.operator_menu_hold(): %s '%s'",
                      ot ? "operator missing srna" : "unknown operator",
                      opname);
-    return PointerRNA_NULL;
+    return {};
   }
 
   /* Get translated name (label). */
@@ -574,7 +600,7 @@ static PointerRNA rna_uiItemMenuEnumO(Layout *layout,
     RNA_warning_bare("UILayout.operator_menu_enum(): %s '%s'",
                      ot ? "operator missing srna" : "unknown operator",
                      opname);
-    return PointerRNA_NULL;
+    return {};
   }
 
   /* Get translated name (label). */
@@ -600,6 +626,34 @@ static void rna_uiItemL(Layout *layout,
   }
 
   layout->label(text.value_or(""), icon);
+}
+
+static void rna_layout_label_multiline(Layout *layout,
+                                       const char *name,
+                                       const char *text_ctxt,
+                                       bool translate,
+                                       int icon,
+                                       int icon_value,
+                                       int alignment,
+                                       int max_lines)
+{
+  /* Get translated name (label). */
+  std::optional<StringRefNull> text = rna_translate_ui_text(
+      name, text_ctxt, nullptr, nullptr, translate);
+  if (icon_value && !icon) {
+    icon = icon_value;
+  }
+  layout->label_multiline(text.value_or(""), icon, ui::FontStyleAlign(alignment), max_lines);
+}
+
+static void rna_layout_label_markdown(Layout *layout,
+                                      const char *name,
+                                      const char *text_ctxt,
+                                      bool translate)
+{
+  std::optional<StringRefNull> text = rna_translate_ui_text(
+      name, text_ctxt, nullptr, nullptr, translate);
+  layout->label_markdown(text.value_or(""));
 }
 
 static void rna_layout_link(Layout *layout,
@@ -843,6 +897,46 @@ static void rna_uiTemplateSearchPreview(Layout *layout,
       layout, C, ptr, propname, searchptr, searchpropname, newop, unlinkop, rows, cols, text);
 }
 
+static void rna_uiTemplateFilePath(Layout *layout,
+                                   const bContext *C,
+                                   PointerRNA *ptr,
+                                   const char *propname,
+                                   const char *pathselect_op,
+                                   const char *filter_glob,
+                                   const char *text,
+                                   const char *text_ctxt,
+                                   bool translate,
+                                   const char *placeholder,
+                                   const bool split_name)
+{
+  PropertyRNA *prop = RNA_struct_find_property(ptr, propname);
+
+  if (!prop) {
+    RNA_warning_bare("UILayout.template_filepath(): property not found: %s.%s",
+                     RNA_struct_identifier(ptr->type),
+                     propname);
+    return;
+  }
+
+  /* Get translated name (label). */
+  std::optional<StringRefNull> text_final = rna_translate_ui_text(
+      text, text_ctxt, nullptr, prop, translate);
+  std::optional<StringRefNull> placeholder_final = std::nullopt;
+  if (placeholder) {
+    placeholder_final = rna_translate_ui_text(placeholder, text_ctxt, nullptr, prop, translate);
+  }
+
+  template_filepath(layout,
+                    C,
+                    ptr,
+                    propname,
+                    pathselect_op,
+                    filter_glob,
+                    text_final,
+                    placeholder_final,
+                    split_name);
+}
+
 void rna_template_list(Layout *layout,
                        bContext *C,
                        const char *listtype_name,
@@ -992,6 +1086,11 @@ static void rna_uiLayoutMixarStyle(
   }
 }
 
+static void rna_uiLayoutMixarTooltip(Layout *layout, const char *text)
+{
+  ui::mixar_tooltip_layout(layout, text);
+}
+
 static void rna_uiLayoutMixarCinemaRow(Layout *layout, int kind)
 {
   ui::UI_layout_mixar_cinema_row(layout, ui::MixarCinemaRowKind(kind));
@@ -1139,7 +1238,8 @@ static void rna_uiItemR_mixar_input(Layout *layout,
 /* Item values must match the `mixar_card_label` enum in
  * #RNA_api_ui_layout — mapped by value here because #MixarCardElement is
  * an editor-side type the makesrna pass cannot see. */
-static void rna_uiLayoutMixarCardLabel(Layout *layout, const char *text, int kind)
+static void rna_uiLayoutMixarCardLabel(
+    Layout *layout, const char *text, int kind, const char *text_ctxt, bool translate)
 {
   ui::MixarCardElement element = ui::MixarCardElement::None;
   switch (kind) {
@@ -1167,7 +1267,10 @@ static void rna_uiLayoutMixarCardLabel(Layout *layout, const char *text, int kin
     default:
       break;
   }
-  layout->label(text ? text : "", ICON_NONE);
+  /* Translated like #rna_uiItemL: callers pass UI literals (`text="..."`). */
+  std::optional<StringRefNull> label = rna_translate_ui_text(
+      text, text_ctxt, nullptr, nullptr, translate);
+  layout->label(label.value_or(""), ICON_NONE);
   if (element != ui::MixarCardElement::None) {
     ui::UI_layout_mixar_card_tag_last(layout, element, 0.0f);
   }
@@ -1200,6 +1303,54 @@ static void rna_uiLayoutMixarTopbarElement(Layout *layout, int kind, bool active
       return;
   }
   ui::UI_layout_mixar_card_tag_last(layout, element, active ? 1.0f : 0.0f);
+}
+
+/* AI Provider settings sheet (`interface_mixar_sheet.hh`). Kind values are
+ * mapped by #UI_mixar_sheet_element_from_kind so the enum below and the
+ * painter's switch are the only two places that know them. */
+static void rna_uiLayoutMixarSheetFrame(Layout *layout, float header, float sidebar)
+{
+  ui::UI_layout_mixar_sheet_frame(layout, header, sidebar);
+}
+
+/* A sub-layout given `ui_units_x` is only pinned to it by Blender when a
+ * labelled item lands in it while it is not expand-aligned; the sheet sizes
+ * its chips, pills and spacers that way from Python, so tagging an item pins
+ * its layout outright. */
+static void rna_uiLayoutMixarSheetPin(Layout *layout)
+{
+  if (layout->ui_units_x() > 0.0f) {
+    layout->fixed_size_set(true);
+  }
+}
+
+static void rna_uiLayoutMixarSheet(Layout *layout, int kind, bool lit, float extra)
+{
+  rna_uiLayoutMixarSheetPin(layout);
+  ui::UI_layout_mixar_sheet_tag_last(
+      layout, ui::UI_mixar_sheet_element_from_kind(kind), lit, extra);
+}
+
+static void rna_uiLayoutMixarSheetLabel(Layout *layout,
+                                        const char *text,
+                                        int kind,
+                                        bool lit,
+                                        float extra,
+                                        const char *text_ctxt,
+                                        bool translate)
+{
+  /* Translated like #rna_uiItemL: callers pass UI literals (`text="..."`). */
+  std::optional<StringRefNull> label = rna_translate_ui_text(
+      text, text_ctxt, nullptr, nullptr, translate);
+  layout->label(label.value_or(""), ICON_NONE);
+  rna_uiLayoutMixarSheetPin(layout);
+  ui::UI_layout_mixar_sheet_tag_last(
+      layout, ui::UI_mixar_sheet_element_from_kind(kind), lit, extra);
+}
+
+static float rna_uiLayoutMixarSheetTextWidth(Layout * /*layout*/, int kind, const char *text)
+{
+  return ui::UI_mixar_sheet_text_width(ui::UI_mixar_sheet_element_from_kind(kind), text);
 }
 
 static void rna_uiLayoutMixarCardButton(Layout *layout, int kind, bool active_default)
@@ -1330,11 +1481,12 @@ static void rna_uiLayout_template_node_operator_asset_menu_items(Layout *layout,
 }
 
 static void rna_uiLayout_template_modifier_asset_menu_items(Layout *layout,
+                                                            bContext *C,
                                                             const char *catalog_path,
                                                             const bool skip_essentials)
 {
   ed::object::ui_template_modifier_asset_menu_items(
-      *layout, StringRef(catalog_path), skip_essentials);
+      *C, *layout, StringRef(catalog_path), skip_essentials);
 }
 
 static void rna_uiLayout_template_node_operator_root_items(Layout *layout, bContext *C)
@@ -1470,7 +1622,7 @@ PointerRNA rna_uiTemplatePopupConfirm(Layout *layout,
                                       const char *cancel_text,
                                       bool cancel_default)
 {
-  PointerRNA opptr = PointerRNA_NULL;
+  PointerRNA opptr = {};
 
   /* This allows overriding buttons in `WM_operator_props_dialog_popup` and other popups. */
   wmOperatorType *ot = nullptr;
@@ -1504,6 +1656,14 @@ PointerRNA rna_uiTemplatePopupConfirm(Layout *layout,
         layout, ot, text_str, cancel_text_str, icon, cancel_default, &opptr);
   }
   return opptr;
+}
+
+static int rna_uiTemplateRecentFiles(ui::Layout *layout,
+                                     const int rows,
+                                     const int filter,
+                                     const float project_ratio)
+{
+  return ui::template_recent_files(layout, rows, ui::RecentFilesFilter(filter), project_ratio);
 }
 
 }  // namespace blender
@@ -1643,12 +1803,19 @@ void RNA_api_ui_layout(StructRNA *srna)
        "Replace the selected nodes with the specified type."},
       {0, nullptr, 0, nullptr, nullptr},
   };
+  static const EnumPropertyItem rna_enum_text_align[] = {
+      {int(ui::UI_STYLE_TEXT_LEFT), "LEFT", 0, "LEFT", ""},
+      {int(ui::UI_STYLE_TEXT_RIGHT), "RIGHT", 0, "RIGHT", ""},
+      {int(ui::UI_STYLE_TEXT_CENTER), "CENTER", 0, "CENTER", ""},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
 
   static const float node_socket_color_default[] = {0.0f, 0.0f, 0.0f, 1.0f};
 
   /* simple layout specifiers */
   func = RNA_def_function(srna, "row", "rna_uiLayoutRowWithHeading");
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
   RNA_def_function_ui_description(
       func,
@@ -1659,6 +1826,7 @@ void RNA_api_ui_layout(StructRNA *srna)
 
   func = RNA_def_function(srna, "column", "rna_uiLayoutColumnWithHeading");
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
   RNA_def_function_ui_description(
       func,
@@ -1682,6 +1850,7 @@ void RNA_api_ui_layout(StructRNA *srna)
                   "Open by Default",
                   "When true, the panel will be open the first time it is shown");
   parm = RNA_def_pointer(func, "layout_header", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_output(func, parm);
   parm = RNA_def_pointer(func,
                          "layout_body",
@@ -1710,7 +1879,12 @@ void RNA_api_ui_layout(StructRNA *srna)
       "",
       "Identifier of the boolean property that determines whether the panel is open or closed");
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
-  parm = RNA_def_pointer(func, "layout_header", "UILayout", "", "Sub-layout to put items in");
+  parm = RNA_def_pointer(
+      func,
+      "layout_header",
+      "UILayout",
+      "",
+      "Sub-layout to put items in. Will be none if the property does not exists.");
   RNA_def_function_output(func, parm);
   parm = RNA_def_pointer(func,
                          "layout_body",
@@ -1722,6 +1896,7 @@ void RNA_api_ui_layout(StructRNA *srna)
   func = RNA_def_function(srna, "column_flow", "rna_uiLayoutColumnFlow");
   RNA_def_int(func, "columns", 0, 0, INT_MAX, "", "Number of columns, 0 is automatic", 0, INT_MAX);
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
   RNA_def_boolean(func, "align", false, "", "Align buttons to each other");
 
@@ -1743,11 +1918,13 @@ void RNA_api_ui_layout(StructRNA *srna)
   RNA_def_boolean(func, "even_rows", false, "", "All rows will have the same height");
   RNA_def_boolean(func, "align", false, "", "Align buttons to each other");
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
   /* box layout */
   func = RNA_def_function(srna, "box", "rna_uiLayoutBox");
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
   RNA_def_function_ui_description(func,
                                   "Sublayout (items placed in this sublayout are placed "
@@ -1802,8 +1979,15 @@ void RNA_api_ui_layout(StructRNA *srna)
       {1, "ACTIVE", 0, "Active", "Current choice with a graded background"},
       {2, "ACTION", 0, "Action", "Popup action"},
       {4, "CAPTION", 0, "Caption", "Non-interactive explanation"},
+      {7, "DESCRIPTION", 0, "Description", "Action card with a title and supporting line"},
       {0, nullptr, 0, nullptr, nullptr},
   };
+  func = RNA_def_function(srna, "mixar_tooltip", "rna_uiLayoutMixarTooltip");
+  RNA_def_function_ui_description(
+      func, "Replace the hover tooltip of every item already in this layout (Mixar)");
+  parm = RNA_def_string(func, "text", nullptr, 0, "Text", "Tooltip text");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+
   func = RNA_def_function(srna, "mixar_cinema_row", "rna_uiLayoutMixarCinemaRow");
   RNA_def_function_ui_description(func,
       "Style the last item with the shared Cinema popup row painter and rounded popup corners");
@@ -1889,6 +2073,7 @@ void RNA_api_ui_layout(StructRNA *srna)
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_enum(func, "kind", mixar_card_label_kind_items, 2, "Kind", "Element kind");
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  api_ui_item_common_translation(func);
 
   /* Mixar profile-card action-button styling for the previous button.
    * Values must match the switch in `rna_uiLayoutMixarCardButton`. */
@@ -1914,6 +2099,83 @@ void RNA_api_ui_layout(StructRNA *srna)
                   "Active Default",
                   "Make this the dialog's default button (Return activates it; suppresses the "
                   "automatic OK/Cancel row in operator dialogs)");
+
+  /* Mixar sheet dialogs (AI Provider settings, Connect MCP). Values must match
+   * `UI_mixar_sheet_element_from_kind` (interface_mixar_sheet.cc). */
+  static const EnumPropertyItem mixar_sheet_kind_items[] = {
+      {1, "TITLE", 0, "Title", "Sheet title; a subtitle follows a newline"},
+      {2, "CLOSE", 0, "Close", "Square close button with a cross"},
+      {3, "CAPTION", 0, "Caption", "Dim section caption; spans wrapped in \x1f are bright"},
+      {4, "PROVIDER_ROW", 0, "Provider Row", "Sidebar row; the lit one is the graded pill"},
+      {5,
+       "FOOTER_ROW",
+       0,
+       "Footer Row",
+       "The sidebar's foot row; extra 1.0 draws a terminal glyph instead of the monitor"},
+      {6, "CHIP", 0, "Chip", "Model chip; the lit one is filled"},
+      {7, "PROMPT", 0, "Prompt", "Field prompt text"},
+      {8, "NOTE", 0, "Note", "Small supporting text"},
+      {9, "BODY", 0, "Body", "Body text"},
+      {10, "DANGER_TEXT", 0, "Danger Text", "Danger-tinted text"},
+      {11,
+       "PRIMARY",
+       0,
+       "Primary",
+       "Green pill; extra 1.0 docks it inside the field before it, 2.0 in a snippet's corner"},
+      {12, "SECONDARY", 0, "Secondary", "Outlined grey pill"},
+      {13, "DANGER_BUTTON", 0, "Danger Button", "Danger-tinted pill"},
+      {14, "INPUT", 0, "Input", "Key field backdrop; extra is the docked control's design-px width"},
+      {15, "DROPDOWN", 0, "Dropdown", "Menu backdrop with a chevron"},
+      {16,
+       "SNIPPET",
+       0,
+       "Snippet",
+       "Monospace code block (lines split on newlines) on the key field's backdrop; extra is "
+       "the corner-docked control's design-px width"},
+      {17, "SWITCH", 0, "Switch", "Track-and-knob toggle with its label after it; lit is on"},
+      {18,
+       "STATUS_DOT",
+       0,
+       "Status Dot",
+       "Disc leading a status line: lit is green, extra 1.0 is danger, otherwise dim"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  func = RNA_def_function(srna, "mixar_sheet_frame", "rna_uiLayoutMixarSheetFrame");
+  RNA_def_function_ui_description(func,
+                                  "Paint this block as the AI Provider settings sheet: framed "
+                                  "card, header divider and sidebar divider (Mixar custom widget)");
+  RNA_def_float(func, "header", 182.0f, 0.0f, FLT_MAX, "Header",
+                "Header height in design px (2x artboard)", 0.0f, FLT_MAX);
+  RNA_def_float(func, "sidebar", 442.0f, 0.0f, FLT_MAX, "Sidebar",
+                "Sidebar width in design px (2x artboard)", 0.0f, FLT_MAX);
+
+  func = RNA_def_function(srna, "mixar_sheet", "rna_uiLayoutMixarSheet");
+  RNA_def_function_ui_description(
+      func, "Restyle the most recently added item as an AI Provider sheet element");
+  parm = RNA_def_enum(func, "kind", mixar_sheet_kind_items, 6, "Kind", "Element kind");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func, "lit", false, "Lit", "The current choice");
+  RNA_def_float(func, "extra", 0.0f, -FLT_MAX, FLT_MAX, "Extra", "Kind payload", -FLT_MAX, FLT_MAX);
+
+  func = RNA_def_function(srna, "mixar_sheet_label", "rna_uiLayoutMixarSheetLabel");
+  RNA_def_function_ui_description(func, "Text element of the AI Provider sheet");
+  parm = RNA_def_string(func, "text", nullptr, 0, "Text", "Text to draw");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_enum(func, "kind", mixar_sheet_kind_items, 9, "Kind", "Element kind");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  RNA_def_boolean(func, "lit", false, "Lit", "The current choice");
+  RNA_def_float(func, "extra", 0.0f, -FLT_MAX, FLT_MAX, "Extra", "Kind payload", -FLT_MAX, FLT_MAX);
+  api_ui_item_common_translation(func);
+
+  func = RNA_def_function(srna, "mixar_sheet_text_width", "rna_uiLayoutMixarSheetTextWidth");
+  RNA_def_function_ui_description(
+      func, "Width of text in a sheet element's face, in 1x UI pixels");
+  parm = RNA_def_enum(func, "kind", mixar_sheet_kind_items, 6, "Kind", "Element kind");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_string(func, "text", nullptr, 0, "Text", "Text to measure");
+  RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
+  parm = RNA_def_float(func, "width", 0.0f, 0.0f, FLT_MAX, "Width", "Width in 1x UI px", 0.0f, FLT_MAX);
+  RNA_def_function_return(func, parm);
 
   /* Mixar topbar chrome: the animated Zen/Engine slider halves and the
    * Cinema Mode pill. Values must match `rna_uiLayoutMixarTopbarElement`. */
@@ -1949,6 +2211,7 @@ void RNA_api_ui_layout(StructRNA *srna)
   /* split layout */
   func = RNA_def_function(srna, "split", "rna_uiLayoutSplit");
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
   RNA_def_float(func,
                 "factor",
@@ -1964,6 +2227,7 @@ void RNA_api_ui_layout(StructRNA *srna)
   /* radial/pie layout */
   func = RNA_def_function(srna, "menu_pie", "rna_uiLayoutMenuPie");
   parm = RNA_def_pointer(func, "layout", "UILayout", "", "Sub-layout to put items in");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
   RNA_def_function_ui_description(func,
                                   "Sublayout. Items placed in this sublayout are placed "
@@ -2016,18 +2280,19 @@ void RNA_api_ui_layout(StructRNA *srna)
                                   "in the current context region.");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
   api_ui_item_rna_common(func);
+  api_ui_item_common_text(func);
   parm = RNA_def_int(
       func, "initial_visible_lines", 3, 1, INT_MAX, "Initial Visible Lines", "", 1, INT_MAX);
   parm = RNA_def_string(
       func, "placeholder", nullptr, 0, "", "Hint describing the expected value when empty");
   RNA_def_property_clear_flag(parm, PROP_NEVER_NULL);
-  api_ui_item_common_translation(func);
 
   func = RNA_def_function(srna, "textbox_with_state", "rna_uiItemTextBoxWithState");
   RNA_def_function_ui_description(func,
                                   "Exposes an RNA string property in the layout using a text-box "
                                   "widget with multi-line support");
   api_ui_item_rna_common(func);
+  api_ui_item_common_text(func);
   parm = RNA_def_pointer(func,
                          "textbox_state",
                          "TextboxState",
@@ -2037,7 +2302,6 @@ void RNA_api_ui_layout(StructRNA *srna)
   parm = RNA_def_string(
       func, "placeholder", nullptr, 0, "", "Hint describing the expected value when empty");
   RNA_def_property_clear_flag(parm, PROP_NEVER_NULL);
-  api_ui_item_common_translation(func);
 
   func = RNA_def_function(srna, "prop", "rna_uiItemR");
   RNA_def_function_ui_description(func,
@@ -2192,7 +2456,7 @@ void RNA_api_ui_layout(StructRNA *srna)
                     -FLT_MAX,
                     FLT_MAX,
                     "Search Weight",
-                    "Influences the sorting when using menu-seach",
+                    "Influences the sorting when using menu-search",
                     -FLT_MAX,
                     FLT_MAX);
       /* Mixar-only: per-call hover-tooltip suppression. Used by the
@@ -2239,6 +2503,23 @@ void RNA_api_ui_layout(StructRNA *srna)
   api_ui_item_common(func);
   parm = RNA_def_property(func, "icon_value", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_ui_text(parm, "Icon Value", "Override automatic icon of the item");
+
+  func = RNA_def_function(srna, "label_multiline", "rna_layout_label_multiline");
+  RNA_def_function_ui_description(func, "Displays multiline text in the layout.");
+  api_ui_item_common(func);
+  parm = RNA_def_property(func, "icon_value", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_ui_text(parm, "Icon Value", "Override automatic icon of the item");
+  parm = RNA_def_enum(func, "alignment", rna_enum_text_align, 0, "", "");
+  parm = RNA_def_property(func, "max_lines", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_range(parm, 0, INT_MAX);
+  RNA_def_property_ui_text(parm, "", "Maximum number of lines to display, 0 means all");
+
+  func = RNA_def_function(srna, "label_markdown", "rna_layout_label_markdown");
+  RNA_def_function_ui_description(
+      func,
+      "Displays markdown-formatted text in the layout. Only a subset of markdown is supported "
+      "including headers, lists, bold/italic/code text, links, quotes, horizontal rules.");
+  api_ui_item_common_text(func);
 
   func = RNA_def_function(srna, "link", "rna_layout_link");
   RNA_def_function_ui_description(func, "Item. Displays a url that can be clicked in the layout.");
@@ -2505,6 +2786,44 @@ void RNA_api_ui_layout(StructRNA *srna)
               0,
               INT_MAX);
 
+  func = RNA_def_function(srna, "template_filepath", "rna_uiTemplateFilePath");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  RNA_def_function_ui_description(func,
+                                  "Define a file or directory path text widget, with a button to "
+                                  "its right to open a filebrowser. Only for String properties "
+                                  "with a Filepath or Dirpath subtype.");
+  api_ui_item_rna_common(func);
+  prop = RNA_def_string(func,
+                        "open",
+                        nullptr,
+                        0,
+                        "",
+                        "Operator identifier to select a filepath (if unset, the relevant generic "
+                        "path selection operator is used)");
+  RNA_def_property_clear_flag(prop, PROP_NEVER_NULL);
+  prop = RNA_def_string(func,
+                        "filter_glob",
+                        nullptr,
+                        0,
+                        "",
+                        "If set, controls which file extensions are shown in the filebrowser, for "
+                        "Filepath properties only (e.g. '*.glb;*.gltf')");
+  RNA_def_property_clear_flag(prop, PROP_NEVER_NULL);
+  api_ui_item_common_text(func);
+  prop = RNA_def_string(func,
+                        "placeholder",
+                        nullptr,
+                        0,
+                        "",
+                        "Placeholder text to display in the text widget when no path is set");
+  RNA_def_property_clear_flag(prop, PROP_NEVER_NULL);
+  RNA_def_boolean(func,
+                  "split_name",
+                  false,
+                  "",
+                  "Edit the parent directory and the file or directory name in separate text "
+                  "widgets");
+
   func = RNA_def_function(srna, "template_path_builder", "rna_uiTemplatePathBuilder");
   parm = RNA_def_pointer(func, "data", "AnyType", "", "Data from which to take property");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
@@ -2521,6 +2840,12 @@ void RNA_api_ui_layout(StructRNA *srna)
   func = RNA_def_function(srna, "template_strip_modifiers", "template_strip_modifiers");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
   RNA_def_function_ui_description(func, "Generates the UI layout for the strip modifier stack");
+
+  func = RNA_def_function(
+      srna, "template_scene_compositor_effects", "template_scene_compositor_effects");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  RNA_def_function_ui_description(
+      func, "Generates the UI layout for the scene compositor effects stack");
 
   func = RNA_def_function(srna, "template_collection_importer", "template_collection_importer");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
@@ -2647,15 +2972,15 @@ void RNA_api_ui_layout(StructRNA *srna)
                 100.0f);
 
   func = RNA_def_function(srna, "template_histogram", "template_histogram");
-  RNA_def_function_ui_description(func, "Item. A histogramm widget to analyze imaga data.");
+  RNA_def_function_ui_description(func, "Item. A histogram widget to analyze image data.");
   api_ui_item_rna_common(func);
 
   func = RNA_def_function(srna, "template_waveform", "template_waveform");
-  RNA_def_function_ui_description(func, "Item. A waveform widget to analyze imaga data.");
+  RNA_def_function_ui_description(func, "Item. A waveform widget to analyze image data.");
   api_ui_item_rna_common(func);
 
   func = RNA_def_function(srna, "template_vectorscope", "template_vectorscope");
-  RNA_def_function_ui_description(func, "Item. A vectorscope widget to analyze imaga data.");
+  RNA_def_function_ui_description(func, "Item. A vectorscope widget to analyze image data.");
   api_ui_item_rna_common(func);
 
   func = RNA_def_function(srna, "template_layers", "template_layers");
@@ -2889,6 +3214,7 @@ void RNA_api_ui_layout(StructRNA *srna)
   func = RNA_def_function(srna,
                           "template_modifier_asset_menu_items",
                           "rna_uiLayout_template_modifier_asset_menu_items");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
   parm = RNA_def_string(func, "catalog_path", nullptr, 0, "", "");
   parm = RNA_def_boolean(func, "skip_essentials", false, "", "");
 
@@ -2958,11 +3284,38 @@ void RNA_api_ui_layout(StructRNA *srna)
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
   api_ui_item_rna_common(func);
 
-  func = RNA_def_function(srna, "template_recent_files", "template_recent_files");
-  RNA_def_function_ui_description(func, "Show list of recently saved .blend files");
+  func = RNA_def_function(srna, "template_recent_files", "rna_uiTemplateRecentFiles");
+  RNA_def_function_ui_description(
+      func, "Show list of recently saved .blend files, with active project files first");
+  RNA_def_int(func, "rows", 6, 1, INT_MAX, "", "Maximum number of items to show", 1, INT_MAX);
+  RNA_def_enum(func,
+               "filter",
+               recent_files_filter_items,
+               int(ui::RecentFilesFilter::All),
+               "",
+               "Files to show, with rows distributed as if showing all files");
+  RNA_def_float_factor(func,
+                       "project_ratio",
+                       0.5f,
+                       0.0f,
+                       1.0f,
+                       "",
+                       "Ratio of rows reserved for project files, relative to other recent files",
+                       0.0f,
+                       1.0f);
+  parm = RNA_def_int(func, "found", 0, 0, INT_MAX, "", "Number of items drawn", 0, INT_MAX);
+  RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "template_recent_projects", "template_recent_projects");
+  RNA_def_function_ui_description(func, "Show list of recently opened projects");
   RNA_def_int(func, "rows", 6, 1, INT_MAX, "", "Maximum number of items to show", 1, INT_MAX);
   parm = RNA_def_int(func, "found", 0, 0, INT_MAX, "", "Number of items drawn", 0, INT_MAX);
   RNA_def_function_return(func, parm);
+
+  func = RNA_def_function(srna, "template_project_splash", "template_project_splash");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  RNA_def_function_ui_description(
+      func, "Show the splash artwork of the active project, with buttons to set and clear it");
 
   func = RNA_def_function(srna, "template_file_select_path", "template_file_select_path");
   RNA_def_function_ui_description(func,
@@ -2999,6 +3352,11 @@ void RNA_api_ui_layout(StructRNA *srna)
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
 
   func = RNA_def_function(
+      srna, "template_project_asset_libraries_tree", "template_project_asset_libraries_tree");
+  RNA_def_function_ui_description(func, "Show current project's asset library tree");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+
+  func = RNA_def_function(
       srna, "template_grease_pencil_layer_tree", "template_grease_pencil_layer_tree");
   RNA_def_function_ui_description(func, "View of the active Grease Pencil layer tree");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
@@ -3017,6 +3375,14 @@ void RNA_api_ui_layout(StructRNA *srna)
   RNA_def_function_ui_description(func, "Show a node settings and input socket values");
   RNA_def_function_flag(func, FUNC_USE_CONTEXT);
   parm = RNA_def_pointer(func, "node", "Node", "Node", "Display inputs of this node");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
+
+  func = RNA_def_function(
+      srna, "template_compositor_strip_inputs", "template_compositor_strip_inputs");
+  RNA_def_function_ui_description(
+      func, "Show the compositor node group input values for a compositor effect strip");
+  RNA_def_function_flag(func, FUNC_USE_CONTEXT);
+  parm = RNA_def_pointer(func, "strip", "Strip", "Strip", "Compositor effect strip");
   RNA_def_parameter_flags(parm, PROP_NEVER_NULL, PARM_REQUIRED | PARM_RNAPTR);
 
   func = RNA_def_function(srna, "template_asset_shelf_popover", "rna_uiTemplateAssetShelfPopover");

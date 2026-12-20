@@ -30,11 +30,9 @@ if %errorlevel% neq 0 (
     echo Failed to enter the upstream directory
     exit /b 1
 )
-
-REM Blender marks platform libraries with "update = none" in .gitmodules.
-REM A recursive parent update therefore does not initialize lib/windows_x64,
-REM and make update falls back to an interactive y/n prompt. CI has no stdin,
-REM so initialize the required platform library explicitly before make update.
+REM Initialize the Windows platform libraries before make update.
+REM Blender marks these nested submodules as update=none, so a recursive
+REM update skips them and check_libraries.cmd falls back to an interactive y/n prompt.
 set "BLENDER_PLATFORM_LIB=lib/windows_x64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "BLENDER_PLATFORM_LIB=lib/windows_arm64"
 
@@ -62,6 +60,7 @@ if %errorlevel% neq 0 (
     cd ..
     exit /b 1
 )
+
 
 REM Call make.bat by explicit relative path, and via 'call'. Two reasons:
 REM   - cmd does not search the current directory for executables when

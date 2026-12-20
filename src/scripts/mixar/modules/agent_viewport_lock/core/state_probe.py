@@ -42,18 +42,29 @@ def is_agent_executing(scene=None) -> bool:
             scene = bpy.context.scene
         if scene is None:
             return False
+        from mixar.modules.mcp_bridge.core.lease import has_active_operation
+        if has_active_operation(getattr(scene, "mixie_session_id", "")):
+            return True
         # Harness v3: a worker-class task never touches this document, so the
         # whole-turn input block stands down (capability-based unlock). A
         # FOREGROUND-class task (texturing / lighting / editing existing
         # objects) runs its scripts live on this Blender: the lock stands up
         # for exactly as long as one is bound. Legacy turns keep the lock.
         try:
+            from mixar.modules.common.agent_execution import bindings
             from mixar.modules.common.agent_execution.document import (
                 foreground_tasks_active,
                 run_active,
             )
             if run_active():
-                return foreground_tasks_active() > 0
+                # Per tab: only THIS scene's run and its foreground tasks
+                # lock this viewport; a tab without a v3 run stands down.
+                binding = bindings.live_binding_for_scene(scene)
+                if binding is not None:
+                    return foreground_tasks_active(binding.run_id) > 0
+                if getattr(scene, "mixie_session_id", "") or "":
+                    return False          # a tagged tab without a v3 run
+                return foreground_tasks_active() > 0   # untagged scene: legacy
         except Exception:
             pass
         if (getattr(scene, "mixie_chat_active_turn_mode", "") or "") != "AGENT":

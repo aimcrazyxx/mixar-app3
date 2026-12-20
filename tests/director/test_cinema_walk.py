@@ -58,6 +58,28 @@ def test_the_camera_turns_only_while_the_left_button_is_held():
     assert move.index("if (!data->looking) {") < move.index("walk_look(")
 
 
+def test_the_look_drag_is_measured_from_its_own_anchor_not_prev_xy():
+    """The window queue coalesces motion: a MOUSEMOVE queued behind another
+    demotes it to INBETWEEN_MOUSEMOVE and takes its position as `prev_xy`, so
+    `xy - prev_xy` drops the in-between motion. While W/A/S/D are held every
+    tick redraws, moves pile up behind it, and the look barely turned — the
+    camera could drive or turn, never both."""
+    modal = _block(WALK, "wmOperatorStatus director_walk_modal(")
+    move = _code(modal[modal.index("event->type == MOUSEMOVE") :])
+    assert "prev_xy" not in move
+    assert "const int dx = event->xy[0] - data->look_xy[0];" in move
+    assert "const int dy = event->xy[1] - data->look_xy[1];" in move
+    # The anchor advances with every aim ...
+    assert move.index("data->look_xy[0] = event->xy[0];") < move.index("walk_look(")
+    # ... and is seeded by the press that starts the drag.
+    press = modal[modal.index("if (event->type == LEFTMOUSE) {") :]
+    press = press[: press.index("was_looking")]
+    assert press.index("data->looking = true;") < press.index(
+        "data->look_xy[0] = event->xy[0];"
+    )
+    assert "int look_xy[2]" in _block(WALK, "struct DirectorWalkData {")
+
+
 def test_the_left_button_never_ends_the_walk():
     modal = _block(WALK, "wmOperatorStatus director_walk_modal(")
     # LEFTMOUSE is handled as a state, not a confirm.
@@ -177,7 +199,7 @@ def test_a_scaled_camera_is_aimed_not_reset():
     for axis in ("sx", "sy", "sz"):
         assert f"length3({'xyz'[('sx','sy','sz').index(axis)]}_axis)" in look
     # Through the accessors, not a flat `float *`: `float4x4::ptr()` yields
-    # `float[4][4]`. See docs/blender-5.2-porting.md.
+    # `float[4][4]`. See docs/blender-porting.md.
     assert "matrix.x_axis() = right * sx;" in look
     assert "matrix.y_axis() = up * sy;" in look
     assert "matrix.z_axis() = back * sz;" in look
@@ -236,3 +258,37 @@ def test_the_strip_promises_the_left_button():
     block = TOP.split("const Hint walking_hints[", 1)[1].split("};", 1)[0]
     assert '{"LMB"}' in block and "Hold to look" in block
     assert '"Mouse"' not in block
+
+
+# ---- losing window focus ----------------------------------------------------
+
+
+def _deactivate_branch(modal: str) -> str:
+    code = _code(modal)
+    branch = code[code.index("if (event->type == WINDEACTIVATE) {"):]
+    return branch[: branch.index("\n  }\n")]
+
+
+def test_losing_focus_drops_held_keys_and_the_look_drag():
+    """No key-up ever arrives for a key held when the window loses focus
+    (clicking the Agent island, Cmd-Tab), so W would drive on forever and
+    Auto Key would record the drift. The walk itself stays alive."""
+    modal = _block(WALK, "wmOperatorStatus director_walk_modal(")
+    branch = _deactivate_branch(modal)
+    assert "data->held = 0;" in branch
+    assert "data->looking = false;" in branch
+    # The window manager requires every handler to pass WINDEACTIVATE.
+    assert "return OPERATOR_PASS_THROUGH;" in branch
+    assert "director_walk_finish" not in branch
+    # Before any key or button handling could claim it.
+    code = _code(modal)
+    assert code.index("WINDEACTIVATE") < code.index("event->type == LEFTMOUSE")
+
+
+def test_losing_focus_ends_a_nudge_as_one_undo_step():
+    modal = _block(NUDGE, "static wmOperatorStatus director_nudge_modal(")
+    branch = _deactivate_branch(modal)
+    assert "data->held = 0;" in branch
+    assert "return director_nudge_finish(C, op) | OPERATOR_PASS_THROUGH;" in branch
+    code = _code(modal)
+    assert code.index("WINDEACTIVATE") < code.index("director_move_from_key(event->type)")

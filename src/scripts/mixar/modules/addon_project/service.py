@@ -9,6 +9,9 @@ import time
 import uuid
 from pathlib import Path
 
+from mixar.modules.common.i18n import n_
+
+from .addon_tests import run_addon_tests
 from .checks import run_blender_reload, run_static_checks
 from .constants import (
     PROTOCOL_VERSION,
@@ -23,14 +26,11 @@ from .constants import (
     RPC_SEARCH,
     RPC_SET_ENABLED,
     RPC_STAGE_PATCH,
+    RPC_RUN_TESTS,
+    RPC_SET_ENTRYPOINT,
 )
-from .installer import (
-    addon_is_enabled,
-    addon_link_installed,
-    set_addon_enabled,
-    uninstall_addon,
-)
-from .errors import AddonProjectError, public_error
+from .installer import set_addon_enabled, uninstall_addon
+from .errors import AddonProjectError, VerificationFailed, public_error
 from .indexer import build_index, read_files, search_project
 from .manifest import (
     _MODULE_RE,
@@ -43,11 +43,11 @@ from .manifest import (
 )
 from .registry import ProjectRegistry
 from .transactions import TransactionStore
+from .usage import addon_usage
+from .verify import CommitProof, deliberately_disabled
 from .workspace import (
     clear_disabled,
     created_addon_packages,
-    disabled_entrypoints,
-    enabled_entrypoints,
     mark_disabled,
     record_enabled,
     reject_root_addon_files,
@@ -70,7 +70,7 @@ class AddonProjectService(WorkspaceServiceMixin):
         with self._lock:
             root = Path(root_value).expanduser()
             if not root.is_dir():
-                raise AddonProjectError("invalid_root", "Choose an existing add-on project folder")
+                raise AddonProjectError("invalid_root", n_("Choose an existing add-on project folder"))
             root = root.resolve(strict=True)
             # Standalone semantics: shape (a) stays legitimate here. A
             # workspace root is linked via link_workspace_root, whose
@@ -179,17 +179,17 @@ class AddonProjectService(WorkspaceServiceMixin):
                 )
             return self.transactions.stage(project_id, root, params)
 
-    def commit_patch(self, project_id: str, proposal_id: str) -> dict:
+    def commit_patch(self, project_id: str, proposal_id: str, *, verify=False) -> dict:
+        """Commit one staged proposal. ``verify`` (capability
+        ``addon_project_verify_v1``, main thread) proves every touched add-on
+        in Blender inside the transaction — reload dry run, then its required
+        tests — and reverts the whole commit when the proof fails
+        (``verify.py``)."""
         with self._lock:
             root, manifest = self._resolve(project_id)
             is_workspace = bool(manifest.get("workspace"))
-            created = (
-                created_addon_packages(
-                    self.transactions.proposal_changes(project_id, proposal_id)
-                )
-                if is_workspace
-                else []
-            )
+            changes = self.transactions.proposal_changes(project_id, proposal_id)
+            created = created_addon_packages(changes) if is_workspace else []
             # Scope the commit's static pass exactly like run_checks: a
             # syntax error in an UNRELATED add-on must not block (and roll
             # back) this commit. Workspace projects check the active
@@ -201,23 +201,48 @@ class AddonProjectService(WorkspaceServiceMixin):
                 chosen = manifest.get("entrypoint") or ""
                 if chosen and (root / chosen).is_dir():
                     check_scopes = [(root / chosen, f"{chosen}/")]
-            result = self.transactions.commit(
-                project_id, root, proposal_id, check_scopes=check_scopes
+            proof = (
+                CommitProof(self.storage_dir, root, manifest, changes,
+                            allow_root_package=not is_workspace)
+                if verify else None
             )
-            if created:
-                # A commit that CREATES a new add-on package activates it so
-                # the next run_checks (no explicit entrypoint) installs the
-                # NEW add-on; commits that only edit existing add-ons leave
-                # the active entrypoint alone.
-                manifest = set_entrypoint(root, created[0], allow_root_package=False)
-                result["activated_entrypoint"] = created[0]
-                if len(created) > 1:
-                    result["entrypoint_candidates"] = created
-            else:
-                manifest = refresh_entrypoint(
-                    root, manifest, allow_root_package=not is_workspace
+            try:
+                result = self.transactions.commit(
+                    project_id, root, proposal_id, check_scopes=check_scopes,
+                    verify=proof.run if proof else None,
                 )
-            result["entrypoint"] = manifest["entrypoint"]
+            except VerificationFailed as exc:
+                return proof.reverted(exc, build_index(root)[1])
+            except Exception:
+                # Files reverted after the proof dry-run reloaded the new
+                # version (e.g. the journal write failed): restore Blender too.
+                if proof is not None and proof.records:
+                    try:
+                        proof.restore()
+                    except Exception:
+                        pass
+                raise
+            if proof:
+                result["live"], live_failed = proof.live_or_failure()
+                if live_failed:
+                    result["live_error"] = True
+            # A commit that CREATES a new add-on package activates it so the
+            # next run_checks (no explicit entrypoint) installs the NEW add-on;
+            # commits that only edit existing add-ons leave it alone. Guarded:
+            # the commit already landed, so this never turns into an error.
+            try:
+                if created:
+                    manifest = set_entrypoint(root, created[0], allow_root_package=False)
+                    result["activated_entrypoint"] = created[0]
+                    if len(created) > 1:
+                        result["entrypoint_candidates"] = created
+                else:
+                    manifest = refresh_entrypoint(
+                        root, manifest, allow_root_package=not is_workspace
+                    )
+            except Exception as exc:
+                result["entrypoint_error"] = f"{type(exc).__name__}: {exc}"
+            result["entrypoint"] = manifest.get("entrypoint")
             return result
 
     def run_checks(self, project_id: str, *, reload_blender=False, entrypoint=None) -> dict:
@@ -249,31 +274,38 @@ class AddonProjectService(WorkspaceServiceMixin):
                     item["path"] = f"{chosen}/{item['path']}"
             live = None
             if static["success"] and reload_blender:
-                stamped = chosen in disabled_entrypoints(self.storage_dir)
-                native_disable = (
-                    not stamped
-                    and bool(chosen)
-                    and chosen in enabled_entrypoints(self.storage_dir)
-                    and addon_link_installed(root, chosen)
-                    and not addon_is_enabled(chosen)
-                )
-                if native_disable:
-                    # We enabled it once and its link is intact, yet it is
-                    # not enabled: the user disabled it natively in
-                    # Preferences. Honor that — persist the stamp so the
-                    # skip survives future runs.
-                    mark_disabled(self.storage_dir, chosen)
+                # An explicit stamp, or a native Preferences disable of an
+                # add-on we enabled once (persisted as a stamp) — either way
+                # the reload must not force it back on.
                 live = run_blender_reload(
                     root,
                     chosen,
                     allow_root_package=allow_root,
-                    deliberately_disabled=stamped or native_disable,
+                    deliberately_disabled=deliberately_disabled(
+                        self.storage_dir, root, chosen
+                    ),
                 )
                 if chosen and live.get("left_enabled"):
                     record_enabled(self.storage_dir, chosen)
+                    # Where the live add-on shows up, for the agent's answer.
+                    live["usage"] = addon_usage(chosen)
             success = static["success"] and (live is None or live["success"])
             _, revision = build_index(root)
             return {"success": success, "revision": revision, "static": static, "blender_reload": live}
+
+    def run_tests(self, project_id: str, *, entrypoint=None) -> dict:
+        """Run the add-on's own unittest package; ``entrypoint`` as in run_checks."""
+        with self._lock:
+            root, manifest = self._resolve(project_id)
+            allow_root = not bool(manifest.get("workspace"))
+            manifest = refresh_entrypoint(root, manifest, allow_root_package=allow_root)
+            chosen = (
+                self._requested_entrypoint(root, entrypoint, allow_root_package=allow_root)
+                or manifest["entrypoint"]
+            )
+            result = run_addon_tests(root, chosen)
+            _, revision = build_index(root)
+            return {**result, "revision": revision, "entrypoint": chosen}
 
     @staticmethod
     def _requested_entrypoint(root: Path, entrypoint, *, allow_root_package=True):
@@ -284,13 +316,13 @@ class AddonProjectService(WorkspaceServiceMixin):
         if "." in requested or not _MODULE_RE.match(requested):
             raise AddonProjectError(
                 "invalid_entrypoint",
-                "The entrypoint must be one top-level module name",
+                n_("The entrypoint must be one top-level module name"),
             )
         if not allow_root_package and is_root_package_entrypoint(root, requested):
             raise AddonProjectError(
                 "invalid_entrypoint",
-                "Each add-on lives in its own subfolder of the projects "
-                "folder; the projects folder itself cannot be the add-on",
+                n_("Each add-on lives in its own subfolder of the projects "
+                   "folder; the projects folder itself cannot be the add-on"),
             )
         entrypoint_source_path(root, requested)
         return requested
@@ -315,13 +347,13 @@ class AddonProjectService(WorkspaceServiceMixin):
             if not chosen:
                 raise AddonProjectError(
                     "entrypoint_missing",
-                    "Set an active add-on before changing its enabled state",
+                    n_("Set an active add-on before changing its enabled state"),
                 )
             if not allow_root and is_root_package_entrypoint(root, chosen):
                 raise AddonProjectError(
                     "invalid_entrypoint",
-                    "Each add-on lives in its own subfolder of the projects "
-                    "folder; the projects folder itself cannot be the add-on",
+                    n_("Each add-on lives in its own subfolder of the projects "
+                       "folder; the projects folder itself cannot be the add-on"),
                 )
             if enabled:
                 outcome = set_addon_enabled(
@@ -339,6 +371,7 @@ class AddonProjectService(WorkspaceServiceMixin):
                 if enabled:
                     clear_disabled(self.storage_dir, chosen)
                     record_enabled(self.storage_dir, chosen)
+                    outcome["usage"] = addon_usage(chosen)
                 else:
                     mark_disabled(self.storage_dir, chosen)
             _, revision = build_index(root)
@@ -381,14 +414,7 @@ class AddonProjectService(WorkspaceServiceMixin):
         if isinstance(value, list):
             return [AddonProjectService._scrub(item, root) for item in value]
         if isinstance(value, dict):
-            return {
-                key: (
-                    "<local traceback omitted>"
-                    if key == "traceback"
-                    else AddonProjectService._scrub(item, root)
-                )
-                for key, item in value.items()
-            }
+            return {key: AddonProjectService._scrub(item, root) for key, item in value.items()}
         return value
 
     def dispatch(self, method: str, params: dict) -> dict:
@@ -417,7 +443,11 @@ class AddonProjectService(WorkspaceServiceMixin):
             elif method == RPC_STAGE_PATCH:
                 result = self.stage_patch(project_id, params)
             elif method == RPC_COMMIT_PATCH:
-                result = self.commit_patch(project_id, str(params.get("proposal_id", "")))
+                result = self.commit_patch(
+                    project_id,
+                    str(params.get("proposal_id", "")),
+                    verify=bool(params.get("verify", False)),
+                )
             elif method == RPC_RUN_CHECKS:
                 result = self.run_checks(
                     project_id,
@@ -435,6 +465,10 @@ class AddonProjectService(WorkspaceServiceMixin):
                 )
             elif method == RPC_HISTORY:
                 result = self.history(project_id, params.get("limit", 20))
+            elif method == RPC_RUN_TESTS:
+                result = self.run_tests(project_id, entrypoint=params.get("entrypoint"))
+            elif method == RPC_SET_ENTRYPOINT:
+                result = self.set_entrypoint(project_id, str(params.get("entrypoint", "")))
             else:  # pragma: no cover - guarded by RPC_METHODS
                 raise AddonProjectError("method_not_found", "Unknown add-on project method")
             return self._scrub(result, root)

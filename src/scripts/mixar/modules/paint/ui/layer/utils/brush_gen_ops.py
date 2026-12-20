@@ -14,10 +14,12 @@ import bpy
 from bpy.types import Operator
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 
 logger = get_logger(__name__)
 
 from ...utils import get_mixar_ui
+from ...ui_state import NO_BRUSH_MODEL
 from ...vcol.brush_utils import activate_local_brush
 from .brush_texture_ops import get_or_create_local_brush
 
@@ -99,6 +101,15 @@ def _apply_image_as_mask(image):
         return False
 
 
+def _apply_result_to_brush(_job, image_names):
+    """on_imported hook: set the first delivered image as the brush mask."""
+    image = bpy.data.images.get((image_names or "").split(", ")[0])
+    if image is None or not _apply_image_as_mask(image):
+        logger.warning("[BrushGen] could not apply '%s' to the brush", image_names)
+        return
+    _redraw_ui()
+
+
 def _redraw_ui(_context=None):
     """Force UI redraw for all relevant areas."""
     try:
@@ -141,14 +152,14 @@ def _sync_brush_gen_ui(queue):
             return
         latest = max(jobs, key=lambda job: job.created_at)
         if latest.state == JobState.SUCCESS:
-            mixar_ui.brush_gen_status = "Brush texture ready"
+            mixar_ui.brush_gen_status = n_("Brush texture ready")
         elif latest.state == JobState.FAILED:
             mixar_ui.brush_gen_status = (
                 latest.user_message or sanitize_message(latest.error)
-                or "Brush generation failed"
+                or n_("Brush generation failed")
             )
         elif latest.state == JobState.CANCELLED:
-            mixar_ui.brush_gen_status = "Cancelled"
+            mixar_ui.brush_gen_status = n_("Cancelled")
     except Exception as exc:  # never let status reporting break the listener
         logger.debug("[BrushGen] status sync failed: %s", exc)
 
@@ -221,6 +232,12 @@ class MGenerateBrushTexture(Operator):
         description="Called from chat/agent context",
         default=False,
     )
+    apply_to_brush: bpy.props.BoolProperty(
+        name="Apply to Brush",
+        description="Set the generated texture as the active brush's mask when it arrives",
+        default=False,
+        options={'SKIP_SAVE'},
+    )
 
     @classmethod
     def poll(cls, context):
@@ -257,6 +274,10 @@ class MGenerateBrushTexture(Operator):
             set_agent_gen_reason(context, "No prompt provided for the brush texture")
             self.report({'WARNING'}, "Please enter a prompt for the brush texture")
             return {'CANCELLED'}
+        if not model_name or model_name == NO_BRUSH_MODEL:
+            set_agent_gen_reason(context, "No brush generation model is available")
+            self.report({'ERROR'}, "No brush generation model is available")
+            return {'CANCELLED'}
 
         import base64 as _b64
         from mixar.modules.common.job_queue import enqueue_generation
@@ -274,10 +295,11 @@ class MGenerateBrushTexture(Operator):
             payload=payload,
             label=f"Brush: {prompt[:40]}",
             display_label=prompt[:40],
-            fail_message="Brush generation failed",
+            fail_message=n_("Brush generation failed"),
             name_prefix="brush_gen",
             prompt_text=prompt,
             listener=_get_brush_gen_listener(),
+            on_imported=_apply_result_to_brush if self.apply_to_brush else None,
         )
 
         if not job:
@@ -287,7 +309,7 @@ class MGenerateBrushTexture(Operator):
 
         mixar_ui.brush_gen_in_progress = True
         mixar_ui.brush_gen_progress = 0.1
-        mixar_ui.brush_gen_status = "Requesting texture from AI..."
+        mixar_ui.brush_gen_status = n_("Requesting texture from AI...")
         _redraw_ui(context)
 
         self.report({'INFO'}, "Brush texture generation started...")
@@ -360,7 +382,7 @@ class MApplyBrushSelectedImage(Operator):
         image = images[0]
         if _apply_image_as_mask(image):
             _redraw_ui(context)
-            self.report({'INFO'}, f"Applied '{image.name}' as brush mask texture")
+            self.report({'INFO'}, rpt_("Applied '{name}' as brush mask texture").format(name=image.name))
             return {'FINISHED'}
 
         self.report({'ERROR'}, "Failed to apply image as brush mask")

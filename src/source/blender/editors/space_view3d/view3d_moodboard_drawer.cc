@@ -15,11 +15,11 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_listbase.h"
-#include "BLI_math_base.h"
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_time.h"
+#include "BLI_listbase.hh"
+#include "BLI_math_base_c.hh"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_time.hh"
 
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
@@ -42,6 +42,7 @@
 
 #include "view3d_moodboard_drawer.hh"
 #include "mixie_moodboard_canvas.hh"
+#include "mixie_moodboard_template_strip.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -198,6 +199,8 @@ static void drawer_region_cursor(wmWindow *win, ScrArea *area, ARegion *region)
   const bool resize = event &&
                       view3d_moodboard_drawer_resize_contains_xy(area, region, event->xy);
   WM_cursor_set(win, resize ? WM_CURSOR_X_MOVE : WM_CURSOR_DEFAULT);
+  /* Movie cards in the drawer dim and show their controls while hovered. */
+  ed::mixie::moodboard_video_card_hover_update(win, area, region);
 }
 
 /** \} */
@@ -345,6 +348,8 @@ void view3d_moodboard_drawer_region_init(wmWindowManager *wm, ARegion *region)
   WM_event_add_keymap_handler_poll(&region->runtime->handlers,
                                    view2d_keymap,
                                    view3d_moodboard_drawer_canvas_handler_poll);
+  /* Shared template strip scroll, ahead of the canvas zoom/pan above. */
+  ed::mixie::moodboard_template_strip_handlers_add(wm, region);
 
   ListBaseT<wmDropBox> *dropboxes = WM_dropboxmap_find("Mixie", SPACE_MIXIE, RGN_TYPE_WINDOW);
   if (dropboxes != nullptr) {

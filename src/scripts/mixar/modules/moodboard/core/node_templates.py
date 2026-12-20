@@ -3,6 +3,7 @@
 
 """Editable node starters; the catalog continues to own models and settings."""
 
+from mixar.modules.common.i18n import rpt_
 from ..constants import NODE_TEMPLATES
 from .capabilities import capability_available
 from .media_utils import is_still_item
@@ -61,7 +62,8 @@ def media_under_drop(scene, template_id, point):
             continue
         if not _media_contains(item, point):
             continue
-        if template_id in {'IMAGE_GEN', 'MODEL_3D', 'WORLD_LABS'} and not is_still_item(item):
+        stills_only = {'IMAGE_GEN', 'MODEL_3D', 'WORLD_LABS', 'IMAGE_UPSCALE'}
+        if template_id in stills_only and not is_still_item(item):
             continue
         if template_id == 'VIDEO_UPSCALE' and is_still_item(item):
             continue
@@ -82,7 +84,7 @@ def create_template(scene, template_id, center, *, exact_position=False, source_
     its frame (which carries a position and size like a card).
     """
     if not template_available(template_id):
-        raise ValueError("This template needs an available generation model. Check your connection.")
+        raise ValueError(rpt_("This template needs an available generation model. Check your connection."))
     if is_workflow(template_id):
         from .character_sheet_workflow import build_character_sheet_workflow, resolve_sheet_sources
 

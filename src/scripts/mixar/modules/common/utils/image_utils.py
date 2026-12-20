@@ -19,9 +19,11 @@ import bpy
 import base64
 import os
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from mixar.config.logging_config import get_logger
+from .png_encode import PNG_SIGNATURE, encode_rgba_png, float_pixels_to_rgba
 
 logger = get_logger(__name__)
 
@@ -32,7 +34,7 @@ IMAGE_SPACING = 50.0  # Gap between images
 
 
 def _png_signature() -> bytes:
-    return b'\x89PNG\r\n\x1a\n'
+    return PNG_SIGNATURE
 
 
 def image_to_rgba_array(image: bpy.types.Image):
@@ -50,21 +52,26 @@ def image_to_rgba_array(image: bpy.types.Image):
     single memcpy-style bulk read, and the conversion below matches the old
     ``int()`` truncation semantics exactly.
     """
+    width, height = image.size
+    return float_pixels_to_rgba(read_image_pixels(image), width, height)
+
+
+def read_image_pixels(image: bpy.types.Image):
+    """The image's float RGBA pixels as one flat numpy buffer (main thread).
+
+    One ``foreach_get`` bulk read; everything after it (convert, encode) is
+    ``bpy``-free and may run on a worker thread (``png_encode``).
+    """
     import numpy as np
 
     width, height = image.size
     flat = np.empty(width * height * 4, dtype=np.float32)
     image.pixels.foreach_get(flat)
-    rgba = np.clip(flat * 255.0, 0.0, 255.0).astype(np.uint8)
-    return rgba.reshape(height, width, 4)[::-1]
+    return flat
 
 
-def image_to_png_bytes(image: bpy.types.Image) -> bytes:
-    """Convert a Blender Image to PNG bytes."""
-    import struct
-    import zlib
-
-    # Ensure image has pixels loaded
+def ensure_pixels_loaded(image: bpy.types.Image) -> bool:
+    """Whether the image has pixel data, loading it first when it can."""
     if image.pixels is None or len(image.pixels) == 0:
         # Try to force pixel data to load (packed images may not be decoded yet).
         # Skip reload for generated images — they have no file source, and
@@ -74,8 +81,12 @@ def image_to_png_bytes(image: bpy.types.Image) -> bytes:
                 image.reload()
             except Exception:
                 pass
+    return image.pixels is not None and len(image.pixels) > 0
 
-    if image.pixels is None or len(image.pixels) == 0:
+
+def image_to_png_bytes(image: bpy.types.Image) -> bytes:
+    """Convert a Blender Image to PNG bytes."""
+    if not ensure_pixels_loaded(image):
         # Fall back to packed file data if available
         if image.packed_file and image.packed_file.data:
             packed_data = bytes(image.packed_file.data)
@@ -83,44 +94,60 @@ def image_to_png_bytes(image: bpy.types.Image) -> bytes:
                 return packed_data
         raise ValueError(f"Image '{image.name}' has no pixel data")
 
-    # Get image dimensions
-    width, height = image.size
-
-    import numpy as np
-
-    # Already top-down; PNG needs top-to-bottom scanlines.
-    rgba = image_to_rgba_array(image).reshape(height, width * 4)
-
-    def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
-        chunk = chunk_type + data
-        crc = zlib.crc32(chunk) & 0xffffffff
-        return struct.pack('>I', len(data)) + chunk + struct.pack('>I', crc)
-
-    # PNG signature
-    png_signature = b'\x89PNG\r\n\x1a\n'
-
-    # IHDR chunk
-    ihdr_data = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
-    ihdr_chunk = png_chunk(b'IHDR', ihdr_data)
-
-    # IDAT chunk - raw scanlines, filter byte 0 (None) per row.
-    raw = np.zeros((height, 1 + width * 4), dtype=np.uint8)
-    raw[:, 1:] = rgba
-
-    # Level 6 instead of 9: the payload is a network upload, and level 9
-    # costs several times the CPU for a few percent smaller output.
-    compressed = zlib.compress(raw.tobytes(), 6)
-    idat_chunk = png_chunk(b'IDAT', compressed)
-
-    # IEND chunk
-    iend_chunk = png_chunk(b'IEND', b'')
-
-    return png_signature + ihdr_chunk + idat_chunk + iend_chunk
+    return encode_rgba_png(image_to_rgba_array(image))
 
 
 # Upload compression constants
 UPLOAD_MAX_DIMENSION = 2048
 UPLOAD_JPEG_QUALITY = 85
+
+
+@contextmanager
+def upload_export_scene(file_format: str = 'JPEG', quality: int = UPLOAD_JPEG_QUALITY):
+    """A throwaway scene whose render settings write an image AS IT IS.
+
+    ``Image.save_render`` ignores ``Image.file_format`` and encodes with the
+    SCENE's output settings — format, colour mode AND colour management. On
+    the user's scene that is PNG / RGBA through the AgX view transform, so
+    every reference the desktop uploaded was a tone-mapped PNG: white
+    (255,255,255) came out (197,197,197), red (255,0,0) as (219,57,33), and
+    the backend sniffed the "JPEG" and renamed it ``.png`` (prod Seedance
+    references, 2026-10-17 — the vendor never saw the user's colours).
+    Standard view, no look, and the requested format is the pass-through
+    every generation vendor expects. Removed on exit, even on error.
+    """
+    scene = bpy.data.scenes.new("_mixar_upload_export")
+    try:
+        settings = scene.render.image_settings
+        settings.file_format = file_format
+        settings.color_mode = 'RGB' if file_format == 'JPEG' else 'RGBA'
+        if file_format == 'JPEG':
+            settings.quality = quality
+        scene.display_settings.display_device = 'sRGB'
+        scene.view_settings.view_transform = 'Standard'
+        scene.view_settings.look = 'None'
+        scene.view_settings.exposure = 0.0
+        scene.view_settings.gamma = 1.0
+        scene.view_settings.use_curve_mapping = False
+        yield scene
+    finally:
+        bpy.data.scenes.remove(scene)
+
+
+def _has_transparency(image: bpy.types.Image) -> bool:
+    """True when any pixel is not fully opaque (a cut-out, a logo on alpha).
+
+    Only images that carry an alpha channel are scanned; an RGB source cannot
+    be transparent and the scan is a full-buffer read.
+    """
+    if image.channels < 4 or image.depth < 32:
+        return False
+    import numpy as np
+
+    width, height = image.size
+    flat = np.empty(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(flat)
+    return bool((flat[3::4] < 0.999).any())
 
 
 def compress_image_for_upload(
@@ -131,7 +158,10 @@ def compress_image_for_upload(
     """Compress a Blender Image for API upload.
 
     Resizes to max_dimension on the longest side (maintaining aspect ratio)
-    and converts to JPEG. Returns compressed JPEG bytes.
+    and converts to JPEG at *quality*, with the pixels' own colours — never
+    the scene's view transform (see :func:`upload_export_scene`). An image
+    with real transparency is written as RGBA PNG instead, since JPEG would
+    flatten it onto black.
     """
     width, height = image.size
     if width == 0 or height == 0:
@@ -181,18 +211,20 @@ def compress_image_for_upload(
                 image.name, width, height, new_width, new_height,
             )
 
-        fd, temp_path = tempfile.mkstemp(suffix=".jpg", prefix="_mixar_upload_")
+        file_format = 'PNG' if _has_transparency(tmp_image) else 'JPEG'
+        suffix = ".png" if file_format == 'PNG' else ".jpg"
+        fd, temp_path = tempfile.mkstemp(suffix=suffix, prefix="_mixar_upload_")
         os.close(fd)
-        tmp_image.file_format = 'JPEG'
-        tmp_image.save_render(temp_path)
+        with upload_export_scene(file_format, quality) as export_scene:
+            tmp_image.save_render(temp_path, scene=export_scene)
 
         with open(temp_path, 'rb') as f:
             compressed_bytes = f.read()
 
         logger.info(
-            "[ImageUtils] Compressed %s (source=%s): %sx%s -> %sKB",
+            "[ImageUtils] Compressed %s (source=%s): %sx%s -> %sKB %s",
             image.name, image.source, new_width, new_height,
-            len(compressed_bytes) // 1024,
+            len(compressed_bytes) // 1024, file_format,
         )
 
         return compressed_bytes

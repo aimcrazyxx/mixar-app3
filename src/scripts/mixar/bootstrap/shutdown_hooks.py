@@ -42,6 +42,13 @@ def _run_all_cleanups(reason: str = "atexit") -> None:
     """Invoke every known cleanup_/stop_ entry point in dependency order."""
     # 1. Stop producers first (operator-facing cleanup), then drain consumers.
     try:
+        from mixar.modules.mcp_bridge.core import lease as mcp_lease, runtime as mcp_runtime
+        _safe("stop_mcp_relay", mcp_runtime.unregister, shutdown=(reason == "atexit"))
+        _safe("stop_mcp_leases", mcp_lease.unregister, shutdown=(reason == "atexit"))
+    except ImportError:
+        pass
+
+    try:
         from mixar.modules.space_mixie_chat.core.voice import shutdown
         _safe("stop_dictation", shutdown, app_exit=(reason == "atexit"))
     except ImportError:
@@ -120,6 +127,14 @@ def _run_all_cleanups(reason: str = "atexit") -> None:
     try:
         from mixar.bootstrap.sandbox_supervisor import kill_all
         _safe("kill_sandbox_children", kill_all)
+    except ImportError:
+        pass
+
+    # 4b. Kill the background render/export workers (common/render_worker) and
+    #     drop this session's snapshots: a worker holds a copy of the document.
+    try:
+        from mixar.modules.common.render_worker.supervisor import shutdown_all as stop_render_workers
+        _safe("kill_render_workers", stop_render_workers, remove_files=True)
     except ImportError:
         pass
 

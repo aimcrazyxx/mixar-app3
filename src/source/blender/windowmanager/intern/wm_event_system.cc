@@ -31,12 +31,12 @@
 #include "GHOST_ISystem.hh"
 
 #include "BLI_enum_flags.hh"
-#include "BLI_ghash.h"
-#include "BLI_listbase.h"
-#include "BLI_math_vector.h"
-#include "BLI_string.h"
-#include "BLI_string_utf8.h"
-#include "BLI_timer.h"
+#include "BLI_ghash.hh"
+#include "BLI_listbase.hh"
+#include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
+#include "BLI_string_utf8.hh"
+#include "BLI_timer.hh"
 
 #include "BKE_context.hh"
 #include "BKE_customdata.hh"
@@ -72,14 +72,18 @@
 #include "PRF_profile.hh"
 
 #include "RNA_access.hh"
+#include "RNA_enum_types.hh"
 
 #include "UI_interface.hh"
 #include "UI_interface_layout.hh"
+#include "UI_mixar.hh"
 #include "UI_view2d.hh"
 
 #include "WM_api.hh"
+#include "WM_mixar.hh"
 #include "WM_keymap.hh"
 #include "WM_message.hh"
+#include "WM_stall_monitor.hh"
 #include "WM_toolsystem.hh"
 #include "WM_types.hh"
 
@@ -199,12 +203,22 @@ wmEvent *WM_event_add(wmWindow *win, const wmEvent *event_to_add)
   return wm_event_add_intern(win, event_to_add);
 }
 
+int Mixar_ui_control_modal_count(wmWindow *win)
+{
+  return BLI_listbase_count(&win->runtime->modalhandlers);
+}
+
 wmEvent *WM_event_add_simulate(wmWindow *win, const wmEvent *event_to_add)
 {
   if ((G.f & G_FLAG_EVENT_SIMULATE) == 0) {
     BLI_assert_unreachable();
     return nullptr;
   }
+  return Mixar_event_add_synthetic(win, event_to_add);
+}
+
+wmEvent *Mixar_event_add_synthetic(wmWindow *win, const wmEvent *event_to_add)
+{
   wmEvent *event = WM_event_add(win, event_to_add);
 
   /* Logic for setting previous value is documented on the #wmEvent struct,
@@ -254,6 +268,7 @@ static void wm_event_custom_clear(wmEvent *event)
 
 void wm_event_free(wmEvent *event)
 {
+  Mixar_ui_control_event_forget(event);
 #ifndef NDEBUG
   /* Don't use assert here because it's fairly harmless in most cases,
    * more an issue of correctness, something we should avoid in general. */
@@ -275,6 +290,8 @@ void wm_event_free(wmEvent *event)
 /** A version of #wm_event_free that holds the last handled event. */
 static void wm_event_free_last_handled(wmWindow *win, wmEvent *event)
 {
+  /* This event has left the queue even though Blender retains its allocation. */
+  Mixar_ui_control_event_forget(event);
   /* Don't rely on this pointer being valid,
    * callers should behave as if the memory has been freed.
    * As this function should be interchangeable with #wm_event_free. */
@@ -374,7 +391,7 @@ static void wm_event_add_notifier_intern(wmWindowManager *wm,
   BLI_assert(!wm_notifier_is_clear(&note_test));
 
   wm->runtime->notifier_queue_set.lookup_key_or_add_cb(&note_test, [&]() {
-    wmNotifier *note = MEM_new<wmNotifier>(__func__);
+    wmNotifier *note = MEM_new<wmNotifier>("wm_event_add_notifier_intern");
     *note = note_test;
     BLI_addtail(&wm->runtime->notifier_queue, note);
     return note;
@@ -405,7 +422,7 @@ void WM_event_add_notifier(const bContext *C, uint type, void *reference)
 void WM_main_add_notifier(uint type, void *reference)
 {
   Main *bmain = G_MAIN;
-  wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  wmWindowManager *wm = bmain->wm.first();
 
   WM_event_add_notifier_ex(wm, nullptr, type, reference);
 }
@@ -413,7 +430,7 @@ void WM_main_add_notifier(uint type, void *reference)
 void WM_main_remove_notifier_reference(const void *reference)
 {
   Main *bmain = G_MAIN;
-  wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  wmWindowManager *wm = bmain->wm.first();
 
   if (wm) {
     for (wmNotifier &note : wm->runtime->notifier_queue.items_mutable()) {
@@ -459,7 +476,7 @@ void WM_main_remap_editor_id_reference(const bke::id::IDRemapper &mappings)
 
   mappings.iter([](ID *old_id, ID *new_id) { ed::asset::list::storage_id_remap(old_id, new_id); });
 
-  if (wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first)) {
+  if (wmWindowManager *wm = bmain->wm.first()) {
     if (wmMsgBus *mbus = wm->runtime->message_bus) {
       mappings.iter([&](ID *old_id, ID *new_id) {
         if (new_id != nullptr) {
@@ -521,6 +538,7 @@ void wm_event_do_depsgraph(bContext *C, bool is_after_open_file)
         DEG_tag_on_visible_update(bmain, depsgraph);
       }
       DEG_make_active(depsgraph);
+      Mixar_StallScope stall_scope("depsgraph", sequencer_scene->id.name + 2);
       BKE_scene_graph_update_tagged(depsgraph, bmain);
     }
 
@@ -538,7 +556,10 @@ void wm_event_do_depsgraph(bContext *C, bool is_after_open_file)
       DEG_graph_tag_on_visible_update(depsgraph, true);
     }
     DEG_make_active(depsgraph);
-    BKE_scene_graph_update_tagged(depsgraph, bmain);
+    {
+      Mixar_StallScope stall_scope("depsgraph", scene->id.name + 2);
+      BKE_scene_graph_update_tagged(depsgraph, bmain);
+    }
   }
 
   wm_surfaces_do_depsgraph(C);
@@ -555,6 +576,8 @@ void wm_event_do_refresh_wm_and_depsgraph(bContext *C)
     for (ScrArea &area : screen->areabase) {
       if (area.do_refresh) {
         CTX_wm_area_set(C, &area);
+        const SpaceType *stall_st = BKE_spacetype_from_id(area.spacetype);
+        Mixar_StallScope stall_scope("area_refresh", stall_st ? stall_st->name : "?");
         ED_area_do_refresh(C, &area);
       }
     }
@@ -568,14 +591,14 @@ void wm_event_do_refresh_wm_and_depsgraph(bContext *C)
 static void wm_event_timers_execute(bContext *C)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
-  if (UNLIKELY(wm == nullptr)) {
+  if (wm == nullptr) [[unlikely]] {
     return;
   }
 
   /* Set the first window as context, so that there is some minimal context. This avoids crashes
    * when calling code that assumes that there is always a window in the context (which many
    * operators do). */
-  CTX_wm_window_set(C, static_cast<wmWindow *>(wm->windows.first));
+  CTX_wm_window_set(C, wm->windows.first());
   BLI_timer_execute();
   CTX_wm_window_set(C, nullptr);
 }
@@ -621,10 +644,7 @@ void wm_event_do_notifiers(bContext *C)
     CTX_wm_window_set(C, &win);
 
     BLI_assert(wm->runtime->notifier_current == nullptr);
-    for (const wmNotifier *
-             note = static_cast<const wmNotifier *>(wm->runtime->notifier_queue.first),
-            *note_next = nullptr;
-         note;
+    for (const wmNotifier *note = wm->runtime->notifier_queue.first(), *note_next = nullptr; note;
          note = note_next)
     {
       if (wm_notifier_is_clear(note)) {
@@ -640,7 +660,7 @@ void wm_event_do_notifiers(bContext *C)
           wm->file_saved = 1;
           WM_window_title_refresh(wm, &win);
         }
-        else if (note->data == ND_DATACHANGED) {
+        else if (ELEM(note->data, ND_DATACHANGED, ND_PROJECT_CHANGED)) {
           WM_window_title_refresh(wm, &win);
         }
         else if (note->data == ND_UNDO) {
@@ -721,9 +741,12 @@ void wm_event_do_notifiers(bContext *C)
 
     if (clear_info_stats) {
       /* Only do once since adding notifiers is slow when there are many. */
-      ViewLayer *view_layer = CTX_data_view_layer(C);
-      ED_info_stats_clear(wm, view_layer);
-      wm_event_add_notifier_intern(wm, CTX_wm_window(C), NC_SPACE | ND_SPACE_INFO, nullptr);
+      /* Workspace/layout notifiers above can change the context. Resolve statistics from
+       * this window, not the callback context, and tolerate a missing scene/view layer. */
+      if (ViewLayer *view_layer = WM_window_get_active_view_layer(&win)) {
+        ED_info_stats_clear(wm, view_layer);
+        wm_event_add_notifier_intern(wm, &win, NC_SPACE | ND_SPACE_INFO, nullptr);
+      }
     }
 
     if (do_anim) {
@@ -797,7 +820,7 @@ void wm_event_do_notifiers(bContext *C)
           if ((note->category == NC_SPACE) && note->reference) {
             /* Filter out notifiers sent to other spaces. RNA sets the reference to the owning ID
              * though, the screen, so let notifiers through that reference the entire screen. */
-            if (!ELEM(note->reference, area->spacedata.first, screen, scene)) {
+            if (!ELEM(note->reference, area->spacedata.first_, screen, scene)) {
               continue;
             }
           }
@@ -829,6 +852,7 @@ void wm_event_do_notifiers(bContext *C)
   {
     for (wmWindow &win : wm->windows) {
       CTX_wm_window_set(C, &win);
+      Mixar_StallScope stall_scope("msgbus", "WM_msgbus_handle");
       WM_msgbus_handle(wm->runtime->message_bus, C);
     }
     CTX_wm_window_set(C, nullptr);
@@ -939,7 +963,16 @@ static eHandlerActionFlag wm_handler_ui_call(bContext *C,
     CTX_wm_region_popup_set(C, handler->context.region_popup);
   }
 
-  int retval = handler->handle_fn(C, event, handler->user_data);
+  int retval;
+  {
+    const ARegion *stall_region = CTX_wm_region(C);
+    const char *stall_name = "?";
+    if (stall_region) {
+      RNA_enum_identifier(rna_enum_region_type_items, stall_region->regiontype, &stall_name);
+    }
+    Mixar_StallScope stall_scope("ui", stall_name);
+    retval = handler->handle_fn(C, event, handler->user_data);
+  }
 
   /* Putting back screen context. */
   if ((retval != WM_UI_HANDLER_BREAK) || always_pass) {
@@ -1010,7 +1043,7 @@ void WM_report_banner_show(wmWindowManager *wm, wmWindow *win)
   if (win == nullptr) {
     win = wm->runtime->winactive;
     if (win == nullptr) {
-      win = static_cast<wmWindow *>(wm->windows.first);
+      win = wm->windows.first();
     }
   }
 
@@ -1028,7 +1061,7 @@ void WM_report_banner_show(wmWindowManager *wm, wmWindow *win)
 
 void WM_report_banners_cancel(Main *bmain)
 {
-  wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  wmWindowManager *wm = bmain->wm.first();
   BKE_reports_clear(&wm->runtime->reports);
   WM_event_timer_remove(wm, nullptr, wm->runtime->reports.reporttimer);
 }
@@ -1049,7 +1082,7 @@ void WM_reports_from_reports_move(wmWindowManager *wm, ReportList *reports)
   }
 
   if (!wm) {
-    wm = static_cast<wmWindowManager *>(G_MAIN->wm.first);
+    wm = G_MAIN->wm.first();
   }
 
   /* Add reports to the global list, otherwise they are not seen. */
@@ -1106,8 +1139,8 @@ static intptr_t wm_operator_undo_active_id(const wmWindowManager *wm)
 
 static intptr_t wm_operator_register_active_id(const wmWindowManager *wm)
 {
-  if (wm->runtime->operators.last) {
-    return intptr_t(wm->runtime->operators.last);
+  if (wm->runtime->operators.last()) {
+    return intptr_t(wm->runtime->operators.last());
   }
   return -1;
 }
@@ -1144,12 +1177,12 @@ bool WM_operator_poll_or_report_error(bContext *C, wmOperatorType *ot, ReportLis
   }
   bool msg_free = false;
   const char *msg = CTX_wm_operator_poll_msg_get(C, &msg_free);
-  CTX_wm_operator_poll_msg_clear(C);
   BKE_reportf(reports,
               RPT_ERROR,
               RPT_("Invalid context: \"%s\", %s"),
               CTX_RPT_(ot->translation_context, ot->name),
               msg ? RPT_(msg) : RPT_("poll failed"));
+  CTX_wm_operator_poll_msg_clear(C);
   if (msg_free) {
     MEM_delete(msg);
   }
@@ -1164,7 +1197,7 @@ bool WM_operator_poll_context(bContext *C, wmOperatorType *ot, wm::OpCallContext
 
 bool WM_operator_ui_poll(wmOperatorType *ot, PointerRNA *ptr)
 {
-  if (ot->macro.first != nullptr) {
+  if (ot->macro.first() != nullptr) {
     /* For macros, check all have exec() we can call. */
     for (wmOperatorTypeMacro &otmacro : ot->macro) {
       wmOperatorType *otm = WM_operatortype_find(otmacro.idname, false);
@@ -1215,14 +1248,14 @@ static void wm_operator_reports(bContext *C,
                                 const bool caller_owns_reports)
 {
   if (G.background == 0 && caller_owns_reports == false) { /* Popup. */
-    if (op->reports->list.first) {
+    if (op->reports->list.first()) {
       /* FIXME: temp setting window, see other call to #popup_menu_reports for why. */
       wmWindow *win_prev = CTX_wm_window(C);
       ScrArea *area_prev = CTX_wm_area(C);
       ARegion *region_prev = CTX_wm_region(C);
 
       if (win_prev == nullptr) {
-        CTX_wm_window_set(C, static_cast<wmWindow *>(CTX_wm_manager(C)->windows.first));
+        CTX_wm_window_set(C, CTX_wm_manager(C)->windows.first());
       }
 
       ui::popup_menu_reports(C, op->reports);
@@ -1307,12 +1340,14 @@ static void wm_operator_finished(bContext *C,
    * this will happen for python operators that call C operators. */
   if (wm->op_undo_depth == 0) {
     if (op->type->flag & OPTYPE_UNDO) {
+      Mixar_StallScope stall_scope("undo_push", op->type->idname);
       ED_undo_push_op(C, op);
       if (repeat == 0) {
         hud_status = CLEAR;
       }
     }
     else if (op->type->flag & OPTYPE_UNDO_GROUPED) {
+      Mixar_StallScope stall_scope("undo_push", op->type->idname);
       ED_undo_grouped_push_op(C, op);
       if (repeat == 0) {
         hud_status = CLEAR;
@@ -1320,7 +1355,7 @@ static void wm_operator_finished(bContext *C,
     }
     else if (has_undo_step) {
       /* An undo step was added but the operator wasn't registered (and won't register itself),
-       * therefor a redo panel wouldn't redo this action but the previous registered action,
+       * therefore a redo panel wouldn't redo this action but the previous registered action,
        * causing the "redo" to remove/loose this operator. See: #101743.
        * Register check is needed so nested operator calls don't clear the HUD. See: #103587. */
       if (!(has_register || do_register)) {
@@ -1399,7 +1434,10 @@ static wmOperatorStatus wm_operator_exec(bContext *C,
       wm->op_undo_depth++;
     }
 
-    retval = op->type->exec(C, op);
+    {
+      Mixar_StallScope stall_scope("op", op->type->idname);
+      retval = op->type->exec(C, op);
+    }
     OPERATOR_RETVAL_CHECK(retval);
 
     if (op->type->flag & OPTYPE_UNDO && CTX_wm_manager(C) == wm) {
@@ -1442,7 +1480,10 @@ static wmOperatorStatus wm_operator_exec_notest(bContext *C, wmOperator *op)
     return retval;
   }
 
-  retval = op->type->exec(C, op);
+  {
+    Mixar_StallScope stall_scope("op", op->type->idname);
+    retval = op->type->exec(C, op);
+  }
   OPERATOR_RETVAL_CHECK(retval);
 
   return retval;
@@ -1504,7 +1545,7 @@ bool WM_operator_is_repeat(const bContext *C, const wmOperator *op)
   wmOperator *op_prev;
   if (op->prev == nullptr && op->next == nullptr) {
     wmWindowManager *wm = CTX_wm_manager(C);
-    op_prev = static_cast<wmOperator *>(wm->runtime->operators.last);
+    op_prev = wm->runtime->operators.last();
   }
   else {
     op_prev = op->prev;
@@ -1545,7 +1586,7 @@ static wmOperator *wm_operator_create(wmWindowManager *wm,
   }
 
   /* Recursive filling of operator macro list. */
-  if (ot->macro.first) {
+  if (ot->macro.first()) {
     static wmOperator *motherop = nullptr;
     int root = 0;
 
@@ -1557,7 +1598,7 @@ static wmOperator *wm_operator_create(wmWindowManager *wm,
 
     /* If properties exist, it will contain everything needed. */
     if (properties) {
-      wmOperatorTypeMacro *otmacro = static_cast<wmOperatorTypeMacro *>(ot->macro.first);
+      wmOperatorTypeMacro *otmacro = ot->macro.first();
 
       RNA_STRUCT_BEGIN (properties, prop) {
 
@@ -1610,7 +1651,7 @@ static void wm_region_tag_draw_on_gizmo_delay_refresh_for_tweak(wmWindow *win)
 
   bScreen *screen = WM_window_get_active_screen(win);
   /* Unlikely but not impossible as this runs after events have been handled. */
-  if (UNLIKELY(screen == nullptr)) {
+  if (screen == nullptr) [[unlikely]] {
     return;
   }
   ED_screen_areas_iter (win, screen, area) {
@@ -1702,7 +1743,10 @@ static wmOperatorStatus wm_operator_invoke(bContext *C,
         wm->op_undo_depth++;
       }
 
-      retval = op->type->invoke(C, op, &event_temp);
+      {
+        Mixar_StallScope stall_scope("op", op->type->idname);
+        retval = op->type->invoke(C, op, &event_temp);
+      }
       OPERATOR_RETVAL_CHECK(retval);
 
       if (op->type->flag & OPTYPE_UNDO && CTX_wm_manager(C) == wm) {
@@ -1714,7 +1758,10 @@ static wmOperatorStatus wm_operator_invoke(bContext *C,
         wm->op_undo_depth++;
       }
 
-      retval = op->type->exec(C, op);
+      {
+        Mixar_StallScope stall_scope("op", op->type->idname);
+        retval = op->type->exec(C, op);
+      }
       OPERATOR_RETVAL_CHECK(retval);
 
       if (op->type->flag & OPTYPE_UNDO && CTX_wm_manager(C) == wm) {
@@ -1947,15 +1994,26 @@ static wmOperatorStatus wm_operator_call_internal(bContext *C,
   return wmOperatorStatus(0);
 }
 
+wmOperatorStatus WM_operator_type_call_ptr_with_reports(bContext *C,
+                                                        wmOperatorType *ot,
+                                                        wm::OpCallContext context,
+                                                        PointerRNA *properties,
+                                                        ReportList *reports,
+                                                        const wmEvent *event)
+{
+  BLI_assert(ot == WM_operatortype_find(ot->idname, true));
+  return wm_operator_call_internal(C, ot, properties, reports, context, false, event);
+}
+
 wmOperatorStatus WM_operator_name_call_ptr(bContext *C,
                                            wmOperatorType *ot,
                                            wm::OpCallContext context,
                                            PointerRNA *properties,
                                            const wmEvent *event)
 {
-  BLI_assert(ot == WM_operatortype_find(ot->idname, true));
-  return wm_operator_call_internal(C, ot, properties, nullptr, context, false, event);
+  return WM_operator_type_call_ptr_with_reports(C, ot, context, properties, nullptr, event);
 }
+
 wmOperatorStatus WM_operator_name_call(bContext *C,
                                        const char *opstring,
                                        wm::OpCallContext context,
@@ -1964,7 +2022,7 @@ wmOperatorStatus WM_operator_name_call(bContext *C,
 {
   wmOperatorType *ot = WM_operatortype_find(opstring, false);
   if (ot) {
-    return WM_operator_name_call_ptr(C, ot, context, properties, event);
+    return WM_operator_type_call_ptr_with_reports(C, ot, context, properties, nullptr, event);
   }
 
   return wmOperatorStatus(0);
@@ -1988,8 +2046,8 @@ wmOperatorStatus WM_operator_name_call_with_properties(bContext *C,
 {
   wmOperatorType *ot = WM_operatortype_find(opstring, false);
   PointerRNA props_ptr = RNA_pointer_create_discrete(
-      &static_cast<wmWindowManager *>(G_MAIN->wm.first)->id, ot->srna, properties);
-  return WM_operator_name_call_ptr(C, ot, context, &props_ptr, event);
+      &G_MAIN->wm.first()->id, ot->srna, properties);
+  return WM_operator_type_call_ptr_with_reports(C, ot, context, &props_ptr, nullptr, event);
 }
 
 void WM_menu_name_call(bContext *C, const char *menu_name, wm::OpCallContext context)
@@ -2045,7 +2103,7 @@ static void ui_handler_wait_for_input_remove(bContext *C, void *userdata)
 {
   OperatorWaitForInput *opwait = static_cast<OperatorWaitForInput *>(userdata);
   if (opwait->optype_params.opptr) {
-    if (opwait->optype_params.opptr->data) {
+    if (*opwait->optype_params.opptr) {
       IDP_FreeProperty(static_cast<IDProperty *>(opwait->optype_params.opptr->data));
     }
     MEM_delete(opwait->optype_params.opptr);
@@ -2413,6 +2471,11 @@ BLI_INLINE bool wm_eventmatch(const wmEvent *winevent, const wmKeyMapItem *kmi)
 
   /* The matching rules. */
   if (kmitype == KM_TEXTINPUT) {
+#ifdef WITH_INPUT_IME
+    if (IS_EVENT_IME_ANY(winevent->type)) {
+      return true;
+    }
+#endif
     if (winevent->val == KM_PRESS) { /* Prevent double clicks. */
       if (ISKEYBOARD(winevent->type) && winevent->utf8_buf[0]) {
         return true;
@@ -2629,9 +2692,18 @@ static void wm_handler_operator_insert(wmWindow *win, wmEventHandler_Op *handler
         if (handler_iter_op->op != nullptr) {
           if (handler_iter_op->op->type->flag & OPTYPE_MODAL_PRIORITY) {
             last_priority_handler = &handler_iter;
+            continue;
           }
         }
       }
+
+      /* Stop at other UI handlers like popups. We don't want to disturb the relative order
+       * of modal operators from those popups, e.g. dragging in the color picker. See #162498.
+       * Otherwise the popup UI handler may free data used by the modal operator.
+       *
+       * This means modal operator priority order is only preserved relative to other modal
+       * operators, to prevent them from interfering with menus and popups. */
+      break;
     }
 
     if (last_priority_handler) {
@@ -2689,7 +2761,10 @@ static eHandlerActionFlag wm_handler_operator_call(bContext *C,
       }
 
       /* Warning, after this call all context data and 'event' may be freed. see check below. */
-      retval = ot->modal(C, op, event);
+      {
+        Mixar_StallScope stall_scope("modal", ot->idname);
+        retval = ot->modal(C, op, event);
+      }
       OPERATOR_RETVAL_CHECK(retval);
 
       if (ot->flag & OPTYPE_UNDO && CTX_wm_manager(C) == wm) {
@@ -2848,7 +2923,7 @@ static void wm_operator_free_for_fileselect(wmOperator *file_operator)
   for (bScreen &screen : G_MAIN->screens) {
     for (ScrArea &area : screen.areabase) {
       if (area.spacetype == SPACE_FILE) {
-        SpaceFile *sfile = static_cast<SpaceFile *>(area.spacedata.first);
+        SpaceFile *sfile = area.spacedata.first_as<SpaceFile>();
         if (sfile->op == file_operator) {
           sfile->op = nullptr;
         }
@@ -2873,8 +2948,12 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
 
   switch (val) {
     case EVT_FILESELECT_FULL_OPEN: {
+      /* Maximized file browser does not work for file browsing from popups, as switching the
+       * screen closes it. */
+      const int display_type = handler->is_fileselect_keep_popup ? USER_TEMP_SPACE_DISPLAY_WINDOW :
+                                                                   U.filebrowser_display_type;
       ScrArea *area = ED_screen_temp_space_open(
-          C, IFACE_("Mixar File View"), SPACE_FILE, U.filebrowser_display_type, true);
+          C, IFACE_("Mixar File View"), SPACE_FILE, display_type, true);
       if (!area) {
         BKE_report(&wm->runtime->reports, RPT_ERROR, "Failed to open file browser!");
         return WM_HANDLER_BREAK;
@@ -2888,7 +2967,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
       region_header->alignment = RGN_ALIGN_BOTTOM;
 
       /* Settings for file-browser, #sfile is not operator owner but sends events. */
-      SpaceFile *sfile = static_cast<SpaceFile *>(area->spacedata.first);
+      SpaceFile *sfile = area->spacedata.first_as<SpaceFile>();
       sfile->op = handler->op;
 
       ED_fileselect_set_params_from_userdef(sfile);
@@ -2920,7 +2999,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
         wmWindow *temp_win = nullptr;
         for (wmWindow &win : wm->windows) {
           bScreen *screen = WM_window_get_active_screen(&win);
-          ScrArea *file_area = static_cast<ScrArea *>(screen->areabase.first);
+          ScrArea *file_area = screen->areabase.first();
 
           if ((file_area->spacetype != SPACE_FILE) || !WM_window_is_temp_screen(&win)) {
             continue;
@@ -2933,7 +3012,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
             continue;
           }
 
-          ED_fileselect_params_to_userdef(static_cast<SpaceFile *>(file_area->spacedata.first));
+          ED_fileselect_params_to_userdef(file_area->spacedata.first_as<SpaceFile>());
 
           if (file_area->spacedata.is_single()) {
             BLI_assert(root_win != &win);
@@ -2965,7 +3044,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
         }
 
         if (!temp_win && ctx_area->full) {
-          ED_fileselect_params_to_userdef(static_cast<SpaceFile *>(ctx_area->spacedata.first));
+          ED_fileselect_params_to_userdef(ctx_area->spacedata.first_as<SpaceFile>());
           ED_screen_full_prevspace(C, ctx_area);
         }
       }
@@ -2990,7 +3069,9 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
           wm->op_undo_depth++;
         }
 
+        const int stall_index = Mixar_stall_scope_push("op", handler->op->type->idname);
         const wmOperatorStatus retval = handler->op->type->exec(C, handler->op);
+        Mixar_stall_scope_pop(stall_index);
         OPERATOR_RETVAL_CHECK(retval);
 
         /* XXX check this carefully, `CTX_wm_manager(C) == wm` is a bit hackish. */
@@ -3001,6 +3082,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
         /* XXX check this carefully, `CTX_wm_manager(C) == wm` is a bit hackish. */
         if (retval & OPERATOR_FINISHED) {
           if (CTX_wm_manager(C) == wm && wm->op_undo_depth == 0) {
+            Mixar_StallScope stall_scope("undo_push", handler->op->type->idname);
             if (handler->op->type->flag & OPTYPE_UNDO) {
               ED_undo_push_op(C, handler->op);
             }
@@ -3010,7 +3092,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
           }
         }
 
-        if (handler->op->reports->list.first) {
+        if (handler->op->reports->list.first()) {
 
           /* FIXME(@ideasman42): temp setting window, this is really bad!
            * only have because lib linking errors need to be seen by users :(
@@ -3020,7 +3102,7 @@ static eHandlerActionFlag wm_handler_fileselect_do(bContext *C,
           ARegion *region_prev = CTX_wm_region(C);
 
           if (win_prev == nullptr) {
-            CTX_wm_window_set(C, static_cast<wmWindow *>(CTX_wm_manager(C)->windows.first));
+            CTX_wm_window_set(C, CTX_wm_manager(C)->windows.first());
           }
 
           BKE_report_print_level_set(handler->op->reports, RPT_WARNING);
@@ -3498,9 +3580,8 @@ static eHandlerActionFlag wm_handlers_do_intern(bContext *C,
    * by the event that's called, for eg:
    *
    * Calling a python script which changes the area.type, see #32232. */
-  for (wmEventHandler *handler_base = static_cast<wmEventHandler *>(handlers->first),
-                      *handler_base_next;
-       handler_base && handlers->first;
+  for (wmEventHandler *handler_base = handlers->first(), *handler_base_next;
+       handler_base && handlers->first();
        handler_base = handler_base_next)
   {
     handler_base_next = handler_base->next;
@@ -3908,6 +3989,33 @@ static ARegion *region_event_inside(bContext *C, const int xy[2])
   return nullptr;
 }
 
+/**
+ * Mixar: the context region for a window-level DROP.
+ *
+ * Zen stretches the transparent TOOL_HEADER chrome over the whole viewport, and
+ * it precedes the WINDOW region in `regionbase`, so #region_event_inside hands a
+ * drop the chrome even on its empty parts. The file-drop dropbox polls Blender's
+ * C++ file handlers (FBX, OBJ, STL, PLY, USD) with that region and they refuse
+ * anything but WINDOW, so a file dropped on the bare Zen viewport did nothing
+ * (glTF's Python poll checks only the area, which is why it worked). Hit-test
+ * overlapping regions the way events are routed to them
+ * (#ED_area_find_region_xy_visual: a header counts only where it has a button,
+ * the moodboard drawer only while open). Drops only: every other event keeps
+ * the stock lookup, which the chrome's own button and card handlers rely on.
+ */
+static ARegion *region_event_inside_for_event(bContext *C, const wmEvent *event)
+{
+  if (event->type == EVT_DROP) {
+    ScrArea *area = CTX_wm_area(C);
+    if (area && ui::mixar_area_floats_viewport_chrome(area)) {
+      if (ARegion *region = ED_area_find_region_xy_visual(area, RGN_TYPE_ANY, event->xy)) {
+        return region;
+      }
+    }
+  }
+  return region_event_inside(C, event->xy);
+}
+
 static void wm_paintcursor_tag(bContext *C, wmWindowManager *wm, ARegion *region)
 {
   if (region) {
@@ -3929,16 +4037,33 @@ static void wm_paintcursor_test(bContext *C, const wmEvent *event)
 {
   wmWindowManager *wm = CTX_wm_manager(C);
 
-  if (wm->runtime->paintcursors.first) {
+  if (wm->runtime->paintcursors.first()) {
     const bScreen *screen = CTX_wm_screen(C);
     ARegion *region = screen ? screen->active_region : nullptr;
 
     if (region) {
-      ARegion *prev_region = CTX_wm_region(C);
+      /* MIXAR-2197 begin: poll with the area that owns the active region, never the area under
+       * the cursor. A modifier key pressed with the cursor outside every area (or inside a
+       * window resize) left the context area null beside a stale active region, and the 3D
+       * cursor-snap poll (Measure, Add Primitive tools) read `CTX_wm_area(C)->spacetype`. */
+      ScrArea *region_area = nullptr;
+      ED_screen_areas_iter (CTX_wm_window(C), screen, area_iter) {
+        if (BLI_findindex(&area_iter->regionbase, region) != -1) {
+          region_area = area_iter;
+          break;
+        }
+      }
+      if (region_area) {
+        ScrArea *prev_area = CTX_wm_area(C);
+        ARegion *prev_region = CTX_wm_region(C);
 
-      CTX_wm_region_set(C, region);
-      wm_paintcursor_tag(C, wm, region);
-      CTX_wm_region_set(C, prev_region);
+        CTX_wm_area_set(C, region_area);
+        CTX_wm_region_set(C, region);
+        wm_paintcursor_tag(C, wm, region);
+        CTX_wm_area_set(C, prev_area);
+        CTX_wm_region_set(C, prev_region);
+      }
+      /* MIXAR-2197 end */
     }
 
     /* If previous position was not in current region, we have to set a temp new context. */
@@ -4086,7 +4211,7 @@ static void wm_event_handle_xrevent(wmWindowManager *wm,
   ScrArea *xr_area = CTX_wm_area(xr_context);
   ARegion *xr_region = CTX_wm_region(xr_context);
 
-  BLI_assert(xr_area && xr_area->spacetype == SPACE_VIEW3D && xr_area->spacedata.first);
+  BLI_assert(xr_area && xr_area->spacetype == SPACE_VIEW3D && xr_area->spacedata.first_);
 
   /* For operators using GPU-based selection. */
   BLI_assert(WM_region_use_viewport(xr_area, xr_region));
@@ -4161,7 +4286,9 @@ static void wm_event_handle_xrevent(wmWindowManager *wm,
   }
 
   /* The undo operator may have re-allocated the XR context Scene and Main data pointers.
-   * Prevent dangling pointers in the main Blender context by re-assigning them as needed. */
+   * Prevent dangling pointers in the main Blender context by re-assigning them as needed.
+   *
+   * This is the inverse of the re-anchoring in #WM_xr_session_context_ensure(). */
   CTX_data_main_set(main_context, CTX_data_main(xr_context));
   if (ctx_xr_main_scene_match) {
     CTX_data_scene_set(main_context, CTX_data_scene(xr_context));
@@ -4226,6 +4353,24 @@ static eHandlerActionFlag wm_event_do_handlers_area_regions(bContext *C,
     return WM_HANDLER_CONTINUE;
   }
 
+  /* Mixar: Zen's floating Move/Rotate/Scale pill is chrome over the viewport.
+   * A pointer navigation gesture over its buttons (wheel, trackpad pan /
+   * pinch / rotate, middle-mouse orbit and ctrl+MMB zoom) navigates the scene
+   * as it does one pixel away. The pill's panels keymap would otherwise take
+   * it and pan or zoom the pill itself. */
+  if ((ISMOUSE_WHEEL(event->type) || ISMOUSE_GESTURE(event->type) ||
+       event->type == MIDDLEMOUSE) &&
+      ui::mixar_region_is_zen_floating_tools(region_hovered))
+  {
+    ARegion *region_main = BKE_area_find_region_xy(area, RGN_TYPE_WINDOW, event->xy);
+    if (region_main == nullptr) {
+      region_main = BKE_area_find_region_type(area, RGN_TYPE_WINDOW);
+    }
+    if (region_main != nullptr) {
+      region_hovered = region_main;
+    }
+  }
+
   return wm_event_do_region_handlers(C, event, region_hovered);
 }
 
@@ -4263,11 +4408,17 @@ void wm_event_do_handlers(bContext *C)
     }
 
     wmEvent *event;
-    while ((event = static_cast<wmEvent *>(win.runtime->event_queue.first))) {
+    while ((event = win.runtime->event_queue.first())) {
       /* Do the check at the start of the next iteration, to avoid by-passing it in case the
        * previous iteration has been early-terminated (using `continue;` e.g.). */
       if (wm->runtime->break_events_handling) {
         break;
+      }
+
+      if (!Mixar_ui_control_event_valid(&win, event)) {
+        BLI_remlink(&win.runtime->event_queue, event);
+        wm_event_free(event);
+        continue;
       }
 
       eHandlerActionFlag action = WM_HANDLER_CONTINUE;
@@ -4351,9 +4502,15 @@ void wm_event_do_handlers(bContext *C)
 
       /* We let modal handlers get active area/region, also wm_paintcursor_test needs it. */
       CTX_wm_area_set(C, area_event_inside(C, event->xy));
-      CTX_wm_region_set(C, region_event_inside(C, event->xy));
+      CTX_wm_region_set(C, region_event_inside_for_event(C, event));
 
-      ED_agent_bubble_handle_event(C, event);
+      if (event->type != MOUSEMOVE && ED_agent_bubble_handle_event(C, event)) {
+        win.event_queue_check_click = false;
+        win.event_queue_check_drag = false;
+        BLI_remlink(&win.runtime->event_queue, event);
+        wm_event_free_last_handled(&win, event);
+        continue;
+      }
 
       /* MVC demands to not draw in event handlers...
        * but we need to leave it for GPU selecting etc. */
@@ -4391,6 +4548,11 @@ void wm_event_do_handlers(bContext *C)
            * Also used in `wm_draw.cc`, fails for modal handlers though. */
           ED_screen_set_active_region(C, &win, event->xy);
           /* For regions having custom cursors. */
+          wm_paintcursor_test(C, event);
+        }
+        else if (ISKEYMODIFIER(event->type)) {
+          /* Paint cursors may change appearance based on modifier keys,
+           * e.g. blade tool in the sequencer. */
           wm_paintcursor_test(C, event);
         }
 #ifdef WITH_INPUT_NDOF
@@ -4456,7 +4618,7 @@ void wm_event_do_handlers(bContext *C)
         if ((action & WM_HANDLER_BREAK) == 0) {
           /* Also some non-modal handlers need active area/region. */
           CTX_wm_area_set(C, area_event_inside(C, event->xy));
-          CTX_wm_region_set(C, region_event_inside(C, event->xy));
+          CTX_wm_region_set(C, region_event_inside_for_event(C, event));
 
           wm_region_mouse_co(C, event);
 
@@ -4491,6 +4653,12 @@ void wm_event_do_handlers(bContext *C)
 
       /* Update previous mouse position for following events to use. */
       copy_v2_v2_int(win.runtime->eventstate->prev_xy, event->xy);
+
+      /* Paint the native border cursor after normal hover/selection handlers.
+       * Text selection and content drags must keep receiving border motion. */
+      if (event->type == MOUSEMOVE) {
+        ED_agent_bubble_handle_event(C, event);
+      }
 
       /* Un-link and free here, Blender-quit then frees all. */
       BLI_remlink(&win.runtime->event_queue, event);
@@ -4580,9 +4748,8 @@ static wmWindow *wm_event_find_fileselect_root_window_from_context(const bContex
 
   /* Fall back to the first window. */
   const wmWindowManager *wm = CTX_wm_manager(C);
-  BLI_assert(!ED_fileselect_handler_area_find_any_with_op(
-      static_cast<const wmWindow *>(wm->windows.first)));
-  return static_cast<wmWindow *>(wm->windows.first);
+  BLI_assert(!ED_fileselect_handler_area_find_any_with_op(wm->windows.first()));
+  return wm->windows.first();
 }
 
 /* Operator is supposed to have a filled "path" property. */
@@ -4701,6 +4868,8 @@ void WM_event_add_fileselect(bContext *C, wmOperator *op)
   handler->head.type = WM_HANDLER_TYPE_OP;
 
   handler->is_fileselect = true;
+  handler->is_fileselect_keep_popup = ui::popup_region_from_operator(CTX_wm_screen(C),
+                                                                     CTX_wm_region_popup(C));
   handler->op = op;
   handler->context.win = root_win;
   handler->context.area = root_area;
@@ -4851,7 +5020,7 @@ void WM_event_remove_modal_handler(ListBaseT<wmEventHandler> *handlers,
 void WM_event_remove_modal_handler_all(const wmOperator *op, const bool postpone)
 {
   Main *bmain = G_MAIN;
-  wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  wmWindowManager *wm = bmain->wm.first();
   for (wmWindow &win : wm->windows) {
     WM_event_remove_modal_handler(&win.runtime->modalhandlers, op, postpone);
   }
@@ -5810,7 +5979,7 @@ static wmWindow *wm_event_cursor_other_windows(wmWindowManager *wm, wmWindow *wi
     return nullptr;
   }
 
-  if (wm->windows.first == wm->windows.last) {
+  if (wm->windows.first() == wm->windows.last()) {
     return nullptr;
   }
 
@@ -5883,7 +6052,7 @@ static void wm_event_prev_click_set(uint64_t event_time_ms,
 
 static wmEvent *wm_event_add_mousemove(wmWindow *win, const wmEvent *event)
 {
-  wmEvent *event_last = static_cast<wmEvent *>(win->runtime->event_queue.last);
+  wmEvent *event_last = win->runtime->event_queue.last();
 
   /* Some painting operators want accurate mouse events, they can
    * handle in between mouse move moves, others can happily ignore
@@ -5938,7 +6107,7 @@ static wmEvent *wm_event_add_trackpad(wmWindow *win, const wmEvent *event, int d
 {
   /* Ignore in between trackpad events for performance, we only need high accuracy
    * for painting with mouse moves, for navigation using the accumulated value is ok. */
-  const wmEvent *event_last = static_cast<wmEvent *>(win->runtime->event_queue.last);
+  const wmEvent *event_last = win->runtime->event_queue.last();
   if (event_last && event_last->type == event->type) {
     deltax += event_last->xy[0] - event_last->prev_xy[0];
     deltay += event_last->xy[1] - event_last->prev_xy[1];
@@ -6060,7 +6229,7 @@ static bool wm_event_is_ignorable_key_press(const wmWindow *win, const wmEvent &
     return false;
   }
 
-  const wmEvent &last_event = *static_cast<const wmEvent *>(win->runtime->event_queue.last);
+  const wmEvent &last_event = *win->runtime->event_queue.last();
 
   return wm_event_is_same_key_press(last_event, event);
 }
@@ -6071,8 +6240,12 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
                              const void *customdata,
                              const uint64_t event_time_ms)
 {
-  if (UNLIKELY(G.f & G_FLAG_EVENT_SIMULATE)) {
+  if (G.f & G_FLAG_EVENT_SIMULATE) [[unlikely]] {
     return;
+  }
+
+  if (ELEM(type, GHOST_kEventButtonDown, GHOST_kEventKeyDown, GHOST_kEventWheel)) {
+    Mixar_ui_control_human_input(wm);
   }
 
   /**
@@ -6290,7 +6463,7 @@ void wm_event_add_ghostevent(wmWindowManager *wm,
     case GHOST_kEventKeyUp: {
       const GHOST_TEventKeyData *kd = static_cast<const GHOST_TEventKeyData *>(customdata);
       event.type = wm_event_type_from_ghost_key(kd->key);
-      if (UNLIKELY(event.type == EVENT_NONE)) {
+      if (event.type == EVENT_NONE) [[unlikely]] {
         break;
       }
 
@@ -6730,6 +6903,43 @@ bool WM_event_match(const wmEvent *winevent, const wmKeyMapItem *kmi)
   return wm_eventmatch(winevent, kmi);
 }
 
+bool WM_event_modifier_flag_match_kmi_press(const wmEventModifierFlag event_modifier,
+                                            const wmKeyMapItem *kmi)
+{
+  /* The caller is expected to skip. */
+  BLI_assert((kmi->flag & KMI_INACTIVE) == 0);
+
+  if (event_modifier == 0) {
+    return false;
+  }
+  if (kmi->val != KM_PRESS) {
+    return false;
+  }
+  switch (kmi->type) {
+    case EVT_LEFTCTRLKEY:
+    case EVT_RIGHTCTRLKEY: {
+      return event_modifier & KM_CTRL;
+    }
+    case EVT_LEFTSHIFTKEY:
+    case EVT_RIGHTSHIFTKEY: {
+      return event_modifier & KM_SHIFT;
+    }
+    case EVT_LEFTALTKEY:
+    case EVT_RIGHTALTKEY: {
+      return event_modifier & KM_ALT;
+    }
+    case EVT_OSKEY: {
+      return event_modifier & KM_OSKEY;
+    }
+    case EVT_HYPER: {
+      return event_modifier & KM_HYPER;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -6830,7 +7040,7 @@ void WM_window_cursor_keymap_status_refresh(bContext *C, wmWindow *win)
   }
 
   CursorKeymapInfo *cd;
-  if (UNLIKELY(win->runtime->cursor_keymap_status == nullptr)) {
+  if (win->runtime->cursor_keymap_status == nullptr) [[unlikely]] {
     win->runtime->cursor_keymap_status = MEM_new<CursorKeymapInfo>(__func__);
   }
   cd = static_cast<CursorKeymapInfo *>(win->runtime->cursor_keymap_status);

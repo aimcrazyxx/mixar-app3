@@ -23,9 +23,11 @@
 
 #include "BLF_api.hh"
 
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_time.h"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_time.hh"
+
+#include "BLT_translation.hh"
 
 #include "DNA_screen_types.h"
 
@@ -37,6 +39,7 @@
 #include "ED_mixar_glass.hh"
 
 #include "agent_bubble_intern.hh"
+#include "agent_bubble_glass.hh"
 #include "agent_ui_draw.hh"
 #include "agent_ui_draw_primitives.hh"
 #include "agent_ui_icons.hh"
@@ -93,7 +96,10 @@ void agent_ui_draw_status_pill(ARegion *region, const float width,
     pill.ymax = h;
     /* Native frost owns the bed; both paths share the rounded light and rim. */
     if (agent_bubble_pill_bed_is_transparent()) {
-      const float wash[4] = AGENT_COL_GLASS_WASH;
+      float wash[4] = AGENT_COL_GLASS_WASH;
+#if defined(WIN32) || defined(__linux__)
+      agent_bubble_composited_island_wash(wash);
+#endif
       agent_bubble_replace_frost_wash(&pill, wash);
       glass_fill_round(&pill, ui::MIXAR_GLASS_PILL, h * 0.5f, false, false, false);
     }
@@ -142,7 +148,7 @@ void agent_ui_draw_status_pill(ARegion *region, const float width,
      * of the chip. */
     char preview[160];
     BLI_strncpy(preview,
-                state->last_prompt[0] ? state->last_prompt : "Ask Mixie anything...",
+                state->last_prompt[0] ? state->last_prompt : IFACE_("Ask Mixie anything..."),
                 sizeof(preview));
     /* One line only — newlines read as garbage glyphs in BLF. */
     for (char *c = preview; *c; c++) {
@@ -207,7 +213,7 @@ void agent_ui_draw_status_pill(ARegion *region, const float width,
       }
       *d = '\0';
 
-      const char *base_status = mixie_cat_activity_name(state->cat_activity);
+      const char *base_status = IFACE_(mixie_cat_activity_name(state->cat_activity));
       char label[160];
       if (state->last_prompt[0] != '\0') {
         SNPRINTF(label, "%s%s · %s", base_status, dots, preview);
@@ -285,7 +291,10 @@ void agent_ui_draw_status_pill(ARegion *region, const float width,
    * otherwise carry leftover pixels that flash the bare backdrop. Frost
    * replaces a premultiplied wash; the shared shader adds its finishing layers. */
   if (agent_bubble_pill_bed_is_transparent()) {
-    const float wash[4] = AGENT_COL_GLASS_WASH;
+    float wash[4] = AGENT_COL_GLASS_WASH;
+#if defined(WIN32) || defined(__linux__)
+    agent_bubble_composited_island_wash(wash);
+#endif
     agent_bubble_replace_frost_wash(&pill, wash);
     glass_fill_round(&pill, ui::MIXAR_GLASS_PILL, h * 0.5f, false, false, false);
   }
@@ -342,17 +351,18 @@ void agent_ui_draw_island(ARegion *region,
 
   /* --- Card --- */
   {
-    /* Preserve the credit indication in the pill's quiet white rim. Lower the
-     * spent alpha rather than putting an opaque dark ring over native frost. */
-    const float border_spent[4] = {border[0], border[1], border[2], border[3] * 0.25f};
+    /* The pill's quiet white rim, drawn whole. It used to meter the credit
+     * percentage; credits are now a number on the account card (the same
+     * figure the web dashboard prints), so the ring no longer depletes.
+     * "Unknown" (-1) is the primitive's whole-ring path. */
     draw_card_border_meter(&layout->card,
                            AGENT_CARD_RADIUS * u,
                            glass.rim_width,
                            border,
-                           border_spent,
-                           state->credits_remaining);
+                           border,
+                           -1.0f);
   }
-  /* Expanding changes the shape, not the material. The credit meter already
+  /* Expanding changes the shape, not the material. The rim above already
    * draws PILL's rim, so keep only its sheen here to avoid a doubled edge. */
   glass_fill_round(&layout->card_fill,
                    ui::MIXAR_GLASS_PILL,
@@ -363,8 +373,7 @@ void agent_ui_draw_island(ARegion *region,
                    /*rim=*/false);
 
   /* Session actions stay available without repeating the active tab title. */
-  const bool agent_tab = layout->tabs[AGENT_TAB_AGENT].active;
-  if (agent_tab) {
+  if (agent_ui_tab_shows_chat(AgentTabId(state->active_tab))) {
     /* Header buttons: an accent disc with a lighter glyph on top. */
     float history_fill[4], new_chat_fill[4], checkpoints_fill[4];
     agent_ui_motion_color(accent, accent,
@@ -395,11 +404,23 @@ void agent_ui_draw_island(ARegion *region,
                checkpoints_fill);
     agent_ui_header_icon_draw(AGENT_ICON_RESTORE, &layout->hdr_checkpoints, glyph, checkpoints_fill);
 
+    /* Scene tabs (parallel scenes): the same disc with the cube glyph. Runs
+     * mixie_chat.show_scene_tabs, which pops the MIXIE_CHAT_MT_scene_tabs
+     * menu — this chat's tab and every other tab with its agent status. */
+    float scenes_fill[4];
+    agent_ui_motion_color(accent, accent,
+                          agent_ui_motion_sample(region, AgentIslandControl::Scenes, layout->hdr_scenes),
+                          scenes_fill);
+    fill_round(&layout->hdr_scenes,
+               BLI_rctf_size_x(&layout->hdr_scenes) * 0.5f,
+               scenes_fill);
+    agent_ui_header_icon_draw(AGENT_ICON_MESH, &layout->hdr_scenes, glyph, scenes_fill);
+
     agent_ui_draw_handwriting_control(region, layout, state);
 
     if (state->ink_visible) {
       /* Handwriting text output window over the new chat topbar */
-      const float left_limit = layout->hdr_rules.xmax + 16.0f * u;
+      const float left_limit = layout->hdr_scenes.xmax + 16.0f * u;
       const float right_limit = layout->hdr_handwriting.xmin - 16.0f * u;
       const float max_w = right_limit - left_limit;
       const float cx = layout->hdr_title_cx;
@@ -408,7 +429,7 @@ void agent_ui_draw_island(ARegion *region,
 
       char disp[512];
       BLI_strncpy(disp,
-                  state->input_text[0] ? state->input_text : "Write your prompt here...",
+                  state->input_text[0] ? state->input_text : IFACE_("Write your prompt here..."),
                   sizeof(disp));
       for (char *c = disp; *c; c++) {
         if (*c == '\n' || *c == '\r') {

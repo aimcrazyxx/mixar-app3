@@ -14,9 +14,9 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_listbase.h"
-#include "BLI_string_utf8.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_string_utf8.hh"
+#include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
@@ -43,8 +43,10 @@
 
 #include "mixie_intern.hh"
 #include "mixie_moodboard_template_drag.hh"
+#include "mixie_moodboard_template_strip.hh"
 #include "mixie_moodboard_canvas.hh"
 #include "UI_mixar_tokens.hh"
+#include "UI_mixar_theme.hh"
 #include "ED_moodboard_attachment.hh"
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -70,7 +72,7 @@ static void mixie_footer_region_listener(const wmRegionListenerParams *params);
 {
   ScrArea *area = CTX_wm_area(C);
   if (area && area->spacetype == SPACE_MIXIE) {
-    return static_cast<SpaceMixie *>(area->spacedata.first);
+    return area->spacedata.first_as<SpaceMixie>();
   }
   return nullptr;
 }
@@ -222,6 +224,8 @@ static void mixie_main_region_init(wmWindowManager *wm, ARegion *region)
   mixie_operatortypes_keymap(wm->runtime->defaultconf);
   WM_event_add_keymap_handler_poll(
       &region->runtime->handlers, keymap, moodboard_canvas_handler_poll);
+  /* The template strip's wheel/trackpad scroll goes ahead of View2D zoom. */
+  ed::mixie::moodboard_template_strip_handlers_add(wm, region);
 
   /* Add drop boxes for drag-and-drop */
   ListBaseT<wmDropBox> *lb = WM_dropboxmap_find("Mixie", SPACE_MIXIE, RGN_TYPE_WINDOW);
@@ -231,17 +235,27 @@ static void mixie_main_region_init(wmWindowManager *wm, ARegion *region)
 
 static void mixie_main_region_draw(const bContext *C, ARegion *region)
 {
-  /* Both moodboard hosts use the shared Zen canvas palette. */
-  const float *canvas = ui::mixar_tokens::mixar_zen().canvas;
+  /* Both hosts honor the Moodboard background independently of the viewport. */
+  float canvas[4];
+  ui::mixar_moodboard_canvas_color(canvas);
   GPU_clear_color(canvas[0], canvas[1], canvas[2], canvas[3]);
 
   /* Always draw moodboard mode - panels are controlled via scene properties */
   mixie_draw_moodboard_mode(C, region);
 }
 
-static void mixie_main_region_exit(wmWindowManager *wm, ARegion * /*region*/)
+/* Runs on every mouse move over the canvas (`event_cursor`): keeps the default
+ * cursor and lets a movie card dim and show its controls while hovered. */
+static void mixie_main_region_cursor(wmWindow *win, ScrArea *area, ARegion *region)
 {
-  mixie_moodboard_video_playback_shutdown(wm);
+  WM_cursor_set(win, WM_CURSOR_DEFAULT);
+  moodboard_video_card_hover_update(win, area, region);
+}
+
+static void mixie_main_region_exit(wmWindowManager * /*wm*/, ARegion * /*region*/)
+{
+  mixie_moodboard_video_playback_shutdown();
+  mixie_moodboard_video_cards_shutdown();
   /* The link-drag preview lives in a file-static. Closing the region (area
    * close, workspace switch, file load) can end a drag without the modal ever
    * seeing a release, so clear it here rather than leaving a stale curve to be
@@ -314,12 +328,13 @@ static void mixie_operatortypes()
   WM_operatortype_append(MIXIE_OT_moodboard_frame_select);
   WM_operatortype_append(MIXIE_OT_moodboard_rename_frame);
   WM_operatortype_append(MIXIE_OT_moodboard_context_menu);
-  WM_operatortype_append(MIXIE_OT_moodboard_video_hover);
   WM_operatortype_append(MIXIE_OT_moodboard_zoom);
   WM_operatortype_append(MIXIE_OT_moodboard_ensure_visible);
   WM_operatortype_append(MIXIE_OT_moodboard_frame);
   WM_operatortype_append(MIXIE_OT_moodboard_drop_template);
+  WM_operatortype_append(ed::mixie::MIXIE_OT_moodboard_template_scroll);
   WM_operatortype_append(MIXIE_OT_moodboard_preview_media);
+  WM_operatortype_append(MIXIE_OT_moodboard_video_player);
   WM_operatortype_append(MIXIE_OT_moodboard_rename_media);
   WM_operatortype_append(MIXIE_OT_moodboard_box_select);
   WM_operatortype_append(MIXIE_OT_moodboard_generate_box_mask);
@@ -330,21 +345,6 @@ static void mixie_operatortypes()
 static void mixie_operatortypes_keymap(wmKeyConfig *keyconf)
 {
   wmKeyMap *keymap = WM_keymap_ensure(keyconf, "Mixie", SPACE_MIXIE, RGN_TYPE_WINDOW);
-
-  /* Stateless hover checks leave normal click/drag keymap dispatch untouched. */
-  KeyMapItem_Params hover_params{};
-  hover_params.type = MOUSEMOVE;
-  hover_params.value = KM_ANY;
-  hover_params.modifier = 0;
-  WM_keymap_add_item(keymap, "MIXIE_OT_moodboard_video_hover", &hover_params);
-
-  /* Entering the sidebar or header also leaves the originating video tile. */
-  wmKeyMap *sidebar_keymap = WM_keymap_ensure(
-      keyconf, "Mixie Sidebar", SPACE_MIXIE, RGN_TYPE_UI);
-  WM_keymap_add_item(sidebar_keymap, "MIXIE_OT_moodboard_video_hover", &hover_params);
-  wmKeyMap *header_keymap = WM_keymap_ensure(
-      keyconf, "Mixie Header", SPACE_MIXIE, RGN_TYPE_HEADER);
-  WM_keymap_add_item(header_keymap, "MIXIE_OT_moodboard_video_hover", &hover_params);
 
   /* Select and move images in moodboard */
   KeyMapItem_Params params{};
@@ -735,6 +735,8 @@ void ED_spacetype_mixie()
   art->exit = mixie_main_region_exit;
   art->draw = mixie_main_region_draw;
   art->listener = mixie_main_region_listener;
+  art->cursor = mixie_main_region_cursor;
+  art->event_cursor = true;
 
   BLI_addhead(&st->regiontypes, art);
 

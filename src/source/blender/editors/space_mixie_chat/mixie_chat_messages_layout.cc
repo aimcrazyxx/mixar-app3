@@ -17,12 +17,14 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_string.h"
+#include "BLI_string.hh"
 #include "BLI_vector.hh"
 
 #include "BKE_main.hh"
 
 #include "BLF_api.hh"
+
+#include "BLT_translation.hh"
 
 #include "DNA_space_types.h"
 
@@ -78,7 +80,8 @@ size_t mixie_chat_build_todo_text(const TodoItemSlotData *items,
  */
 static float calculate_attachments_height(
     Main *bmain, PointerRNA *msg_ptr, const ChatImageStyle *image_style,
-    blender::Vector<AttachmentLayout> *out_attachments) {
+    blender::Vector<AttachmentLayout> *out_attachments,
+    float available_width) {
   if (!g_msg_props.attachments) {
     return 0.0f;
   }
@@ -113,7 +116,7 @@ static float calculate_attachments_height(
 
       if (path_buffer[0] != '\0') {
         float img_height = chat_ui_calc_image_attachment_height(
-            bmain, path_buffer, source, image_style);
+            bmain, path_buffer, source, image_style, available_width);
         total_height += img_height;
 
         /* Cache attachment data for later drawing */
@@ -280,13 +283,13 @@ float mixie_chat_build_layout_cache(SpaceMixieChat *smixie,
            * Status text MUST match what chat_ui_draw_ephemeral_bubble shows. */
           float fixed_bubble_height = chat_ui_calc_ephemeral_bubble_height(
               &style,
-              chat_ui_loader_status_text(&layout.loader, layout.has_loader, "Processing..."),
+              chat_ui_loader_status_text(&layout.loader, layout.has_loader, RPT_("Processing...")),
               content_width);
           text_height = fixed_bubble_height - style.v_padding * 2.0f;
           text_width = content_width;
         } else if (layout.has_loader) {
           /* Loader-only - spinner + loader text for sizing */
-          const char *loader_text = "Loading...";
+          const char *loader_text = RPT_("Loading...");
           if (layout.loader.text_count > 0 && layout.loader.current_text_index < layout.loader.text_count) {
             loader_text = layout.loader.texts[layout.loader.current_text_index];
           }
@@ -341,7 +344,7 @@ float mixie_chat_build_layout_cache(SpaceMixieChat *smixie,
 
       /* Calculate attachment height and cache attachment data */
       float attachments_height = calculate_attachments_height(
-          bmain, &msg_ptr, &image_style, &layout.attachments);
+          bmain, &msg_ptr, &image_style, &layout.attachments, content_width);
 
       /* Calculate bubble dimensions */
       float bubble_width = text_width + style.h_padding * 2.0f + 4.0f * UI_SCALE_FAC;
@@ -362,8 +365,8 @@ float mixie_chat_build_layout_cache(SpaceMixieChat *smixie,
       /* Minimum bubble width */
       float min_width = 100.0f * metrics.scale_factor;
       if (attachments_height > 0) {
-        min_width = image_style.max_width + image_style.margin * 2.0f +
-                    style.h_padding * 2.0f;
+        min_width = image_style.max_width + style.h_padding * 2.0f +
+                    4.0f * UI_SCALE_FAC;
       }
       if (bubble_width < min_width) {
         bubble_width = min_width;
@@ -449,7 +452,7 @@ float mixie_chat_build_layout_cache(SpaceMixieChat *smixie,
          * draws the same loader status with the same fallback. */
         layout.thinking_height = chat_ui_calc_live_thinking_height(
             &style,
-            chat_ui_loader_status_text(&layout.loader, layout.has_loader, "Working\xE2\x80\xA6"),
+            chat_ui_loader_status_text(&layout.loader, layout.has_loader, RPT_("Working\xE2\x80\xA6")),
             content_width);
       }
       else if (is_slot_msg && !is_user && layout.has_thinking) {
@@ -615,6 +618,7 @@ float mixie_chat_build_layout_cache(SpaceMixieChat *smixie,
     rt->prev_layout_epoch =
         epoch_prop ? RNA_property_int_get(scene_ptr, epoch_prop) : 0;
   }
+  rt->prev_theme_signature = chat_ui_theme_signature();
   rt->cached_total_height = total_height;
 
   return total_height;

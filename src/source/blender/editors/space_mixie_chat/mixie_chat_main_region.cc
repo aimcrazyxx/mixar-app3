@@ -12,10 +12,10 @@
 
 #include <cmath>
 
-#include "BLI_listbase.h"
-#include "BLI_rect.h"
-#include "BLI_time.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_rect.hh"
+#include "BLI_time.hh"
+#include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
@@ -26,6 +26,7 @@
 #include "RNA_access.hh"
 
 #include "ED_screen.hh"
+#include "ED_space_api.hh"
 
 #include "WM_api.hh"
 #include "WM_types.hh"
@@ -56,7 +57,7 @@ void mixie_chat_main_region_cursor(wmWindow *win, ScrArea *area, ARegion *region
   bool needs_redraw = false;
   bool any_hovered = false;
 
-  SpaceMixieChat *smixie = reinterpret_cast<SpaceMixieChat *>(area->spacedata.first);
+  SpaceMixieChat *smixie = reinterpret_cast<SpaceMixieChat *>(area->spacedata.first());
   MixieChatRuntime *rt = mixie_chat_ensure_runtime(smixie);
 
   /* The floating Agent Bubble keeps the default cursor everywhere: the
@@ -327,27 +328,11 @@ static bool mixie_chat_dispatch_is_live(const bContext *C)
     return false;
   }
 
-  wmWindowManager *wm = CTX_wm_manager(C);
-  if (!wm) {
-    return true;
-  }
   /* wm.mixar_bubble_tab is the island's ONE source of what the card shows
-   * (bubble_tab_props.py). Matched on the stable enum IDENTIFIER, never an
-   * index; absent before Python registers it, and the card is Agent until
-   * then — so every unreadable branch below falls back to live. */
-  PointerRNA wm_ptr = RNA_id_pointer_create(&wm->id);
-  PropertyRNA *prop = RNA_struct_find_property(&wm_ptr, "mixar_bubble_tab");
-  if (!prop || RNA_property_type(prop) != PROP_ENUM) {
-    return true;
-  }
-  const char *ident = nullptr;
-  if (!RNA_property_enum_identifier(
-          nullptr, &wm_ptr, prop, RNA_property_enum_get(&wm_ptr, prop), &ident) ||
-      ident == nullptr)
-  {
-    return true;
-  }
-  if (!STREQ(ident, "AGENT")) {
+   * (bubble_tab_props.py); the chat is live on its chat tabs (Agent,
+   * Add-on). Absent before Python registers it, and the card is Agent until
+   * then — so an unreadable property falls back to live. */
+  if (!ED_agent_bubble_tab_shows_chat(C, true)) {
     return false;
   }
   /* A pending asset question replaces the transcript with the island's
@@ -400,7 +385,7 @@ int mixie_chat_ui_handler(bContext *C, const wmEvent *event, void * /*userdata*/
       return WM_UI_HANDLER_CONTINUE;
     }
 
-    SpaceMixieChat *smixie = reinterpret_cast<SpaceMixieChat *>(area->spacedata.first);
+    SpaceMixieChat *smixie = reinterpret_cast<SpaceMixieChat *>(area->spacedata.first());
     if (!smixie) {
       return WM_UI_HANDLER_CONTINUE;
     }
@@ -626,70 +611,6 @@ void mixie_chat_main_region_draw(const bContext *C, ARegion *region)
   mixie_chat_draw_ink_overlay(C, region);
 }
 
-/* -------------------------------------------------------------------- */
-/** \name Animation Frame Pump
- *
- * Draw-side animations (bubble slide-in, spinner, streaming loader) advance
- * per draw and tag their own region — but a tag from inside a draw callback
- * does NOT wake Blender's idle event loop, so with no input events the next
- * frame only arrives on the next unrelated timer tick and animations stutter.
- *
- * The pump is a TIMERNOTIFIER wmTimer (same pattern as the View3D agent
- * strip tick): while any chat animation is live, it broadcasts
- * NC_SPACE | ND_SPACE_MIXIE_CHAT_TICK at CHAT_ANIM_PUMP_FPS; the (narrow)
- * main-region listener turns each tick into a redraw for every chat surface
- * (MIXIE_CHAT editor and the floating agent bubble).
- *
- * Lifecycle: every messages draw calls mixie_chat_anim_pump_request() with
- * whether that surface still animates. The timer is created on first demand
- * and removed after a short idle grace (the pump's own ticks keep draws
- * coming, so the idle path is guaranteed to run). Region exit removes it
- * outright — otherwise closing/switching away from the last chat surface
- * would leave an orphan timer waking the event loop forever. All removals go
- * through WM_event_timer_remove, which membership-checks first, so a pointer
- * the WM already freed on window close is a safe no-op.
- * \{ */
-
-#define CHAT_ANIM_PUMP_FPS 30.0
-#define CHAT_ANIM_PUMP_IDLE_GRACE 0.5 /* seconds without an active animation */
-
-static wmTimer *g_chat_anim_timer = nullptr;
-static double g_chat_anim_last_request = 0.0;
-
-void mixie_chat_anim_pump_request(const bContext *C, bool anim_active)
-{
-  wmWindowManager *wm = CTX_wm_manager(C);
-  if (wm == nullptr) {
-    return;
-  }
-  const double now = BLI_time_now_seconds();
-  if (anim_active) {
-    g_chat_anim_last_request = now;
-    if (g_chat_anim_timer == nullptr) {
-      wmWindow *win = CTX_wm_window(C);
-      if (win != nullptr) {
-        g_chat_anim_timer = WM_event_timer_add_notifier(
-            wm, win, NC_SPACE | ND_SPACE_MIXIE_CHAT_TICK, 1.0 / CHAT_ANIM_PUMP_FPS);
-      }
-    }
-  }
-  else if (g_chat_anim_timer != nullptr &&
-           (now - g_chat_anim_last_request) > CHAT_ANIM_PUMP_IDLE_GRACE)
-  {
-    WM_event_timer_remove(wm, nullptr, g_chat_anim_timer);
-    g_chat_anim_timer = nullptr;
-  }
-}
-
-void mixie_chat_anim_pump_shutdown(wmWindowManager *wm)
-{
-  if (wm == nullptr || g_chat_anim_timer == nullptr) {
-    return;
-  }
-  WM_event_timer_remove(wm, nullptr, g_chat_anim_timer);
-  g_chat_anim_timer = nullptr;
-}
-
 void mixie_chat_main_region_exit(wmWindowManager *wm, ARegion * /*region*/)
 {
   /* One of possibly several chat surfaces went away. If another surface is
@@ -733,8 +654,12 @@ void mixie_chat_main_region_listener(const wmRegionListenerParams *params)
       if (wmn->data == ND_SPACE_MIXIE_CHAT || wmn->data == ND_SPACE_AGENT_BUBBLE ||
           wmn->data == ND_SPACE_MIXIE_CHAT_TICK)
       {
-        /* MIXIE_CHAT_TICK is the animation frame pump (see above): it only
-         * redraws this main region, never the header/footer. */
+        /* Ticks expire even when the island is hidden or another tab owns
+         * its draw. Retain this last redraw so a stalled visible animation
+         * can settle or renew its request after the event loop resumes. */
+        if (wmn->data == ND_SPACE_MIXIE_CHAT_TICK) {
+          mixie_chat_anim_pump_tick();
+        }
         ED_region_tag_redraw(region);
       }
       break;

@@ -217,6 +217,26 @@ class TestWin32LiquidGlass:
             "A 1×1 blur region is the old alpha-only trick — not glass."
         )
 
+    def test_vulkan_frost_survives_an_opaque_only_surface(self, win32: str) -> None:
+        body = _fn_body(
+            win32, 'extern "C" bool Mixar_WindowSetBlurBehind(void *window_handle, bool enable)\n{'
+        )
+        vulkan = body[body.index("GHOST_kDrawingContextTypeVulkan") :]
+        vulkan = vulkan[: vulkan.index("#endif")]
+        assert "Mixar_WindowHasAlphaChannel" not in vulkan, (
+            "Vulkan draws into an RGBA back-left texture whatever the swapchain "
+            "composites. Gating frost on composite alpha made the island and pill "
+            "opaque under Blender 5.3's default Vulkan backend on NVIDIA/Windows."
+        )
+        assert "mixar_supports_non_opaque_composite_alpha" in vulkan
+        assert "Mixar_Win32GlassSetEnabled(hwnd, enable, &gpu_frost_allowed)" in vulkan
+        assert "enable && dwm_ok && vk->mixar_supports_non_opaque_composite_alpha()" in vulkan
+        assert "return dwm_ok || gpu_frost_allowed;" in vulkan
+        head = body[: body.index("GHOST_kDrawingContextTypeVulkan")]
+        assert "Mixar_WindowHasAlphaChannel" not in head, (
+            "The WGL alpha probe must not run before the Vulkan branch."
+        )
+
     def test_vulkan_glass_selects_premultiplied_composite_alpha(self) -> None:
         vk = _read(WIN32_VK)
         helper = _fn_body(vk, "static VkCompositeAlphaFlagBitsKHR mixar_select_composite_alpha(")
@@ -406,7 +426,9 @@ class TestIslandWindowTranslucency:
         assert styled == 2, (
             f"both island styling sites must call it after the corner radius, found {styled}"
         )
-        assert src.count(call) == 2, "only creation and repair queue native setup"
+        assert src.count(call) == 3, (
+            "macOS/Windows creation and repair, plus Linux creation, queue native setup"
+        )
 
     def test_macos_glass_embeds_the_retained_metal_view(self) -> None:
         """The real GPU view is the glass content, preserving its GHOST context."""
@@ -433,7 +455,7 @@ class TestIslandWindowTranslucency:
         wm = (ROOT / "src/source/blender/windowmanager/intern/wm_window.cc").read_text()
         body = wm[wm.index("void WM_window_decoration_style_apply("):]
         body = body[:body.index("\n}")]
-        assert "if (wm_window_contains_agent_bubble_space(win)) {\n    return;" in body
+        assert "if (Mixar_window_has_agent_bubble(win)) {\n    return;" in body
         assert body.index("return;") < body.index("applyWindowDecorationStyle()")
 
     def test_metal_present_keeps_framebuffer_alpha(self) -> None:
@@ -484,9 +506,9 @@ class TestIslandWindowTranslucency:
     def test_chat_and_pill_share_the_neutral_native_wash(self) -> None:
         theme = _read(PILL_DRAW.parent / "agent_ui_theme.hh")
         assert theme.count("#define AGENT_COL_GLASS_WASH") == 1
-        assert "AGENT_COL_GLASS_WASH {0.075f, 0.078f, 0.075f, 0.20f}" in theme
+        assert "AGENT_COL_GLASS_WASH MIXAR_THEME_BRACE(GlassWash)" in theme
         assert theme.count("#define AGENT_COL_GLASS_FIELD_UCHAR") == 1
         assert "AGENT_COL_GLASS_FIELD_UCHAR {18, 22, 20, 48}" in theme
         assert "#ifdef _WIN32" not in theme
-        assert _read(SPACE).count("const float wash[4] = AGENT_COL_GLASS_WASH;") == 3
-        assert _read(PILL_DRAW).count("const float wash[4] = AGENT_COL_GLASS_WASH;") == 2
+        assert _read(SPACE).count("float wash[4] = AGENT_COL_GLASS_WASH;") == 3
+        assert _read(PILL_DRAW).count("float wash[4] = AGENT_COL_GLASS_WASH;") == 2

@@ -26,7 +26,7 @@ def _scene():
     return SimpleNamespace(
         camera=object(),
         mixie_session_id="sess-1",
-        cycles=SimpleNamespace(samples=64, device="GPU"),
+        cycles=SimpleNamespace(samples=64, device="GPU", use_denoising=False),
         eevee=SimpleNamespace(taa_render_samples=64),
         render=SimpleNamespace(
             engine="CYCLES", resolution_x=1200, resolution_y=900,
@@ -34,6 +34,28 @@ def _scene():
             image_settings=SimpleNamespace(file_format="JPEG", compression=15),
         ),
     )
+
+
+class PassThroughScenes:
+    """Stand-in for ``render_scene`` that renders the given scene itself, so these
+    tests keep pinning the job lifecycle on one scene object. The private copy is
+    covered by ``test_preview_private_scene.py``."""
+
+    @staticmethod
+    def isolate_final(_source):
+        return False
+
+    @staticmethod
+    def create(source, *, inspection):
+        return source
+
+    @staticmethod
+    def remove(_scene):
+        return None
+
+    @staticmethod
+    def sweep(keep=None):
+        return 0
 
 
 @pytest.fixture
@@ -58,6 +80,7 @@ def preview(monkeypatch):
     fake.context.preferences.view.render_display_type = "WINDOW"
     fake.ops.render.render.return_value = {"RUNNING_MODAL"}
     monkeypatch.setattr(module, "bpy", fake)
+    monkeypatch.setattr(module, "render_scene", PassThroughScenes)
     monkeypatch.setattr(module.render_slot, "bpy", fake)
     monkeypatch.setattr(module.render_slot, "_active", None)
     return module
@@ -75,7 +98,7 @@ def test_start_is_native_async_idempotent_and_reports_the_job(preview):
     assert first["status"] == "running"
     assert first["job_id"] == KEY and first["scene_session"] == "sess-1"
     render = first["render"]
-    assert (render["engine"], render["device"], render["samples"]) == ("CYCLES", "GPU", 32)
+    assert (render["engine"], render["device"], render["samples"]) == ("CYCLES", "CPU", 32)
     assert (render["width"], render["height"]) == (768, 576)
     assert render["elapsed_seconds"] is None
     preview.bpy.app.is_job_running.return_value = True
@@ -288,9 +311,32 @@ def test_sandbox_preserves_exact_callbacks_but_removes_impostors(monkeypatch):
     assert handlers.load_pre == [preview_render._before_load]
 
 
+def test_every_handler_preview_render_installs_survives_the_sandbox(monkeypatch):
+    """The first agent render installs preview_render's handlers from inside a
+    sandboxed script; cleanup must keep every one of them (not a hand-kept
+    subset), or undo stops settling the job and the sweeps stop for the session."""
+    from mixar.modules.space_mixie_chat.core import executor_handlers, preview_render
+
+    names = executor_handlers.HandlerCleanupMixin._HANDLER_NAMES
+    handlers = SimpleNamespace(**{name: [] for name in names})
+    fake = SimpleNamespace(app=SimpleNamespace(handlers=handlers))
+    monkeypatch.setattr(executor_handlers, "bpy", fake)
+    monkeypatch.setattr(preview_render, "bpy", fake)
+    executor = executor_handlers.HandlerCleanupMixin()
+    snapshot = executor._snapshot_handlers()
+
+    preview_render._install()
+    installed = {name: list(getattr(handlers, name)) for name in names if getattr(handlers, name)}
+    assert {"undo_pre", "redo_pre", "load_post", "undo_post", "redo_post"} <= installed.keys()
+    executor._cleanup_handlers(snapshot)
+    assert {name: list(getattr(handlers, name)) for name in installed} == installed
+
+
 def test_script_executor_inherits_the_handler_cleanup():
     src = (CHAT_ROOT / "core/executor.py").read_text()
-    assert "class ScriptExecutor(HandlerCleanupMixin)" in src
+    import re
+    bases = re.search(r"class ScriptExecutor\(([^)]*)\)", src).group(1)
+    assert "HandlerCleanupMixin" in bases
     assert "_HANDLER_NAMES" not in src
     assert "agent_final_render" not in src
 
@@ -298,7 +344,7 @@ def test_script_executor_inherits_the_handler_cleanup():
 def test_native_render_stop_sets_the_pipeline_cancellation_flag():
     source = (ROOT / "src/source/blender/editors/interface/templates/"
               "interface_template_running_jobs.cc").read_text()
-    block = source.split("if (WM_jobs_test(wm, &scene, WM_JOB_TYPE_RENDER)) {", 1)[1]
+    block = source.split("if (WM_jobs_progress_test(wm, &scene, WM_JOB_TYPE_RENDER)) {", 1)[1]
     block = block.split("icon = ICON_SCENE;", 1)[0]
     assert "G.is_break = true;" in block
     assert "WM_jobs_stop_all_from_owner(CTX_wm_manager(&C), &scene);" in block
@@ -320,9 +366,7 @@ def _device(preview, monkeypatch, *, allowed):
 
 
 def test_the_call_chooses_the_engine_and_eevee_is_not_the_scenes_cycles(preview, monkeypatch):
-    """Nothing used to choose: the scene's engine was whatever a worker script
-    had left on it, which is how three verification frames ran 45-66 s each on
-    Cycles CPU. EEVEE is now what the backend asks for by default."""
+    """An explicit engine request takes precedence over the scene's engine."""
     _device(preview, monkeypatch, allowed=True)
     scene = preview.bpy.context.scene
     result = preview.start(preview.bpy.context, KEY, width=1280, height=720, engine="eevee")
@@ -457,3 +501,120 @@ def test_no_budget_never_downgrades(preview):
     result = preview.start(preview.bpy.context, KEY)
     assert "engine_downgraded" not in result["render"]
     assert preview.bpy.context.scene.render.engine == "CYCLES"
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_png_save_uses_fast_lossless_compression_and_restores_settings(preview, save_fails):
+    scene = preview.bpy.context.scene
+    settings = scene.render.image_settings
+    settings.compression = 77
+
+    def save(path, scene):
+        assert scene.render.image_settings.file_format == "PNG"
+        assert scene.render.image_settings.compression == 15
+        if save_fails:
+            raise RuntimeError("save failed")
+        Path(path).write_bytes(b"png")
+
+    preview.bpy.data.images.get.return_value = SimpleNamespace(has_data=True, save_render=save)
+    if save_fails:
+        # Blender's own message (image name, path) never leaves: only the code.
+        with pytest.raises(RuntimeError, match="^missing_pixels$"):
+            preview._read_png(scene)
+    else:
+        assert preview._read_png(scene) == b"png"
+    assert (settings.file_format, settings.compression) == ("JPEG", 77)
+
+
+def test_a_finished_render_is_read_although_has_data_says_no(preview):
+    """Blender 5.3: once the UI render job ends, the Render Result reports
+    has_data False and size [0, 0], yet save_render writes the render's pixels."""
+    preview.start(preview.bpy.context, KEY)
+    preview.bpy.data.images.get.return_value = SimpleNamespace(
+        has_data=False, size=[0, 0],
+        save_render=lambda path, scene: Path(path).write_bytes(b"pixels"))
+    preview._finish(KEY, True)
+    result = preview.poll(KEY)
+    assert result["status"] == "done"
+    assert result["image_url"] == "data:image/png;base64,cGl4ZWxz"
+
+
+def _no_pixels_save(path, scene):
+    raise RuntimeError(f"Image 'Render Result' does not have any image data: {path}")
+
+
+@pytest.mark.parametrize("render_result", [
+    None,                                                       # no Render Result at all
+    SimpleNamespace(has_data=False, save_render=_no_pixels_save),   # nothing to save
+    SimpleNamespace(has_data=False, save_render=lambda path, scene: None),  # no file
+    SimpleNamespace(has_data=False,
+                    save_render=lambda path, scene: Path(path).write_bytes(b"")),  # empty
+], ids=["missing", "save_raises", "no_file", "empty_file"])
+def test_a_render_without_pixels_is_missing_pixels(preview, render_result):
+    scene = preview.bpy.context.scene
+    preview.bpy.data.images.get.return_value = render_result
+    with pytest.raises(RuntimeError, match="^missing_pixels$"):
+        preview._read_png(scene)
+    assert scene.render.image_settings.file_format == "JPEG"
+    preview.bpy.data.images.get.side_effect = None
+    preview.start(preview.bpy.context, KEY)
+    preview._finish(KEY, True)
+    result = preview.poll(KEY)
+    assert result["status"] == "failed" and result["error"] == "preview_image_unavailable"
+    assert "Render Result" not in str(result) and "image_url" not in result
+
+
+def test_the_route_pin_is_released_and_the_scene_flushed_before_the_job_starts(preview, monkeypatch):
+    """A scene switch frees every Render's engine that is not yet flagged
+    RE_ENGINE_RENDERING (``ED_render_engine_changed`` → ``RE_FreePersistentData``).
+    The routed window is restored BEFORE the invoke, while no job thread exists, and
+    nothing evaluates a depsgraph on the main thread after the job has started.
+    Released, the context is the window's own (just evaluated) scene."""
+    order = []
+    ctx = preview.bpy.context
+    monkeypatch.setattr(preview, "_release_route_pin",
+                        lambda source, scene: order.append("release") or True)
+    ctx.view_layer.update.side_effect = lambda: order.append("flush")
+
+    def invoke(*_args, **_kwargs):
+        order.append("invoke")
+        return {"RUNNING_MODAL"}
+
+    preview.bpy.ops.render.render.side_effect = invoke
+    assert preview.start(ctx, KEY)["status"] == "running"
+    assert order == ["flush", "release", "invoke"]
+    assert set(preview.bpy.context.temp_override.call_args.kwargs) == {"window"}
+
+
+def test_an_unreleased_job_keeps_the_source_as_its_context(preview, monkeypatch):
+    monkeypatch.setattr(preview, "_release_route_pin", lambda source, scene: False)
+    ctx = preview.bpy.context
+    assert preview.start(ctx, KEY)["status"] == "running"
+    assert preview.bpy.context.temp_override.call_args.kwargs["scene"] is ctx.scene
+
+
+def test_a_start_refused_before_the_invoke_keeps_the_pin(preview, monkeypatch):
+    released = []
+    monkeypatch.setattr(preview, "_release_route_pin", lambda *a: released.append(True))
+    preview.bpy.context.scene.camera = None
+    assert preview.start(preview.bpy.context, KEY)["error"] == "camera_and_window_required"
+    assert released == []
+
+
+@pytest.mark.parametrize("same_scene,target_frame,released", [
+    (True, 1, False),    # the job renders the source itself: old order
+    (False, 7, False),   # the restored tab is on another frame: old order
+    (False, 1, True),    # the private copy, same frame: released
+])
+def test_the_pin_is_released_only_for_the_private_copy_on_the_same_frame(
+        preview, monkeypatch, same_scene, target_frame, released):
+    from mixar.modules.space_mixie_chat.core import main_thread_routing as routing
+
+    calls = []
+    monkeypatch.setattr(routing, "pin_restore_target",
+                        lambda: SimpleNamespace(frame_current=target_frame))
+    monkeypatch.setattr(routing, "release_pin", lambda reason: calls.append(reason) or True)
+    source = SimpleNamespace(frame_current=1)
+    copy = source if same_scene else SimpleNamespace(frame_current=1)
+    assert preview._release_route_pin(source, copy) is released
+    assert calls == (["native_render"] if released else [])

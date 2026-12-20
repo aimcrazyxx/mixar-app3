@@ -14,14 +14,16 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_listbase.h"
-#include "BLI_rect.h"
-#include "BLI_string.h"
+#include "BLI_listbase.hh"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
 #include "BLI_string_ref.hh"
-#include "BLI_time.h"
+#include "BLI_time.hh"
 #include "BLI_vector.hh"
 
 #include "BLF_api.hh"
+
+#include "BLT_translation.hh"
 
 #include "BKE_context.hh"
 #include "BKE_main.hh"
@@ -57,7 +59,7 @@ static SpaceMixieChat *get_space_mixie_chat(const bContext *C)
    * agent bubble reuses the chat hit-testing logic for selection. */
   if (area && (area->spacetype == SPACE_AGENT_BUBBLE))
   {
-    return static_cast<SpaceMixieChat *>(area->spacedata.first);
+    return area->spacedata.first_as<SpaceMixieChat>();
   }
   return nullptr;
 }
@@ -84,8 +86,10 @@ bool mixie_chat_layout_text_rect(const MessageLayoutData *layout, rctf *r_rect)
   r_rect->xmax = r_rect->xmin + layout->content_width;
 
   if (layout->is_markdown_content) {
-    /* Markdown content draws top-down from the bubble's top padding. */
-    r_rect->ymax = layout->y_pos + layout->bubble_height - layout->style.v_padding;
+    /* Markdown content draws top-down from the bubble's top padding,
+     * below any attachments so the thumbnail keeps the text column. */
+    r_rect->ymax = layout->y_pos + layout->bubble_height - layout->style.v_padding -
+                   layout->attachments_height;
     r_rect->ymin = r_rect->ymax - layout->text_height;
   }
   else {
@@ -119,8 +123,8 @@ static int wrapped_text_byte_offset(const char *text,
 {
   BLF_size(font_id, font_size);
 
-  const blender::Vector<blender::StringRef> lines =
-      BLF_string_wrap(font_id, text, int(wrap_width), wrap_mode);
+  blender::Vector<blender::StringRef> lines;
+  chat_ui_wrap_lines(font_id, text, int(wrap_width), wrap_mode, lines);
   if (lines.is_empty()) {
     return 0;
   }
@@ -211,6 +215,16 @@ bool mixie_chat_pos_to_text(const bContext *C,
     if (!seg_text || seg_text[0] == '\0') {
       continue;
     }
+    if (hit.layout != MarkdownTextLayout::Wrapped) {
+      ChatRunSelection selection;
+      selection.x = view_x;
+      selection.y = view_y;
+      chat_ui_select_unit(hit, seg_text, selection);
+      *r_message_index = hit.message_index;
+      *r_seg_index = hit.seg_index;
+      *r_char_offset = selection.offset;
+      return true;
+    }
     float local_x = view_x - hit.text_rect.xmin;
     float y_from_top = hit.text_rect.ymax - view_y;
     if (local_x < 0.0f) {
@@ -222,7 +236,7 @@ bool mixie_chat_pos_to_text(const bContext *C,
     const int font_id = hit.mono ? chat_ui_mono_font() : BLF_default();
     /* Code cards draw with HardLimit wrap (unbreakable tokens fold at the
      * card edge) — the mapping must wrap the same way. */
-    const BLFWrapMode wrap_mode = hit.mono ? BLFWrapMode::HardLimit : BLFWrapMode::Minimal;
+    const BLFWrapMode wrap_mode = hit.mono ? BLFWrapMode::HardLimit : CHAT_PROSE_WRAP;
     *r_message_index = hit.message_index;
     *r_seg_index = hit.seg_index;
     *r_char_offset = wrapped_text_byte_offset(seg_text,
@@ -279,7 +293,7 @@ bool mixie_chat_pos_to_text(const bContext *C,
                                               -1.0f,
                                               local_x,
                                               y_from_top,
-                                              BLFWrapMode::Minimal);
+                                              CHAT_PROSE_WRAP);
     return true;
   }
 
@@ -510,7 +524,7 @@ bool mixie_chat_handle_empty_prompt_click(bContext *C,
       wmOperatorType *ot = WM_operatortype_find("mixie_chat.insert_prompt_text", true);
       if (ot) {
         PointerRNA op_ptr = WM_operator_properties_create_ptr(ot);
-        RNA_string_set(&op_ptr, "text", rt->empty_prompts[i].text);
+        RNA_string_set(&op_ptr, "text", IFACE_(rt->empty_prompts[i].text));
         RNA_string_set(&op_ptr, "mode", g_empty_prompt_modes[i]);
         RNA_string_set(&op_ptr, "generate_type", g_empty_prompt_generate_types[i]);
         mixie_chat_call_operator_and_redraw(C, region, ot, &op_ptr);

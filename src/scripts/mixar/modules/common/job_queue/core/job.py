@@ -9,6 +9,8 @@ from enum import Enum
 import time
 import uuid
 
+from mixar.modules.common.i18n import iface_, n_
+
 
 class JobState(str, Enum):
     PENDING = "PENDING"
@@ -47,9 +49,9 @@ def download_substate_text(transferred: int, total: int, attempt: int = 0) -> st
     ``Content-Length``.
     """
     prefix = (
-        "Downloading…"
+        iface_("Downloading…")
         if attempt <= 1
-        else f"Retrying download… (attempt {attempt})"
+        else iface_("Retrying download… (attempt {attempt})").format(attempt=attempt)
     )
     if transferred <= 0:
         return prefix
@@ -77,6 +79,15 @@ class Job:
     state: JobState = JobState.PENDING
     error: str = ""
     user_message: str = ""
+    # Failure explanation beyond the one-line user_message — see
+    # core/failure_info.py (backend class, provider's own words, vendor code).
+    error_class: str = ""
+    # Who stamped ``error_class``: "backend" (apply_backend_failure) or
+    # "client" (a local submit/poll/timeout/download/import failure). Only a
+    # backend-stamped class may claim a refund (failure_info.failure_hint).
+    error_class_source: str = ""
+    error_reason: str = ""
+    vendor_code: str = ""
     # Session-relative clocks (time.monotonic, not epoch) so they survive
     # being round-tripped through a 32-bit ``bpy.props.FloatProperty`` on
     # the scene-side mirror. Epoch seconds (~1.75e9) lose ~128 s of
@@ -129,6 +140,12 @@ class Job:
     download_total_bytes: int = 0   # 0 = host sent no Content-Length
     download_attempt: int = 0
     download_started_at: float = 0.0
+    # A downloaded result whose import waits for a render to end
+    # (queue_download._finish_import): when the current hold began (monotonic,
+    # 0 = not held) and the seconds earlier holds took. The watchdog bounds
+    # the transfer, not that wait (download_elapsed).
+    import_held_since: float = 0.0
+    import_held_s: float = 0.0
 
     # Result objects (populated by on_imported)
     imported_object_names: str = ""
@@ -139,12 +156,18 @@ class Job:
     # Set once a FAILED toast has been surfaced for this job, so the queue's
     # per-notify failure sweep shows the toast exactly once (edge-detected).
     _failure_notified: bool = field(default=False, repr=False)
+    # Epoch of the last REST fallback poll (queue_manager._rest_poll_fallback),
+    # which runs only while the agent WebSocket is down. 0.0 = never.
+    _rest_polled_at: float = field(default=0.0, repr=False)
     # Identity of the agent generation that enqueued this job, stamped by
     # FeatureQueue.submit() from the window_manager side channel the backend's
     # enqueue script sets (common/utils/agent_feedback.take_agent_ref). Empty
     # for every user-initiated job — and an empty ref means no callback is
     # ever sent. See core/agent_results.py.
     agent_ref: dict = field(default_factory=dict)
+    # Who asked for this job, sent as X-Mixar-Job-Origin on submit: "user",
+    # "mixar_agent" (the in-app agent's ref) or "mcp" (an external AI app).
+    origin: str = "user"
     # Set only after the backend acknowledges the terminal outcome. The
     # independent callback outbox retries uncertain delivery after disconnect.
     _agent_reported: bool = field(default=False, repr=False)
@@ -263,6 +286,10 @@ class Job:
         if not isinstance(data, dict):
             return
 
+        from .failure_info import apply_backend_failure
+
+        apply_backend_failure(self, data)
+
         if "service" in data:
             service = str(data.get("service") or "").strip()
             if service:
@@ -281,7 +308,7 @@ class Job:
             raise ValueError("Enqueue response missing job_id")
 
     def _parse_standard_poll(
-        self, response, *, fail_message="Generation failed",
+        self, response, *, fail_message=n_("Generation failed"),
     ) -> tuple:
         """Standard poll parsing for async (file-based) jobs.
 
@@ -313,16 +340,19 @@ class Job:
             )
             return ("DONE", result_files)
         if status in FAILED_BACKEND_STATUSES:
-            error = inner.get("error", "")
+            from .failure_info import apply_backend_failure, backend_failure_message
+
+            error = inner.get("error") or ""
             if error:
-                self.error = error
+                self.error = str(error)
             elif status == "CANCELLED":
-                self.error = "Cancelled"
+                self.error = n_("Cancelled")
             elif status == "DLQ":
-                self.error = "Job failed permanently after retries"
-            self.user_message = (
-                inner.get("user_message", "") or fail_message
-            )
+                self.error = n_("Job failed permanently after retries")
+            apply_backend_failure(self, inner)
+            if status == "CANCELLED":
+                self.error_class = "cancelled"
+            self.user_message = backend_failure_message(inner, fail_message)
             return ("FAIL", [])
         return ("WAIT", [])
 
@@ -330,22 +360,28 @@ class Job:
     # UI helpers
     # ------------------------------------------------------------------ #
 
+    def download_elapsed(self, now: float) -> float:
+        """Seconds since the download began (monotonic ``now``), not counting
+        the time its import was held for a render."""
+        held = self.import_held_s + (now - self.import_held_since if self.import_held_since else 0.0)
+        return now - self.download_started_at - held
+
     def substate_text(self) -> str:
         """Human-readable secondary text for the queue UIList."""
         st = self.state
         if st == JobState.PENDING:
-            return "Pending"
+            return iface_("Pending")
         if st == JobState.RUNNING_SUBMIT:
-            return "Submitting…"
+            return iface_("Submitting…")
         if st == JobState.RUNNING_POLL:
             bs = self.backend_status
             if bs == "PENDING":
                 if self.queue_position > 0:
-                    return f"Queued (#{self.queue_position})"
-                return "Queued"
+                    return iface_("Queued (#{position})").format(position=self.queue_position)
+                return iface_("Queued")
             # No elapsed time here — row 1 of the queue UIList already
             # shows the job's running clock; a second one is confusing.
-            return "Processing"
+            return iface_("Processing")
         if st == JobState.RUNNING_DOWNLOAD:
             return download_substate_text(
                 self.download_bytes,
@@ -353,11 +389,13 @@ class Job:
                 self.download_attempt,
             )
         if st == JobState.SUCCESS:
-            return f"Done: {self.imported_object_names}" if self.imported_object_names else "Done"
+            if self.imported_object_names:
+                return iface_("Done: {names}").format(names=self.imported_object_names)
+            return iface_("Done")
         if st == JobState.FAILED:
-            return "Failed"
+            return iface_("Failed")
         if st == JobState.CANCELLED:
-            return "Cancelled"
+            return iface_("Cancelled")
         if st == JobState.PAUSED_AUTH:
-            return "Waiting for sign-in"
+            return iface_("Waiting for sign-in")
         return ""

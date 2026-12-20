@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import bpy
 
+from mixar.modules.common.i18n import data_, rpt_
 from ..constants import DIRECTOR_CAMERA_BASENAME
 from .frame_math import write_preview_range
 
@@ -43,14 +44,8 @@ def find_view3d_context(context):
     """Return ``(window, area, window_region, space)`` for a 3D viewport."""
     current_area = getattr(context, "area", None)
     current_window = getattr(context, "window", None)
-    if current_area is not None and current_area.type == 'VIEW_3D':
-        region = next(
-            (item for item in current_area.regions if item.type == 'WINDOW'),
-            None,
-        )
-        if region is not None:
-            return current_window, current_area, region, current_area.spaces.active
-
+    # Fullscreen replaces ScrAreas. Only read areas enumerated from live
+    # window screens, never a potentially freed context.area wrapper.
     best = None
     best_size = -1
     for window in getattr(context.window_manager, "windows", ()):
@@ -62,6 +57,10 @@ def find_view3d_context(context):
                 (item for item in area.regions if item.type == 'WINDOW'),
                 None,
             )
+            if region is not None and window == current_window and area == current_area:
+                return window, area, region, area.spaces.active
+            if current_window is not None and window != current_window:
+                continue
             size = area.width * area.height
             if region is not None and size > best_size:
                 best = (window, area, region, area.spaces.active)
@@ -73,10 +72,10 @@ def create_camera_from_view(context):
     """Create a native camera aligned to the current viewport."""
     target = find_view3d_context(context)
     if target is None:
-        raise RuntimeError("No 3D viewport is available")
+        raise RuntimeError(rpt_("No 3D viewport is available"))
     _window, _area, _region, space = target
-    camera_data = bpy.data.cameras.new(DIRECTOR_CAMERA_BASENAME)
-    camera = bpy.data.objects.new(DIRECTOR_CAMERA_BASENAME, camera_data)
+    camera_data = bpy.data.cameras.new(data_(DIRECTOR_CAMERA_BASENAME))
+    camera = bpy.data.objects.new(data_(DIRECTOR_CAMERA_BASENAME), camera_data)
     context.scene.collection.objects.link(camera)
     camera.matrix_world = space.region_3d.view_matrix.inverted()
     camera.data.show_passepartout = True
@@ -97,6 +96,16 @@ def remember_view(context, scene) -> None:
         "view_location": region_3d.view_location.copy(),
         "view_rotation": region_3d.view_rotation.copy(),
         "view_distance": region_3d.view_distance,
+        "camera_framing": {
+            name: tuple(value) if name == "view_camera_offset" else value
+            for name in ("view_camera_offset", "view_camera_zoom")
+            if (value := getattr(region_3d, name, None)) is not None
+        },
+        "gizmos": {
+            name: getattr(space, name)
+            for name in ("show_gizmo", "show_gizmo_object_translate", "show_gizmo_object_rotate")
+            if hasattr(space, name)
+        },
         "lock_camera": space.lock_camera,
         "local_camera": local_camera,
         # Undo can free-and-recreate the object; the name recovers it then.
@@ -134,7 +143,7 @@ def enter_director_surface(context):
     """Enter the calm viewport shell used by the native Director UI."""
     target = find_view3d_context(context)
     if target is None:
-        raise RuntimeError("No 3D viewport is available")
+        raise RuntimeError(rpt_("No 3D viewport is available"))
     _window, area, _region, space = target
     remember_view(context, context.scene)
     # Only toggle a region that is actually open: setting show_region_* to a
@@ -181,7 +190,7 @@ def enter_camera_view(context, camera, *, remember: bool = True):
     """Make *camera* the scene camera and enter lock-to-camera view."""
     target = find_view3d_context(context)
     if target is None:
-        raise RuntimeError("No 3D viewport is available")
+        raise RuntimeError(rpt_("No 3D viewport is available"))
     _window, area, _region, space = target
     if remember:
         remember_view(context, context.scene)
@@ -221,7 +230,7 @@ def enter_free_view(context):
     """Leave camera lock so navigation moves the viewpoint, not the camera."""
     target = find_view3d_context(context)
     if target is None:
-        raise RuntimeError("No 3D viewport is available")
+        raise RuntimeError(rpt_("No 3D viewport is available"))
     _window, area, _region, space = target
     space.lock_camera = False
     # Any projection that is not perspective, not just the camera's. Guarding
@@ -248,7 +257,7 @@ def enter_aerial_view(context, scene):
 
     target = find_view3d_context(context)
     if target is None:
-        raise RuntimeError("No 3D viewport is available")
+        raise RuntimeError(rpt_("No 3D viewport is available"))
     _window, area, region, space = target
     remember_view(context, scene)
 
@@ -306,7 +315,7 @@ def restore_view(context, scene) -> None:
     target = find_view3d_context(context)
     if state is None or target is None:
         return
-    _window, area, _region, space = target
+    window, area, region, space = target
     region_3d = space.region_3d
     space.lock_camera = state["lock_camera"]
     if hasattr(space, "camera"):
@@ -319,18 +328,25 @@ def restore_view(context, scene) -> None:
             # A dead reference must not strand the viewport half-restored:
             # the chrome and view restore below still have to run.
             pass
-    for name, value in state.get("chrome", {}).items():
-        if hasattr(space, name) and getattr(space, name) != value:
-            setattr(space, name, value)
-    overlay = getattr(space, "overlay", None)
-    for name, value in state.get("overlay", {}).items():
-        if overlay is not None and hasattr(overlay, name) and getattr(overlay, name) != value:
-            setattr(overlay, name, value)
+    # Region setters initialize native areas using the RNA context. Bind
+    # that context to the live target too, not a pre-fullscreen override.
+    with context.temp_override(window=window, area=area, region=region):
+        for name, value in state.get("chrome", {}).items():
+            if hasattr(space, name) and getattr(space, name) != value:
+                setattr(space, name, value)
+        overlay = getattr(space, "overlay", None)
+        for name, value in state.get("overlay", {}).items():
+            if overlay is not None and hasattr(overlay, name) and getattr(overlay, name) != value:
+                setattr(overlay, name, value)
     region_3d.view_perspective = state["view_perspective"]
     if state["view_perspective"] != 'CAMERA':
         region_3d.view_location = state["view_location"]
         region_3d.view_rotation = state["view_rotation"]
         region_3d.view_distance = state["view_distance"]
+    for name, value in state.get("camera_framing", {}).items():
+        setattr(region_3d, name, value)
+    for name, value in state.get("gizmos", {}).items():
+        setattr(space, name, value)
     # Hand the scene's preview range back: directing scoped it to a shot's
     # beats, and leaving it that way confines the user's own playback to
     # whichever shot they happened to look at last.

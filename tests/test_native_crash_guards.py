@@ -8,11 +8,15 @@ The C++ overlay cannot be compiled or driven from the standalone suite, so
 these tests read the sources and pin the shape of each guard: the bubble
 never resizes its window from inside a draw pass, every fixed-buffer slot
 string read is bounded, both chat spaces null their runtime pointer on
-file read, and the Director timeline's static timer has an exit hook.
+file read, the Director timeline's static timer has an exit hook, and the
+crash handler covers SIGBUS as well as SIGSEGV so a macOS protection fault
+still produces a crash log instead of a bare abort().
 """
 
 import re
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUBBLE = ROOT / "src/source/blender/editors/space_agent_bubble/space_agent_bubble.cc"
@@ -21,6 +25,9 @@ UI_TYPES = ROOT / "src/source/blender/editors/space_mixie_chat/mixie_chat_ui_typ
 SLOT_PROPS = ROOT / "src/scripts/mixar/modules/space_mixie_chat/ui/properties/chat_slot_types.py"
 TIMELINE = ROOT / "src/source/blender/editors/space_view3d/view3d_director_timeline.cc"
 MESSAGES = ROOT / "src/source/blender/editors/space_mixie_chat/mixie_chat_messages.cc"
+SIGNALS = ROOT / "src/source/creator/creator_signals.cc"
+CREATOR = ROOT / "src/source/creator/creator.cc"
+UPSTREAM_SIGNALS = ROOT / "upstream/source/creator/creator_signals.cc"
 
 
 def _fn(src: str, name: str) -> str:
@@ -138,3 +145,132 @@ def test_code_copy_collector_forgets_a_freed_runtime():
     src = MESSAGES.read_text(encoding="utf-8")
     free_fn = _fn(src, "void mixie_chat_free_runtime")
     assert free_fn.index("mixie_chat_code_hits_forget(rt);") < free_fn.index("MEM_delete(rt);")
+
+
+def test_crash_handler_covers_sigbus_as_well_as_sigsegv():
+    """A protection fault must reach Blender's crash handler.
+
+    Upstream registers ``sig_handle_crash_fn`` for SIGSEGV only. A wild
+    pointer that lands on a *protected* rather than an unmapped page raises
+    SIGBUS instead, which on Apple Silicon is the common case: the kernel
+    reserves a 384 GB PROT_NONE range that garbage pointers routinely fall
+    into. Without this registration the fault reached BLI_mmap's SIGBUS
+    handler, which had no previous handler to chain to and called abort(),
+    so the session died with no .crash.txt, no native backtrace and no
+    Python backtrace.
+    """
+    src = SIGNALS.read_text()
+    setup = _fn(src, "void main_signal_setup")
+
+    # Both live in the POSIX branch, inside the --disable-crash-handler gate.
+    guard = setup.index("if (app_state.signal.use_crash_handler)")
+    win = setup.index("#  ifdef WIN32", guard)
+    posix = setup.index("#  else", win)
+    endif = setup.index("#  endif", posix)
+    posix_branch = setup[posix:endif]
+    assert "signal(SIGSEGV, sig_handle_crash_fn);" in posix_branch
+    assert "signal(SIGBUS, sig_handle_crash_fn);" in posix_branch
+
+
+def test_crash_handler_is_registered_before_any_file_is_read():
+    """BLI_mmap chains to whoever held SIGBUS first.
+
+    BLI_mmap installs its own SIGBUS handler on the first memory-mapped
+    .blend read and falls back to the handler it displaced. Registering from
+    main_signal_setup(), which runs before WM_init and so before any file is
+    read, keeps mapped-file fault recovery in charge of its own faults and
+    hands us only the ones it does not own. Reversing that order would
+    clobber it.
+    """
+    creator = CREATOR.read_text()
+    assert "main_signal_setup();" in creator
+    assert creator.index("main_signal_setup();") < creator.index("WM_init(")
+
+
+def test_signals_overlay_tracks_the_pinned_upstream():
+    """The overlay is upstream's file plus one registration, nothing else.
+
+    A stale copy of this file (an older Blender's version laid over a newer
+    pin) silently drops upstream fixes to the crash handler, so the overlay
+    must differ from the pinned upstream only by its SPDX line and the
+    SIGBUS block.
+    """
+    if not UPSTREAM_SIGNALS.exists():
+        pytest.skip("upstream submodule not checked out")
+    overlay = SIGNALS.read_text()
+    upstream = UPSTREAM_SIGNALS.read_text()
+    overlay = overlay.replace(
+        " * SPDX-FileCopyrightText: 2026 Adeveda Enterprises Private Limited\n", "", 1
+    )
+    overlay = re.sub(
+        r"    /\* MIXAR:.*?\*/\n    signal\(SIGBUS, sig_handle_crash_fn\);\n",
+        "",
+        overlay,
+        count=1,
+        flags=re.DOTALL,
+    )
+    overlay = overlay.replace(
+        '#  include "mixar_crash_info.h" /* MIXAR: crash symbolication block. */\n', "", 1
+    )
+    overlay = re.sub(
+        r"  /\* MIXAR: images, debug ids.*?\*/\n  mixar_crash_info_write\(fp, os_info\);\n",
+        "",
+        overlay,
+        count=1,
+        flags=re.DOTALL,
+    )
+    assert overlay == upstream
+
+
+ACTION_ITERATORS = ROOT / "src/source/blender/animrig/intern/action_iterators.cc"
+WM_FILES = ROOT / "src/source/blender/windowmanager/intern/wm_files.cc"
+MODULES = ROOT / "src/scripts/mixar/modules"
+
+
+def test_action_slot_iterators_ensure_a_fresh_armature_pose():
+    """``NlaStrip.action_slot`` on a fresh ``bpy.data.objects.new()`` armature
+    walked ``object.pose->chanbase`` with no pose and segfaulted (cs-go-3 run,
+    28 Oct). Both iterators must create the missing pose before walking it."""
+    src = ACTION_ITERATORS.read_text()
+    assert src.count("object.pose->chanbase") == 2
+    assert src.count("BKE_pose_ensure(nullptr, &object, arm, /*do_id_user=*/DEG_is_original(&object));") == 2
+    for body in src.split("object.pose->chanbase")[:-1]:
+        assert "BKE_pose_ensure(nullptr, &object, arm, /*do_id_user=*/DEG_is_original(&object));" in body
+
+
+def test_autosave_runs_under_the_passive_agent_modals():
+    """The agent viewport lock and undo shield are modal for a whole turn; an
+    autosave that waits on every modal operator never ran during a turn."""
+    body = _fn(WM_FILES.read_text(), "void wm_autosave_timer")
+    assert "!wm_autosave_modal_op_is_passive(handler->op)" in body
+    passive = re.search(r"passive_idnames\[\] = \{(.*?)\};", WM_FILES.read_text(), re.S).group(1)
+    idnames = re.findall(r'"([A-Z0-9_]+)_OT_(\w+)"', passive)
+    assert {"MIXAR_OT_agent_viewport_block", "MIXIE_CHAT_OT_undo_shield",
+            "MIXAR_OT_credits_banner"} <= {f"{p}_OT_{n}" for p, n in idnames}
+    py = "\n".join(p.read_text() for p in MODULES.rglob("*.py"))
+    cc = "\n".join(p.read_text(errors="ignore") for p in WM_FILES.parents[2].rglob("*.cc"))
+    for prefix, name in idnames:
+        # A Python operator `mixar.agent_viewport_block` is `MIXAR_OT_agent_viewport_block`
+        # in C++; a rename on either side would silently starve autosave again.
+        # The tour's bl_idname is a constant (`OP_TOUR`); native ones are C idnames.
+        assert (f'bl_idname = "{prefix.lower()}.{name}"' in py
+                or f'"{prefix.lower()}.{name}"' in py
+                or f'ot->idname = "{prefix}_OT_{name}"' in cc), (prefix, name)
+
+
+def test_crash_log_gets_the_symbolication_block_after_the_backtrace():
+    """Every crash log carries images, debug ids and raw frame addresses.
+
+    The block goes after Blender's own backtrace and before the Python
+    backtrace, so older readers that stop at "# Python backtrace" still parse
+    the log, and it is written for every platform (``os_info`` is the
+    Windows exception context).
+    """
+    src = SIGNALS.read_text()
+    generate = _fn(src, "static void crashlog_file_generate")
+    backtrace = generate.index("BLI_system_backtrace_with_os_info(fp, os_info);")
+    block = generate.index("mixar_crash_info_write(fp, os_info);")
+    python = generate.index("BPY_python_backtrace(fp);")
+    assert backtrace < block < python
+    cmake = (ROOT / "src/source/creator/CMakeLists.txt").read_text()
+    assert "mixar_crash_info.cc" in cmake

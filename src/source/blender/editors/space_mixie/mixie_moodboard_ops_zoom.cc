@@ -11,6 +11,8 @@
 #include "mixie_moodboard_ops_common.hh"
 #include "mixie_moodboard_node_layout.hh"
 
+#include "BLT_translation.hh"
+
 #include "DNA_windowmanager_types.h"
 #include "DNA_workspace_types.h"
 
@@ -216,7 +218,8 @@ static wmOperatorStatus moodboard_frame_exec(bContext *C, wmOperator *op)
   if (!moodboard_content_bounds(&scene_ptr, selected_only, &bounds)) {
     BKE_report(op->reports,
                RPT_INFO,
-               selected_only ? "Nothing selected to frame" : "The board is empty");
+               /* N_: BKE_report translates the message it is given. */
+               selected_only ? N_("Nothing selected to frame") : N_("The board is empty"));
     return OPERATOR_CANCELLED;
   }
 
@@ -266,14 +269,14 @@ static wmOperatorStatus moodboard_ensure_visible_exec(bContext *C, wmOperator *o
   const bool drawer_live = drawer_amount >= MIXIE_MOODBOARD_DRAWER_ACTIVE_AMOUNT ||
                            (drawer_target_prop && RNA_property_int_get(&wm_ptr, drawer_target_prop));
 
-  for (wmWindow *win = static_cast<wmWindow *>(wm->windows.first); win; win = win->next) {
+  for (wmWindow *win = wm->windows.first_as<wmWindow>(); win; win = win->next) {
     bScreen *screen = WM_window_get_active_screen(win);
     if (!screen) {
       continue;
     }
     const WorkSpace *workspace = WM_window_get_active_workspace(win);
     const bool zen = workspace != nullptr && STREQ(workspace->id.name + 2, "Zen Mode");
-    for (ScrArea *area = static_cast<ScrArea *>(screen->areabase.first); area; area = area->next)
+    for (ScrArea *area = screen->areabase.first_as<ScrArea>(); area; area = area->next)
     {
       const bool mixie_canvas = area->spacetype == SPACE_MIXIE;
       const bool drawer_canvas = zen && drawer_live && area->spacetype == SPACE_VIEW3D;
@@ -281,13 +284,13 @@ static wmOperatorStatus moodboard_ensure_visible_exec(bContext *C, wmOperator *o
         continue;
       }
       if (mixie_canvas) {
-        SpaceMixie *smixie = static_cast<SpaceMixie *>(area->spacedata.first);
+        SpaceMixie *smixie = area->spacedata.first_as<SpaceMixie>();
         if (!smixie || smixie->mode != MIXIE_MODE_MOODBOARD) {
           continue;
         }
       }
       const int want_region = mixie_canvas ? RGN_TYPE_WINDOW : RGN_TYPE_TOOL_PROPS;
-      for (ARegion *region = static_cast<ARegion *>(area->regionbase.first); region;
+      for (ARegion *region = area->regionbase.first_as<ARegion>(); region;
            region = region->next)
       {
         if (region->regiontype != want_region) {

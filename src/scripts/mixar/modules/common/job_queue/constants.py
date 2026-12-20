@@ -4,11 +4,14 @@
 
 """Constants for the job queue framework."""
 
-# Re-export poll constants from hunyuan to keep one source of truth.
-from mixar.modules.hunyuan.constants import (
-    MAX_POLL_DURATION,
-    MAX_CONSECUTIVE_POLL_ERRORS,
-)
+# Client-side ceiling on the waiting-for-the-backend phase. It must stay >= the
+# backend's own budgets (job_queue_configs: default_queue_timeout_s +
+# default_execution_timeout_s), or the client cancels a job the user has already
+# paid for while the backend is still working on it.
+MAX_POLL_DURATION = 3600.0  # 60 minutes
+
+# Maximum consecutive poll errors before marking job as FAILED
+MAX_CONSECUTIVE_POLL_ERRORS = 5
 
 # Auth watcher poll interval (seconds)
 AUTH_RETRY_INTERVAL_S = 5.0
@@ -29,6 +32,8 @@ FEATURE_VIDEO_GEN = "video_gen"
 # movie out. Its own queue bucket so the Video Gen footer never reports an
 # upscale as a generation in progress.
 FEATURE_VIDEO_UPSCALE = "video_upscale"
+# Image Upscale (Topaz on fal) — one Moodboard still in, an upscaled still out.
+FEATURE_IMAGE_UPSCALE = "image_upscale"
 FEATURE_LOOKDEV360 = "lookdev360"
 # PBR Generation (Tripo /v3/models/texture) — client queue bucket. Distinct
 # from FEATURE_LOOKDEV360 (self-hosted Hunyuan PBR maps → fill layers): this
@@ -41,9 +46,14 @@ FEATURE_MESH_SEGMENT = "mesh_segment"
 # which keys on the job label.
 FEATURE_TRIPO_SEGMENT = "tripo_segment"
 FEATURE_SMART_SEGMENT = "smart_segment"
+# Tripo Smart UV (/v3/mesh/uv) — re-unwrap a mesh's UVs.
+FEATURE_TRIPO_UV = "tripo_uv"
 FEATURE_SCENE_RECON = "scene_recon"
 FEATURE_MATGEN = "matgen"
 FEATURE_BRUSH_GEN = "brush_gen"
+# Layer-mask generation: also a brush_gen backend job (purpose="layer_mask"),
+# but its own client queue so it never locks the brush panel and vice versa.
+FEATURE_LAYER_MASK_GEN = "layer_mask_gen"
 FEATURE_LOOKDEV = "lookdev"
 FEATURE_SCENE_GEN_EXP_LABELS = "scene_gen_exp_labels"
 FEATURE_WORLD_LABS = "world_labs"
@@ -63,12 +73,13 @@ DOWNLOAD_SOCKET_TIMEOUT_S = 120.0
 #
 # Sizing: the biggest mesh this client ever moves is 200 MB (hunyuan
 # MAX_FILE_SIZE_TOPOLOGY) and a textured Hunyuan Pro GLB comes back in the tens
-# of MB. 600 s covers ~150 MB at 250 KB/s (a 2 Mbit/s effective home line) or
-# ~50 MB at 85 KB/s. Slower than that floor is a stall, not a slow connection,
-# and the user is better served by a failure they can retry than by an
-# unbounded spinner holding a concurrency slot. It also bounds a job's whole
-# worst case at ~70 min, since MAX_POLL_DURATION (3600 s) is the other half.
-DOWNLOAD_TOTAL_DEADLINE_S = 600.0
+# of MB. 1800 s covers ~150 MB at 85 KB/s or ~30 MB at 17 KB/s (an 18.9 MB GLB
+# died at 10.3 MB on a ~17 KB/s line under the old 600 s, mixar-backend#2055).
+# Slower than that floor is a stall, not a slow connection, and the user is
+# better served by a failure they can retry than by an unbounded spinner
+# holding a concurrency slot. It also bounds a job's whole worst case at
+# ~90 min, since MAX_POLL_DURATION (3600 s) is the other half.
+DOWNLOAD_TOTAL_DEADLINE_S = 1800.0
 
 # Retry budget for one transfer. Connection resets, read timeouts, 5xx/408/429
 # and truncated bodies are retried; a 4xx is not (a presigned S3 URL that 403s
@@ -145,10 +156,12 @@ __all__ = (
     "FEATURE_HUNYUAN_RAPID",
     "FEATURE_HUNYUAN_PART",
     "FEATURE_HUNYUAN_UV",
+    "FEATURE_TRIPO_UV",
     "FEATURE_MODEL_3D",
     "FEATURE_IMAGEGEN",
     "FEATURE_VIDEO_GEN",
     "FEATURE_VIDEO_UPSCALE",
+    "FEATURE_IMAGE_UPSCALE",
     "FEATURE_LOOKDEV360",
     "FEATURE_PBR_GEN",
     "FEATURE_SCENE_GEN",
@@ -156,6 +169,7 @@ __all__ = (
     "FEATURE_SCENE_RECON",
     "FEATURE_MATGEN",
     "FEATURE_BRUSH_GEN",
+    "FEATURE_LAYER_MASK_GEN",
     "FEATURE_LOOKDEV",
     "FEATURE_SCENE_GEN_EXP_LABELS",
     "FEATURE_WORLD_LABS",

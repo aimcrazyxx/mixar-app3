@@ -32,8 +32,8 @@ from mixar.modules.common.analytics.constants import EVENT_BUBBLE_EXPAND
 from mixar.modules.common.analytics.bubble_events import capture_bubble_state
 
 
-# Every operator here drives a native window-state operator that only exists
-# on macOS and Windows (see BUBBLE_WINDOW_CONTROLS_SUPPORTED). Elsewhere the
+# Every operator here drives native desktop window controls
+# (see BUBBLE_WINDOW_CONTROLS_SUPPORTED). On unsupported platforms the
 # native side returns CANCELLED without touching a window, so these gate
 # themselves rather than running their side effects around a call that will
 # not do anything:
@@ -78,6 +78,18 @@ class MIXAR_OT_bubble_close(Operator):
             return False
         space = getattr(context, "space_data", None)
         return space is not None and space.type == 'AGENT_BUBBLE'
+
+    def invoke(self, context, event):
+        # Escape while Sketch is armed finishes Sketch (mixar.scribble_done,
+        # a later item in this same Window keymap). Whichever item registered
+        # first won, so over the pill or island Escape minimised the bubble
+        # (CANCELLED on the pill, which still ends the keymap) instead.
+        from mixar.modules.space_mixie_chat.core.sketch_escape import (
+            escape_belongs_to_sketch,
+        )
+        if escape_belongs_to_sketch(context, event):
+            return {'PASS_THROUGH'}
+        return self.execute(context)
 
     def execute(self, context):
         if _tour_wants_exit_dialog():

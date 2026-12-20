@@ -67,10 +67,12 @@ class UpdateStateManager:
         self._install_state: InstallState = InstallState.IDLE
         self._installer_path: str = ""
         self._install_error: str = ""
+        self._install_retryable: bool = True
         self._blocked_reason: str = ""
         self._downloaded_bytes: int = 0
         self._total_bytes: int = 0
         self._signature_verified: bool = False
+        self._signer_thumbprint: str = ""
         self._install_requested: bool = False
 
     # ------------------------------------------------------------------
@@ -135,6 +137,12 @@ class UpdateStateManager:
             return self._install_error
 
     @property
+    def install_retryable(self) -> bool:
+        """A fresh download could fix the failure (offer Retry)."""
+        with self._lock:
+            return self._install_retryable
+
+    @property
     def blocked_reason(self) -> str:
         """Why this install can't self-update (empty when it can)."""
         with self._lock:
@@ -144,6 +152,14 @@ class UpdateStateManager:
     def signature_verified(self) -> bool:
         with self._lock:
             return self._signature_verified
+
+    @property
+    def signer_thumbprint(self) -> str:
+        """The verified signer the helper pins: the certificate thumbprint
+        on Windows, the running app's Team ID on macOS (empty when
+        unverified)."""
+        with self._lock:
+            return self._signer_thumbprint
 
     @property
     def install_requested(self) -> bool:
@@ -182,21 +198,25 @@ class UpdateStateManager:
             self._downloaded_bytes = transferred
             self._total_bytes = total
 
-    def set_ready(self, installer_path: str, signature_verified: bool) -> None:
+    def set_ready(
+        self, installer_path: str, signature_verified: bool, signer_thumbprint: str = "",
+    ) -> None:
         with self._lock:
             self._install_state = InstallState.READY
             self._installer_path = installer_path
             self._signature_verified = signature_verified
+            self._signer_thumbprint = signer_thumbprint if signature_verified else ""
             self._install_error = ""
 
     def set_installing(self) -> None:
         with self._lock:
             self._install_state = InstallState.INSTALLING
 
-    def set_install_failed(self, message: str) -> None:
+    def set_install_failed(self, message: str, retryable: bool = True) -> None:
         with self._lock:
             self._install_state = InstallState.FAILED
             self._install_error = message
+            self._install_retryable = retryable
             self._installer_path = ""
 
     def set_install_unsupported(self, reason: str) -> None:

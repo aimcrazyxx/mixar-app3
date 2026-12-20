@@ -4,8 +4,8 @@
 /** Flat Zen scene-toolbar controls. Native layout, RNA and operators own input. */
 #include "../interface_intern.hh"
 #include "../interface_mixar_card_paint.hh"
-#include "BLI_math_vector.h"
-#include "BLI_string.h"
+#include "BLI_math_vector_c.hh"
+#include "BLI_string.hh"
 #include "RNA_access.hh"
 #include "UI_interface_icons.hh"
 #include "UI_mixar.hh"
@@ -14,8 +14,11 @@
 #include "UI_mixar_theme.hh"
 #include "WM_types.hh"
 #include "toolbar.hh"
+#include "scenes_toggle.hh"
+#include "cinema_label.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace blender::ui {
@@ -25,7 +28,10 @@ using namespace mixar_chrome;
 bool same_group(const Button &a, const Button &b)
 {
   return a.alignnr != 0 && a.alignnr == b.alignnr &&
-         b.mixar_style.component == MixarComponent::Toolbar &&
+         (b.mixar_style.component == MixarComponent::Toolbar ||
+          (a.mixar_style.theme == MixarTheme::Zen &&
+           a.block->name == "VIEW3D_HT_tool_header" &&
+           ELEM(b.type, ButtonType::Color, ButtonType::Num, ButtonType::NumSlider))) &&
          !(b.flag & (UI_HIDDEN | UI_SCROLLED));
 }
 
@@ -57,6 +63,32 @@ void icon(const int id, const float x, const float y, const uchar *color, const 
 {
   icon_draw_ex(x, y, id, 1.0f, 1.0f, 0.0f, color, false, nullptr, false, size / 16.0f);
 }
+
+/** The floating Zen bar's light Brightness slider (Point/Area/Spot W, Sun W/m^2). */
+bool adaptive_light_energy(const Button &button)
+{
+  if (button.block->name != "VIEW3D_HT_tool_header" ||
+      button.mixar_style.theme != MixarTheme::Zen || !button.rnaprop || !button.rnapoin.type ||
+      !STREQ(RNA_property_identifier(button.rnaprop), "energy"))
+  {
+    return false;
+  }
+  const char *owner = RNA_struct_identifier(button.rnapoin.type);
+  return STREQ(owner, "PointLight") || STREQ(owner, "AreaLight") ||
+         STREQ(owner, "SpotLight") || STREQ(owner, "SunLight");
+}
+
+/** Brightness reads as "5000 W" / "12.5" / "3.00": large wattages need no
+ * thousandths, and the native string keeps units. Typing still edits the
+ * full-precision value, because this only runs when no edit string exists. */
+std::string adaptive_light_energy_label(Button &button)
+{
+  const double value = std::abs(button_value_get(&button));
+  const int precision = value >= 100.0 ? 0 : value >= 10.0 ? 1 : 2;
+  char str[UI_MAX_DRAW_STR];
+  button_string_get_ex(&button, str, sizeof(str), precision, false, nullptr);
+  return str;
+}
 }  // namespace
 
 bool mixar_toolbar_sample_range(Button &button)
@@ -77,6 +109,12 @@ bool mixar_toolbar_sample_range(Button &button)
            (STREQ(property, "taa_render_samples") || STREQ(property, "taa_samples"))) {
     maximum = 256.0f;
   }
+  else if (adaptive_light_energy(button)) {
+    maximum = STREQ(owner, "SunLight") ? 10.0f : 5000.0f;
+    button.softmin = 0.0f;
+    button.softmax = maximum;
+    return true;
+  }
   else {
     return false;
   }
@@ -89,6 +127,19 @@ bool mixar_toolbar_sample_range(Button &button)
 
 bool mixar_toolbar_draw(Button &button, uiWidgetColors &colors, const rcti &bounds)
 {
+  if (mixar_scenes_toggle_is_button(button)) {
+    mixar_scenes_toggle_draw(button, bounds);
+    return false;
+  }
+  const bool adaptive = button.mixar_style.theme == MixarTheme::Zen &&
+                        button.block->name == "VIEW3D_HT_tool_header";
+  const uchar *toolbar_background = mixar_theme_color_ptr(MixarThemeSlot::ToolbarBackground);
+  const uchar *toolbar_border = mixar_theme_color_ptr(MixarThemeSlot::ToolbarBorder);
+  const uchar *toolbar_primary = mixar_theme_color_ptr(MixarThemeSlot::ToolbarPrimary);
+  const uchar *toolbar_primary_border = mixar_theme_color_ptr(MixarThemeSlot::ToolbarPrimaryBorder);
+  const uchar *toolbar_text = mixar_theme_color_ptr(MixarThemeSlot::ToolbarText);
+  const uchar *toolbar_muted = mixar_theme_color_ptr(MixarThemeSlot::ToolbarMuted);
+  const uchar *toolbar_selected = mixar_theme_color_ptr(MixarThemeSlot::ToolbarSelected);
   const float u = UI_SCALE_FAC;
   const bool disabled = (button.flag & (BUT_DISABLED | BUT_INACTIVE)) != 0;
   const bool primary = button.mixar_style.variant == MixarVariant::Primary;
@@ -96,7 +147,7 @@ bool mixar_toolbar_draw(Button &button, uiWidgetColors &colors, const rcti &boun
                       (STREQ(button.optype->idname, "MIXAR_OT_director_enter") ||
                        STREQ(button.optype->idname, "MIXAR_OT_director_finish"));
   const bool ghost = button.mixar_style.variant == MixarVariant::Ghost;
-  const bool compact = ghost && button.str.empty();
+  const bool compact = !adaptive && ghost && button.str.empty();
   const MixarInteraction motion = mixar_button_motion(button);
   const uchar *text_color = disabled ? toolbar_muted : toolbar_text;
   copy_v4_v4_uchar(colors.text, text_color);
@@ -114,18 +165,25 @@ bool mixar_toolbar_draw(Button &button, uiWidgetColors &colors, const rcti &boun
   const float radius = (compact ? 5.0f : 8.0f) * u;
   if (first) {
     if (cinema) {
-      MIXAR_THEME_LOAD(top, CinemaBrandTop);
-      MIXAR_THEME_LOAD(bottom, CinemaBrandBottom);
-      MIXAR_THEME_LOAD(active, CinemaPillOnB);
-      /* Keep the banner's ramp in both states; brighten its green when active. */
-      interp_v4_v4v4(top, top, active, motion.selected * 0.65f);
-      draw_roundbox_corner_set(CNR_ALL);
-      draw_roundbox_4fv_ex(&group, top, bottom, 1.0f, nullptr, 0.0f, radius);
+      const float emphasis = motion.hover + (1.0f - motion.hover) * motion.press;
+      mixar_cinema_background(group, motion.selected, emphasis);
     }
     else {
-      mixar_card_fill_round(&group, radius, primary ? toolbar_primary : toolbar_background);
+      mixar_card_fill_round(&group, radius,
+                            adaptive ? mixar_theme_color_ptr(MixarThemeSlot::Gray700) :
+                            primary ? toolbar_primary : toolbar_background);
+      mixar_card_outline_round(
+          &group, radius, primary ? toolbar_primary_border : toolbar_border, 1);
     }
-    mixar_card_outline_round(&group, radius, primary ? toolbar_primary_border : toolbar_border, 1);
+  }
+
+  /* The adaptive bar has a solid outer container and inset section controls.
+   * Native button bounds still own popover placement, focus and hit testing. */
+  if (adaptive && button.type == ButtonType::Popover) {
+    rctf inset = cell;
+    BLI_rctf_pad(&inset, -6.0f * u, -6.0f * u);
+    mixar_card_fill_round(&inset, 5.0f * u,
+                         mixar_theme_color_ptr(MixarThemeSlot::Input));
   }
 
   if (button.type == ButtonType::Label) {
@@ -139,12 +197,13 @@ bool mixar_toolbar_draw(Button &button, uiWidgetColors &colors, const rcti &boun
     rctf feedback = cell;
     const float inset = ghost && !compact ? 4.0f * u : 1.0f * u;
     BLI_rctf_pad(&feedback, -inset, -inset);
-    const uchar *selected = compact ? toolbar_shading_selected :
-                                     primary ? cinema_pill_fill_on_b : toolbar_primary;
+    const uchar *selected = compact ? toolbar_selected :
+                            primary ? mixar_theme_color_ptr(MixarThemeSlot::Selected) :
+                                      toolbar_primary;
     if (motion.selected > 0.0f && !cinema) {
       mixar_card_fill_round(&feedback, 3.0f * u, selected, motion.selected);
     }
-    if (motion.hover > 0.0f) {
+    if (motion.hover > 0.0f && !cinema) {
       mixar_card_fill_round(&feedback, 3.0f * u, toolbar_text, motion.hover * 0.07f);
     }
   }
@@ -162,18 +221,31 @@ bool mixar_toolbar_draw(Button &button, uiWidgetColors &colors, const rcti &boun
 
   if (ELEM(button.type, ButtonType::Num, ButtonType::NumSlider)) {
     const float cy = BLI_rctf_cent_y(&cell);
-    const float x0 = cell.xmin + 12 * u, x1 = cell.xmax - 44 * u;
+    const std::string value = adaptive_light_energy(button) ? adaptive_light_energy_label(button) :
+                                                              button.drawstr;
+    /* The value owns a right-aligned column the track never enters. Lights reserve
+     * one fixed column ("5000" wide) so Point, Spot, Area and Sun tracks match
+     * and dragging never moves the track end; wider text (a typed 100000) still
+     * pushes the track left instead of drawing over it. The gap clears the
+     * thumb, which extends 2u past the track end at full value. */
+    const float reserve = adaptive_light_energy(button) ?
+                              float(fontstyle_string_width(&font, "00000")) :
+                              0.0f;
+    const float value_width = std::max(reserve,
+                                       float(fontstyle_string_width(&font, value.c_str())));
+    const float x0 = cell.xmin + 12 * u;
+    const float x1 = std::min(cell.xmax - 44 * u, float(text.xmax) - value_width - 8 * u);
     if (x1 > x0) {
-      rctf track{x0, x1, cy - 0.5f * u, cy + 0.5f * u};
-      mixar_card_fill_round(&track, 0, toolbar_border);
+      rctf track{x0, x1, cy - (adaptive ? 1.0f : 0.5f) * u, cy + (adaptive ? 1.0f : 0.5f) * u};
+      mixar_card_fill_round(&track, 0, adaptive ? toolbar_muted : toolbar_border);
       const double span = double(button.softmax) - button.softmin;
       const float factor = span > 0 ? std::clamp(
           float((button_value_get(&button) - button.softmin) / span), 0.0f, 1.0f) : 0.0f;
       const float x = x0 + (x1 - x0) * factor;
       rctf thumb{x - 2 * u, x + 2 * u, cy - 7 * u, cy + 7 * u};
-      mixar_card_fill_round(&thumb, u, toolbar_border);
+      mixar_card_fill_round(&thumb, u, adaptive ? toolbar_text : toolbar_border);
     }
-    mixar_card_draw_text(font, &text, button.drawstr.c_str(), text_color, UI_STYLE_TEXT_RIGHT);
+    mixar_card_draw_text(font, &text, value.c_str(), text_color, UI_STYLE_TEXT_RIGHT);
     return false;
   }
   if (button.str.empty() && button.icon) {
@@ -205,6 +277,11 @@ bool mixar_toolbar_draw(Button &button, uiWidgetColors &colors, const rcti &boun
   }
   /* Standalone actions center their label inside equal horizontal padding.
    * Menus retain their left label and reserved trailing chevron. */
+  if (cinema) {
+    /* The shared painter owns its padding, exactly as in the Engine host. */
+    mixar_cinema_label(bounds, label.c_str(), motion.selected, disabled, button.icon);
+    return false;
+  }
   mixar_card_draw_text(font, &text, label.c_str(), text_color,
                        (ghost || (primary && !menu)) && button.type != ButtonType::Label ?
                            UI_STYLE_TEXT_CENTER : UI_STYLE_TEXT_LEFT);

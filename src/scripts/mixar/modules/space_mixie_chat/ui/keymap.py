@@ -50,6 +50,19 @@ def _register_voice_push_to_talk(kc):
 
 
 def register():
+    """Commit the full set, or remove every item before bootstrap retries.
+
+    UI discovery can reach this module before abort_session's RNA properties
+    exist. A partial list must never masquerade as successful registration.
+    """
+    try:
+        _register_keymaps()
+    except Exception:
+        unregister()
+        raise
+
+
+def _register_keymaps():
     """Register keymap for Mixie Chat space."""
     if addon_keymaps:
         return  # Already registered — prevents double-registration on timer retry
@@ -92,6 +105,18 @@ def register():
             logger.debug("Registered global Ctrl+Shift+M shortcut for quick prompt (Windows/Linux)")
 
         addon_keymaps.append((km_window, kmi))
+
+        # Escape while Sketch is armed finishes it, as Done does. The pill and
+        # island are their own OS windows (the pill has only a header region),
+        # so the viewport freeze's window modal never sees a key pressed there.
+        # A Window-keymap item reaches every window; its poll is "Sketch
+        # armed", so Escape passes through to everything else otherwise.
+        kmi_sketch_done = km_window.keymap_items.new(
+            'mixar.scribble_done',
+            type='ESC',
+            value='PRESS',
+        )
+        addon_keymaps.append((km_window, kmi_sketch_done))
 
         # Register Mixie Chat space-specific shortcuts
         km_mixie = kc.keymaps.new(name='Agent Chat', space_type='AGENT_BUBBLE', region_type='WINDOW')
@@ -171,6 +196,7 @@ def register():
             value='PRESS',
         )
         addon_keymaps.append((km_mixie, kmi_abort))
+        kmi_abort.properties.origin = 'escape_key'
         logger.debug("Registered Escape shortcut for abort")
 
         # Text selection (click-drag) + copy (Cmd/Ctrl+C) in the message area.
@@ -211,7 +237,9 @@ def register():
 
 def unregister():
     """Unregister keymap for Mixie Chat space."""
-    for km, kmi in addon_keymaps:
+    if bpy.app.timers.is_registered(register):
+        bpy.app.timers.unregister(register)
+    for km, kmi in reversed(addon_keymaps):
         km.keymap_items.remove(kmi)
     addon_keymaps.clear()
     logger.debug("Unregistered keymap")

@@ -9,6 +9,9 @@ import bpy
 from bpy.types import Operator
 
 from mixar.modules.common.generation_params.core.bounds import integer_window
+from mixar.modules.common.generation_params.core.draw import draw_model_description
+from mixar.modules.common.generation_params.core.multi_select import draw_multi_select
+from mixar.modules.moodboard.core.node_schema import node_model_slug, node_service_key
 from mixar.modules.moodboard.core.parameter_help import parameter_help, parameter_specs
 
 from mixar.modules.moodboard.constants import GRAPH_NODE_ID_MAXLEN
@@ -21,7 +24,12 @@ from mixar.modules.moodboard.ui.sidebar_ui_helpers import (
     draw_input,
     draw_section_box,
     draw_toggle,
+    draw_tooltip,
 )
+
+
+# Space between stacked fields so captions read as belonging to their control.
+FIELD_GAP = 0.6
 
 
 def _popup_node(context, node_id):
@@ -66,19 +74,25 @@ def _clamp_numeric_settings(node):
                 parameter.value_float = bounded
 
 
+MODE_HELP = "The kind of generation this node runs."
+MODEL_HELP = "The AI model this node generates with."
+
+
 def _draw_parameter(layout, parameter, spec=None):
+    """Caption over the control for every kind; hover either for help."""
     label = parameter.label or parameter.name.replace('_', ' ').title()
     kind = parameter.parameter_type
-    field = layout.column(align=True)
-    caption = field.row(align=True)
-    if kind == 'BOOLEAN':
-        draw_toggle(caption, parameter, 'value_boolean', text=label)
-    else:
-        caption.label(text=label)
-    info = caption.operator('mixie.moodboard_parameter_info', text='', icon='INFO', emboss=False)
-    info.details = parameter_help(parameter, spec)
-    if kind == 'BOOLEAN':
+    if kind == 'ARRAY':
+        # Caption, summary and the filterable tick list in one shared widget.
+        field = layout.column(align=True)
+        draw_multi_select(field, parameter, 'choices', 'active_choice', label)
+        draw_tooltip(field, parameter_help(parameter, spec))
         return
+    field = layout.column(align=True)
+    field.label(text=label)
+    if kind == 'BOOLEAN':
+        draw_toggle(field, parameter, 'value_boolean',
+                    text="On" if parameter.value_boolean else "Off")
     elif kind == 'ENUM':
         draw_dropdown(field, parameter, 'value_enum', text="")
     elif kind in {'INTEGER', 'FLOAT'}:
@@ -87,9 +101,11 @@ def _draw_parameter(layout, parameter, spec=None):
             field.mixar_style(component='NUMBER')
     else:
         draw_input(field, parameter, 'value_string', text="")
+    # After the control exists, so the caption and the value share it.
+    draw_tooltip(field, parameter_help(parameter, spec))
 
 
-def _draw_settings(layout, node, scene=None):
+def _draw_settings(layout, node, scene=None, width=None):
     if hasattr(layout, 'mixar_surface'):
         layout = layout.mixar_surface(theme='ZEN')
     layout.use_property_split = False
@@ -108,13 +124,23 @@ def _draw_settings(layout, node, scene=None):
     settings = draw_section_box(layout)
     settings.enabled = not running
     if node.show_mode:
-        settings.label(text="Mode")
-        draw_dropdown(settings, node, 'service_key', text="")
-    settings.label(text="Model")
-    draw_dropdown(settings, node, 'model', text="")
+        mode = settings.column(align=True)
+        mode.label(text="Mode")
+        draw_dropdown(mode, node, 'service_key', text="")
+        draw_tooltip(mode, MODE_HELP)
+        settings.separator(factor=FIELD_GAP)
+    model = settings.column(align=True)
+    model.label(text="Model")
+    draw_dropdown(model, node, 'model', text="")
+    draw_tooltip(model, MODEL_HELP)
+    # The picked model's catalog text (server-localized), after the tooltip so
+    # its lines are not given the generic Model help.
+    draw_model_description(model, node_service_key(node), node_model_slug(node),
+                           width=width)
     specs = parameter_specs(node)
     for parameter in node.parameters:
         if parameter.visible:
+            settings.separator(factor=FIELD_GAP)
             _draw_parameter(settings, parameter, specs.get(parameter.name))
 
     if scene is not None and node.action_type == 'CHARACTER_PARTS':
@@ -124,6 +150,7 @@ def _draw_settings(layout, node, scene=None):
         components.enabled = not running
         draw_character_parts_node(components, scene, node)
 
+    layout.separator(factor=FIELD_GAP)
     actions = layout.column(align=True)
     actions.enabled = not running
     if (node.preview_image or node.preview_object) and node.state in {
@@ -155,18 +182,53 @@ class MIXIE_OT_moodboard_node_settings(Operator):
     def poll(cls, context):
         return is_moodboard_context(context)
 
+    overlay_offset: bpy.props.IntVectorProperty(
+        size=2, default=(0, 0), options={'HIDDEN', 'SKIP_SAVE'}
+    )
+    anchored_overlay: bpy.props.BoolProperty(
+        default=False, options={'HIDDEN', 'SKIP_SAVE'}
+    )
+    # The popup's width (UI units), so wrapped text fits the card-sized popup.
+    popup_width: bpy.props.IntProperty(
+        default=0, options={'HIDDEN', 'SKIP_SAVE'}
+    )
+
     def invoke(self, context, event):
-        if _popup_node(context, self.node_id) is None:
+        node = _popup_node(context, self.node_id)
+        if node is None:
             self.report({'WARNING'}, "This inference node is no longer available")
             return {'CANCELLED'}
-        return context.window_manager.invoke_popup(self, width=340)
+        if node.action_type == 'ANIMATE':
+            # Narrow the preset list to the connected rig's skeleton. Written
+            # here, in the operator, because the list draws read-only.
+            from mixar.modules.moodboard.core.animate_node import refresh_preset_filter
+
+            refresh_preset_filter(context.scene, node)
+        # Pin the native overlay below this card's model row, over the prompt.
+        # No cursor warp, saved UI state or changes to the draft are needed.
+        region = context.region
+        width = 340
+        self.anchored_overlay = region.type in {'WINDOW', 'TOOL_PROPS'}
+        if self.anchored_overlay:
+            scale = context.preferences.system.ui_scale
+            left, top = region.view2d.view_to_region(
+                node.position_x, node.position_y + node.height, clip=False)
+            right, _ = region.view2d.view_to_region(
+                node.position_x + node.width, node.position_y, clip=False)
+            width = max(240, min(480, int((right - left) / scale) - 24))
+            self.overlay_offset = (
+                int(region.x + left + 12 * scale - event.mouse_x),
+                int(region.y + top - 52 * scale - event.mouse_y),
+            )
+        self.popup_width = width
+        return context.window_manager.invoke_popup(self, width=width)
 
     def draw(self, context):
         node = _popup_node(context, self.node_id)
         if node is None:
             self.layout.label(text="This inference node is no longer available", icon='INFO')
             return
-        _draw_settings(self.layout, node, context.scene)
+        _draw_settings(self.layout, node, context.scene, width=self.popup_width)
 
     def check(self, context):
         node = _popup_node(context, self.node_id)

@@ -10,12 +10,15 @@
  * Reads ThemeSpace values with hardcoded fallbacks.
  */
 
+#include <cstdint>
+
 #include "BLF_api.hh"
 
 #include "DNA_theme_types.h"
 #include "DNA_userdef_types.h"
 
 #include "UI_interface.hh"
+#include "UI_mixar_theme.hh"
 
 #include "mixie_chat_ui_types.hh"
 /* Mixar 5.2 port: namespace wrap. */
@@ -27,7 +30,7 @@ namespace blender {
 
 static const ThemeSpace *chat_ui_get_theme_space()
 {
-  bTheme *btheme = static_cast<bTheme *>(U.themes.first);
+  bTheme *btheme = U.themes.first_as<bTheme>();
   if (btheme) {
     return &btheme->space_mixie_chat;
   }
@@ -40,6 +43,25 @@ static void theme_color_to_float(const uchar color[4], float out[4])
   out[1] = float(color[1]) / 255.0f;
   out[2] = float(color[2]) / 255.0f;
   out[3] = float(color[3]) / 255.0f;
+}
+
+uint64_t chat_ui_theme_signature()
+{
+  /* FNV-1a over the chat theme block (colours and sizes are edited in place,
+   * so pointer identity proves nothing) and the UI scale the metrics use. */
+  uint64_t h = 1469598103934665603ULL;
+  auto mix = [&h](const void *data, size_t size) {
+    const uchar *p = static_cast<const uchar *>(data);
+    for (size_t i = 0; i < size; i++) {
+      h = (h ^ uint64_t(p[i])) * 1099511628211ULL;
+    }
+  };
+  if (const ThemeSpace *ts = chat_ui_get_theme_space()) {
+    mix(ts, sizeof(*ts));
+  }
+  const float scale = UI_SCALE_FAC;
+  mix(&scale, sizeof(scale));
+  return h;
 }
 
 /** \} */
@@ -238,17 +260,6 @@ ChatBubbleStyle chat_ui_get_user_bubble_style(const ChatLayoutMetrics *metrics)
     style.hover_color[3] = 0.95f;
   }
 
-  /* Flat minimal palette — a clean dark pill for the user message, overriding
-   * the theme so the product look is consistent across themes. */
-  style.bg_color[0] = 0.165f;
-  style.bg_color[1] = 0.175f;
-  style.bg_color[2] = 0.200f;
-  style.bg_color[3] = 1.0f;
-  style.text_color[0] = 0.96f;
-  style.text_color[1] = 0.96f;
-  style.text_color[2] = 0.97f;
-  style.text_color[3] = 1.0f;
-
   return style;
 }
 
@@ -290,10 +301,6 @@ ChatBubbleStyle chat_ui_get_agent_bubble_style(const ChatLayoutMetrics *metrics)
   style.bg_color[1] = 0.0f;
   style.bg_color[2] = 0.0f;
   style.bg_color[3] = 0.0f;
-  style.text_color[0] = 0.90f;
-  style.text_color[1] = 0.91f;
-  style.text_color[2] = 0.93f;
-  style.text_color[3] = 1.0f;
 
   return style;
 }
@@ -349,13 +356,8 @@ void chat_ui_get_label_color(float out_color[4])
 
 void chat_ui_get_prompt_button_color(float out_color[4])
 {
-  /* Flat minimal palette — special blocks (steps / thinking / todo / plan) sit
-   * in a subtle container just a touch above the editor background, instead of
-   * a heavy filled card. Forced over the theme for a consistent product look. */
-  out_color[0] = 0.125f;
-  out_color[1] = 0.135f;
-  out_color[2] = 0.155f;
-  out_color[3] = 1.0f;
+  /* Special blocks share the editable panel palette. */
+  ui::mixar_theme_color_f(ui::MixarThemeSlot::Panel, out_color);
 }
 
 void chat_ui_get_placeholder_text_color(float out_color[4])

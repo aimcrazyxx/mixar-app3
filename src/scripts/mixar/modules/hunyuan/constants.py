@@ -26,14 +26,50 @@ RETOPOLOGY_TRIPO_MODEL = "tripo_v2"
 
 # Animate capability (Tripo v3 animations API). Service keys == job_queue
 # job_types; models are catalog rows routed by model_ref on the backend.
+# Auto Rig lives under the ``animate`` capability; the retarget service is
+# published under its OWN capability, ``animation`` (display "Animate"), so a
+# shipped Auto Rig node never sees it as a second mode.
 ANIMATE_RIG_SERVICE = "tripo_rig"
 ANIMATE_RIG_MODEL = "tripo_rig_v2_5"
+ANIMATION_CAPABILITY = "animation"
 ANIMATE_RETARGET_SERVICE = "tripo_retarget"
 ANIMATE_RETARGET_MODEL = "tripo_retarget_v2_5"
+# Retarget catalog parameter names (frozen wire contract): the preset list,
+# ``preset:<skeleton>:<name>`` values, and the in-place toggle.
+ANIMATE_PRESETS_PARAM = "animations"
+ANIMATE_IN_PLACE_PARAM = "animate_in_place"
 # Custom property stamped on every object imported from an Auto Rig job;
 # holds OUR queue job id (never Tripo's task id) — the retarget payload
 # sends it and the backend resolves/authorizes the vendor task.
 ANIMATE_RIG_JOB_PROP = "mixar_rig_job_id"
+# Stamped beside it from the rig job result's ``rig_skeleton`` ("biped",
+# "quadruped", ...): the retarget presets are filtered and validated by it.
+ANIMATE_RIG_SKELETON_PROP = "mixar_rig_skeleton"
+
+# glTF import options for every rigged / animated result: the Animate tab's
+# Auto Rig and Animate, the agent's Auto Rig, and the Moodboard Auto Rig node.
+# Only the skinned mesh and its armature may land:
+#
+# * disable_bone_shape — by default Blender's glTF importer adds an
+#   "Icosphere" object in a hidden "glTF_not_exported" collection and makes
+#   it every bone's custom shape. It is sized from the armature's extent, so
+#   on a rig whose armature node carries a small scale (a centimetre rig,
+#   scale 0.01) it draws ~100x oversized and engulfs the character.
+# * bone_heuristic=TEMPERANCE — the importer's BLENDER heuristic divides
+#   every bone's length by the armature scale, so the same centimetre rig
+#   imports with 10-36 m bones. TEMPERANCE keeps the joint-to-joint lengths
+#   and aims each bone at its child. It only changes how bones are drawn:
+#   the importer compensates in the pose, so skinning and baked animation
+#   deform the mesh identically under every heuristic.
+# * guess_original_bind_pose=False — these rigs are not authored in Blender,
+#   and a guessed bind pose doesn't match what the animation was baked
+#   against (limbs collapse once it plays); the glTF's own node transforms
+#   are the bind pose the animation expects.
+ANIMATE_IMPORT_OPTIONS = {
+    "bone_heuristic": "TEMPERANCE",
+    "guess_original_bind_pose": False,
+    "disable_bone_shape": True,
+}
 
 # Segmentation (Tripo v3 mesh APIs). Two services split by INPUT, not by
 # endpoint: SEGMENT takes a mesh already in the scene (/v3/mesh/segment),
@@ -51,18 +87,13 @@ SEGMENT_PARTS_SUFFIX = "_parts"
 # job id — lets the agent (and a later re-segment) recognise generated parts.
 SEGMENT_JOB_PROP = "mixar_segment_job_id"
 
-# ============================================================================
-# POLL CONFIGURATION
-# ============================================================================
-
-# Client-side ceiling on the waiting-for-the-backend phase. It must stay >= the
-# backend's own budgets (job_queue_configs: default_queue_timeout_s +
-# default_execution_timeout_s), or the client cancels a job the user has already
-# paid for while the backend is still working on it.
-MAX_POLL_DURATION = 3600.0  # 60 minutes
-
-# Maximum consecutive poll errors before marking job as FAILED
-MAX_CONSECUTIVE_POLL_ERRORS = 5
+# Tripo Smart UV (/v3/mesh/uv): re-unwrap a mesh, remap its textures. Tripo
+# fails anything above 80,000 equivalent triangles (a quad counts as two), so
+# the client refuses those before upload.
+TRIPO_UV_SERVICE = "tripo_uv"
+TRIPO_UV_MODEL = "tripo_uv_v1"
+TRIPO_UV_MAX_TRIANGLES = 80000
+TRIPO_UV_RESULT_SUFFIX = "_uv"
 
 # ============================================================================
 # FILE SIZE LIMITS (bytes)
@@ -74,6 +105,7 @@ MAX_FILE_SIZE_TRIPO_RETOPOLOGY = 150 * 1024 * 1024  # 150 MB (Tripo mesh limit)
 MAX_FILE_SIZE_ANIMATE_RIG = 150 * 1024 * 1024  # 150 MB (aligned with backend upload cap)
 MAX_FILE_SIZE_SEGMENT = 150 * 1024 * 1024    # 150 MB (Tripo mesh limit)
 MAX_FILE_SIZE_UV = 100 * 1024 * 1024         # 100 MB
+MAX_FILE_SIZE_TRIPO_UV = 150 * 1024 * 1024   # 150 MB (Tripo mesh limit)
 
 # ============================================================================
 # PROPERTY DEFAULTS

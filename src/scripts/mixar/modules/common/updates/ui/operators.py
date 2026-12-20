@@ -18,6 +18,7 @@ suite's ``bpy`` mock an operator body never runs.
 import bpy
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import iface_
 from mixar.modules.common.utils.tour import tour_running
 
 logger = get_logger(__name__)
@@ -125,7 +126,8 @@ class MIXAR_OT_restart_to_update(bpy.types.Operator):
         version = info.latest_version if info else ""
 
         layout = self.layout
-        layout.label(text=f"Mixar will close and update to {version}.", icon="FILE_REFRESH")
+        layout.label(text=iface_("Mixar will close and update to {version}.").format(version=version),
+                     icon="FILE_REFRESH", translate=False)
         layout.label(text="It reopens automatically when the update is done.")
 
         if self._can_save():
@@ -167,8 +169,15 @@ class MIXAR_OT_restart_to_update(bpy.types.Operator):
 
         started, message = apply_and_restart()
         if not started:
+            from ..core.install_flow import BLOCKED_BY_OTHER_APPS, WAITING_FOR_BACKGROUND
             from ..core.toasts import refresh_update_toast
 
+            if message in (BLOCKED_BY_OTHER_APPS, WAITING_FOR_BACKGROUND):
+                # The toast naming the apps (or the background wait) is up;
+                # refreshing would replace it.
+                waiting = message == WAITING_FOR_BACKGROUND
+                self.report({"INFO"} if waiting else {"WARNING"}, message)
+                return {"FINISHED"} if waiting else {"CANCELLED"}
             refresh_update_toast()
             self.report({"ERROR"}, message or "Could not start the update")
             return {"CANCELLED"}
@@ -207,6 +216,20 @@ class MIXAR_OT_cancel_update_download(bpy.types.Operator):
             push_update_available_toast(info)
         else:
             refresh_update_toast()
+        return {"FINISHED"}
+
+
+class MIXAR_OT_cancel_update_wait(bpy.types.Operator):
+    """Stop waiting for Mixar's background tasks; the update stays ready"""
+
+    bl_idname = "mixar.cancel_update_wait"
+    bl_label = "Cancel"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        from ..core.install_gate import cancel_wait
+
+        cancel_wait()
         return {"FINISHED"}
 
 
@@ -319,6 +342,7 @@ class MIXAR_OT_open_changelog(bpy.types.Operator):
 classes = (
     MIXAR_OT_restart_to_update,
     MIXAR_OT_cancel_update_download,
+    MIXAR_OT_cancel_update_wait,
     MIXAR_OT_open_downloads_page,
     MIXAR_OT_check_for_updates,
     MIXAR_OT_show_update_toast,

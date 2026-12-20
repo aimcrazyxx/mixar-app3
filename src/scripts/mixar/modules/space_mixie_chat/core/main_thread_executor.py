@@ -5,18 +5,15 @@
 """
 Async script execution queue for main thread execution.
 
-Architecture:
-- Request queue: ExecutionRequest values from the WebSocket thread
-- Timer polls request queue, executes ONE script per tick
-- Responses pushed directly to WebSocket client's outbound queue (thread-safe)
+The WebSocket thread queues ExecutionRequests (never executes scripts); a
+main-thread timer executes ONE script per tick; long scripts must bound their
+own work because synchronous bpy still blocks the UI. The
+response goes straight to the WebSocket client's outbound queue
+(``client.queue_response``) — cross-thread queue polling segfaulted
+Blender's embedded Python.
 
-This approach is non-blocking and prevents UI freezes by:
-1. WebSocket thread queues requests (never executes scripts)
-2. Timer on main thread polls and executes ONE script per tick
-3. Responses are sent directly via client.queue_response() to avoid
-   cross-thread queue polling (which caused segfaults in Blender's embedded Python)
-
-The take/execute/respond sequence lives in
+Per-tab lanes (one FIFO per chat session, round-robin, prefetch holds) live
+in ``script_lanes``. The take/execute/respond sequence lives in
 ``mixar.modules.common.agent_execution.pump`` and is shared with the headless
 worker pump (``headless/headless_main.py``); scene routing and history live in
 ``main_thread_routing``.
@@ -24,7 +21,6 @@ worker pump (``headless/headless_main.py``); scene routing and history live in
 
 from collections.abc import Callable
 from mixar.config.logging_config import get_logger
-import queue
 import threading
 import time
 from typing import Optional
@@ -32,10 +28,13 @@ from typing import Optional
 import bpy
 
 from mixar.modules.common.agent_execution import pump
+from mixar.modules.common.agent_execution.diagnostics import record_phase
 from mixar.modules.common.agent_execution.request import ExecutionEnvelope, ExecutionRequest
 
 from .executor import get_executor
 from .main_thread_routing import archive_history, restore_after, route_request
+from . import created_scene_notice
+from . import script_lanes as lanes
 from .script_prefetch import maybe_start_prefetch
 from ..constants import TIMER_INTERVAL
 
@@ -44,17 +43,6 @@ logger = get_logger(__name__)
 # Provenance-id resolution moved to the shared pump; kept importable here for
 # existing callers/tests.
 _resolve_agent_context_ids = pump.resolve_agent_context_ids
-
-# Request queue of ExecutionRequest values from the WebSocket thread. A
-# request's `prefetch` is a ScriptAssetPrefetch handle (or None) — heavy
-# texture-apply scripts start downloading their assets the moment they are
-# queued, and the timer holds them (UI responsive) until the cache is warm.
-_request_queue: queue.Queue = queue.Queue(maxsize=1000)
-
-# Head-of-queue request waiting for its asset prefetch. Dequeued but not yet
-# executed — strict FIFO is preserved (later scripts wait behind it). Main
-# thread only.
-_held: Optional[ExecutionRequest] = None
 
 # Timer state. _timer_active is read/written from both the WebSocket thread
 # (queue_script_request) and the main thread (_process_one_request); every
@@ -69,17 +57,9 @@ _shutdown_requested = False
 # Execution gate: defer script running so the chat UI can render planning text
 _execution_gate_until: float = 0.0
 
-# Render jobs never gate scripts. The agent's preview render runs on Blender's
-# job thread and evaluates its OWN depsgraph, so the agent keeps working (and
-# the user keeps clicking) while it runs — exactly as a user's F12 does with
-# Lock Interface off. The tool call that started it is held open by
-# preview_deferral (a timer poller), never by this queue. A hold here (3.4.2) parked
-# the head-of-queue script while Blender reported a RENDER job alive, for up
-# to 20 s, then failed it — which stalled every turn for the whole render (the
-# render lane's own post-render verification script included) and turned any
-# render longer than a quick EEVEE preview into a guaranteed failed turn.
-# Removed in 3.4.4; do not bring it back for ANY job type. Full write-up and
-# the pinning tests: docs/render-job-contract.md.
+# A render on Blender's job thread REFUSES scripts at once (render_gate); it
+# never holds this queue. The 3.4.2 hold stalled every turn for the whole
+# render — do not bring a hold back (docs/render-job-contract.md).
 
 # In-flight script marker for the blender.liveness probe. Set on the main
 # thread around ScriptExecutor.execute() and read from the WebSocket thread:
@@ -88,6 +68,20 @@ _execution_gate_until: float = 0.0
 # Lock-guarded because it crosses threads.
 _inflight_lock = threading.Lock()
 _inflight: Optional[dict] = None
+# >0 while this executor runs a script whose reply it can hold open
+# (``accepts_deferred_jobs``). Main thread only.
+_deferrable_depth = 0
+# That script's tool, and whether a call in it already handed its work to a
+# worker (``claim_deferred_job``). Main thread only.
+_deferrable_tool = ""
+_deferred_claimed = False
+#: Tools whose script returns the call's value as its final result (the
+#: backend's export_asset template: ``result = export_package(...)``), so a
+#: ``{"__deferred_job__": key}`` reaches the executor and is held open. Any
+#: other script may call it twice, read ``result["files"]`` or fail after it:
+#: the key would be dropped, the job never polled, the caller handed a
+#: KeyError. Such a call builds the package at once.
+DEFERRED_JOB_TOOLS = frozenset({"export_asset"})
 
 
 def _set_inflight(tool_name: str, request_id: str, session_id: str) -> None:
@@ -125,14 +119,14 @@ def get_inflight_script() -> Optional[dict]:
     return info
 
 
-def _send_error_response(request_id: str, error: str, error_type: str = "") -> None:
+def _send_error_response(request_id: str, error: str, error_type: str = "", req=None) -> None:
     """Reply to a script request with a failure result (mirrors the stale-session
     path). No-op for notifications or when no client is connected."""
     from .jsonrpc_client import get_jsonrpc_client
     result = {"success": False, "error": error}
     if error_type:
         result["error_type"] = error_type
-    pump.respond(get_jsonrpc_client(), ExecutionRequest(request_id, ""), result)
+    pump.respond(get_jsonrpc_client(), req or ExecutionRequest(request_id, ""), result)
 
 
 def queue_script_request(
@@ -143,20 +137,10 @@ def queue_script_request(
     agent_ctx: Optional[dict] = None,
     envelope: Optional[dict] = None,
 ) -> None:
-    """
-    Queue a script for execution on main thread (non-blocking).
+    """Receive on the socket thread; execute on main with the same RPC id.
 
-    Called from WebSocket thread. The script will be executed on the
-    main thread by the timer callback, and the response will be sent
-    directly via the WebSocket client's outbound queue.
-
-    Args:
-        script: Python script to execute
-        request_id: JSON-RPC request ID for response matching
-        tool_name: Name of the tool being executed
-        session_id: Target session ID for scene routing
-        agent_ctx: Explicit backend chat session and turn identifiers, if sent
-        envelope: Optional v3 task envelope (carried through; not admitted here)
+    agent_ctx carries chat/turn provenance; the optional v3 envelope is
+    parsed and carried through, not admitted here.
     """
     global _execution_gate_until
     if _shutdown_requested:
@@ -166,6 +150,7 @@ def queue_script_request(
             "Dropping script request during shutdown (%s, id: %s)",
             tool_name, request_id,
         )
+        _send_error_response(request_id, "Executor is shutting down", "executor_shutdown")
         return
 
     # Gate: give SSE events (planning text) time to arrive before execution
@@ -181,20 +166,28 @@ def queue_script_request(
         tool_name=tool_name,
         session_id=session_id,
         agent_ctx=agent_ctx,
-        prefetch=maybe_start_prefetch(script, tool_name),
         envelope=ExecutionEnvelope.parse(envelope),
     )
+    record_phase(req, "received")
     try:
-        _request_queue.put_nowait(req)
-    except queue.Full:
-        logger.warning(f"Request queue full, dropping {tool_name} (id: {request_id})")
+        req.prefetch = maybe_start_prefetch(script, tool_name)
+    except Exception:
+        logger.exception("Asset prefetch setup failed (id: %s)", request_id)
+        _send_error_response(request_id, "Asset prefetch setup failed; nothing was executed",
+                             "prefetch_failed", req)
         return
+    if not lanes.enqueue(req):
+        logger.warning(f"Request queue full, dropping {tool_name} (id: {request_id})")
+        _send_error_response(request_id, "Script queue is full; nothing was executed", "queue_full", req)
+        record_phase(req, "queue_rejected")
+        return
+    record_phase(req, "queued")
     _ensure_timer_running()
 
 
 def has_pending_requests() -> bool:
-    """Check if there are pending script requests (queued or held)."""
-    return _held is not None or not _request_queue.empty()
+    """Check if there are pending script requests (queued or held, any tab)."""
+    return lanes.pending()
 
 
 def gate_execution(delay: float = 0.05) -> None:
@@ -227,7 +220,13 @@ def _ensure_timer_running() -> None:
             return
 
         def _tick():
-            return _process_one_request()
+            try:
+                return _process_one_request()
+            except Exception:
+                # Blender unregisters a timer whose callback raises. Keep the
+                # flag and callback alive together so later requests can run.
+                logger.exception("Executor timer tick failed")
+                return _stop_timer_if_idle()
 
         try:
             bpy.app.timers.register(_tick, first_interval=0.01)
@@ -237,24 +236,34 @@ def _ensure_timer_running() -> None:
         except Exception as e:
             _timer_active = False
             logger.error(f"Failed to start timer: {e}")
+            for req in lanes.drain(lambda _req: True):
+                _send_error_response(req.request_id, "Executor timer unavailable; nothing was executed",
+                                     "executor_unavailable", req)
 
 
 def _stop_timer_if_idle() -> Optional[float]:
-    """Atomically stop the timer when the queue is empty.
-
-    The emptiness check and the flag clear must happen under _timer_lock so
-    a producer enqueueing at the same instant either sees the flag already
-    cleared (and re-arms the timer) or is seen by this check.
-
-    Returns:
-        None to stop the timer, or the next interval if work arrived.
-    """
+    """Stop atomically when idle; a concurrent producer must see the cleared
+    flag and re-arm, or this check must see its work. Return the next interval
+    while pending, otherwise None."""
     global _timer_active
     with _timer_lock:
-        if _held is not None or not _request_queue.empty():
+        if lanes.pending():
             return TIMER_INTERVAL
         _timer_active = False
         return None
+
+
+def _request_session_id(req) -> str:
+    """The chat session a queued script belongs to: the agent context's chat
+    session, else the routing key; a worker lane maps to its parent session
+    (``mixar_workspace_main_session`` on the lane scene). Main thread only."""
+    sid = str((req.agent_ctx or {}).get("chat_session_id") or req.session_id or "")
+    if sid.startswith("agentlane:"):
+        for scene in bpy.data.scenes:
+            if getattr(scene, "mixie_session_id", "") == sid:
+                parent = scene.get("mixar_workspace_main_session", "") if hasattr(scene, "get") else ""
+                return str(parent or sid)
+    return sid
 
 
 def _reject_stale_session(req: ExecutionRequest) -> None:
@@ -263,14 +272,22 @@ def _reject_stale_session(req: ExecutionRequest) -> None:
         "Dropping stale script %s (id: %s) — no active agent session",
         req.tool_name, req.request_id,
     )
-    _send_error_response(req.request_id, "Agent session not active")
+    _send_error_response(req.request_id, "Agent session not active", req=req)
     # The dropped script may have been the backend's remove_scene cleanup
     # for an agentlane:* workspace — sweep leaked lane scenes ourselves.
     try:
         from .lane_scene_sweep import schedule_lane_scene_sweep
-        schedule_lane_scene_sweep()
+        schedule_lane_scene_sweep(parent_session_id=_request_session_id(req))
     except Exception:
         logger.debug("lane scene sweep scheduling skipped", exc_info=True)
+
+
+def _request_save_point(reason: str) -> None:
+    try:
+        from mixar.modules.session_recovery.runtime import request_save_point
+        request_save_point(reason)
+    except Exception:  # noqa: BLE001 — never in the script path's way
+        pass
 
 
 def _note_output_landed() -> None:
@@ -281,17 +298,8 @@ def _note_output_landed() -> None:
 
 
 def _process_one_request() -> Optional[float]:
-    """
-    Timer callback - execute ONE queued script per tick.
-
-    This runs on Blender's main thread. Executes one script per call
-    to avoid blocking the UI, then re-schedules if more scripts pending.
-
-    Returns:
-        Interval for next call if more requests, None to stop timer
-    """
-    global _held
-    if _held is None and _request_queue.empty():
+    """Run one queued script on main; yield to the UI between requests."""
+    if not lanes.pending():
         stop = _stop_timer_if_idle()
         if stop is None:
             return None  # No more requests, stop timer
@@ -299,82 +307,122 @@ def _process_one_request() -> Optional[float]:
     # Drain pending SSE events so planning text is finalized before
     # script execution blocks the main thread.
     from .queue_processor import drain_pending_events
-    drain_pending_events()
+    try:
+        drain_pending_events()
+    except Exception:
+        logger.exception("Agent event drain failed; continuing the script queue")
 
     # Timestamp gate: wait for Blender to draw the finalized planning
     # bubble. Set by handle_tool_start -> gate_execution(50ms).
     if time.monotonic() < _execution_gate_until:
         return TIMER_INTERVAL
 
-    req, _held, status = pump.take_next(_request_queue, _held)
+    req, status, lane = lanes.take_next()
     if status == pump.EMPTY:
         return _stop_timer_if_idle()
     if status == pump.HOLDING:
-        # The script's texture assets are still downloading in the
-        # background. Keep holding it — this tick cost one flag check, so
-        # the UI stays fully responsive — and check again shortly. FIFO is
-        # preserved: everything behind it waits too.
+        # Every tab with work is waiting on a texture prefetch. Keep holding
+        # — this tick cost one flag check, so the UI stays fully responsive
+        # — and check again shortly. FIFO within each tab is preserved.
         return TIMER_INTERVAL
+    try:
+        return _execute_dequeued_request(req, status, lane)
+    except Exception:
+        logger.exception("Failed to dispatch request %s", req.request_id)
+        if req.response_deferred or req.response_attempted:
+            return _stop_timer_if_idle()
+        from .jsonrpc_client import get_jsonrpc_client
+        pump.respond(get_jsonrpc_client(), req, {"success": False,
+                     "error": "Executor dispatch failed; inspect state before retrying",
+                     "error_type": "executor_dispatch_failed", "effects_uncertain": True})
+        return _stop_timer_if_idle()
+
+
+def _execute_dequeued_request(req, status, lane) -> Optional[float]:
+    """Dispatch a taken request; execution failures never strand the next one."""
+    global _deferrable_depth, _deferrable_tool, _deferred_claimed
+    previous = lanes.switch_to(lane)
+    if previous is not None:
+        from mixar.modules.common.scenes_log import slog
+        slog("queue.switch", None, session_id=lane, previous=previous[:8],
+             tool=req.tool_name)
     if status in (pump.PREFETCH_FAILED, pump.PREFETCH_EXPIRED):
         refusal = pump.prefetch_refusal(req, status)
         logger.warning("Refusing %s (id: %s): %s", req.tool_name, req.request_id, refusal["error"])
-        _send_error_response(req.request_id, refusal["error"], refusal.get("error_type", ""))
+        _send_error_response(req.request_id, refusal["error"], refusal.get("error_type", ""), req)
         return _stop_timer_if_idle()
+
+    from mixar.modules.mcp_bridge.core.lease import authorize_script, is_inspection, script_scope
+    refusal = authorize_script(req.session_id, req.agent_ctx)
+    if refusal is not None:
+        _send_error_response(req.request_id, refusal["error"], refusal["error_type"])
+        return _stop_timer_if_idle()
+    inspection = is_inspection(req.session_id, req.agent_ctx)
+    scope = script_scope(req.session_id, req.agent_ctx)  # Its blocked job features.
 
     # Safety net: reject scripts that were queued just before load_pre
     # flushed the queue (narrow race window).
     from .session import get_session_manager
-    if not get_session_manager().has_active_session():
+    chat_session_id = _request_session_id(req)
+    if not inspection and not get_session_manager().has_active_session(chat_session_id):
         _reject_stale_session(req)
         return _stop_timer_if_idle()
+
+    from .render_gate import refuse_during_render
+    if refuse_during_render(req):
+        return _stop_timer_if_idle()
+
+    from .steps_recorder import record_step_start, record_step_end
 
     logger.info(f"Executing {req.tool_name} (id: {req.request_id})")
     # Visible to the WebSocket thread's blender.liveness probe while this
     # tick's bpy work holds the main thread (busy != frozen).
     _set_inflight(req.tool_name, req.request_id, req.session_id)
 
-    target_scene, did_switch, route_error = route_request(
-        req.session_id, req.tool_name, req.request_id
-    )
-    if route_error is not None:
-        _clear_inflight()
-        _send_error_response(req.request_id, route_error)
-        # Stop via the shared, lock-guarded helper. Assigning `_timer_active`
-        # directly here binds a function-local (this function never declares
-        # `global _timer_active`), leaving the module flag stuck True while
-        # Blender unregisters the timer — so it is never re-armed and every
-        # subsequent agent script silently stalls for the rest of the session.
-        return _stop_timer_if_idle()
-
-    # Record a RUNNING step row on the active agent bubble (steps block UI).
-    from .steps_recorder import record_step_start, record_step_end
-    chat_scene = target_scene if target_scene else getattr(bpy.context, "scene", None)
-    if chat_scene:
-        record_step_start(chat_scene, req.request_id, req.tool_name, req.script,
-                          call_id=str((req.agent_ctx or {}).get("call_id") or ""))
-
-    executor = get_executor()
-    # Skip if previous script is still executing (should not normally happen
-    # since the timer runs one-at-a-time, but guards against edge cases)
-    if executor._execution_lock.locked():
-        logger.warning(
-            "Previous script still executing, skipping request (id: %s)", req.request_id
+    target_scene = chat_scene = None
+    scenes_before = None
+    did_switch = execution_started = False
+    result_dict = None
+    try:
+        target_scene, did_switch, route_error = route_request(
+            req.session_id, req.tool_name, req.request_id
         )
-        result_dict = {"success": False, "error": "Previous script still executing"}
-    else:
-        result_dict = pump.execute_request(req, executor, on_success=_note_output_landed)
-        logger.debug(f"Script execution completed: success={result_dict.get('success')}")
-
-    archive_history(req.tool_name, req.script, result_dict, target_scene, req.request_id)
-    restore_after(did_switch)
-
-    # Complete the step row with status / touched objects / output.
-    if chat_scene:
-        record_step_end(chat_scene, req.request_id, result_dict, req.session_id)
-
-    # Main-thread work for this script is done — the liveness probe reports
-    # idle from here on.
-    _clear_inflight()
+        if route_error is not None:
+            result_dict = {"success": False, "error": route_error, "error_type": "route_failed"}
+        else:
+            chat_scene = target_scene if target_scene else getattr(bpy.context, "scene", None)
+            if chat_scene and not inspection:
+                record_step_start(chat_scene, req.request_id, req.tool_name, req.script,
+                                  call_id=str((req.agent_ctx or {}).get("call_id") or ""))
+            executor = get_executor()
+            if executor._execution_lock.locked():
+                result_dict = {"success": False, "error": "Previous script still executing"}
+            else:
+                execution_started = True
+                _deferrable_depth += 1
+                _deferrable_tool, _deferred_claimed = req.tool_name, False
+                try:
+                    with scope:
+                        if target_scene is not None and not inspection:
+                            scenes_before = created_scene_notice.snapshot(chat_session_id, req.agent_ctx)
+                        if inspection:
+                            result_dict = pump.execute_request(req, executor, inspection=True)
+                        else:
+                            result_dict = pump.execute_request(req, executor, on_success=_note_output_landed)
+                finally:
+                    _deferrable_depth -= 1
+                    _deferrable_tool, _deferred_claimed = "", False
+    except Exception:
+        logger.exception("Executor request failed (id: %s)", req.request_id)
+        result_dict = {"success": False, "error": "Executor request failed",
+                       "error_type": "executor_failed", "effects_uncertain": execution_started}
+    finally:
+        try:
+            restore_after(did_switch)
+        except Exception:
+            logger.exception("Executor scene restore failed (id: %s)", req.request_id)
+        _clear_inflight()
+        created_scene_notice.announce_created_scenes(scenes_before)
 
     # Send response directly via WebSocket client (thread-safe). This avoids
     # cross-thread queue polling which caused segfaults. A preview render
@@ -382,30 +430,83 @@ def _process_one_request() -> Optional[float]:
     # deferral's timer when the native job ends, and this queue keeps draining.
     from .preview_deferral import defer_response, deferred_preview_key
     deferred_key = deferred_preview_key(result_dict)
-    if deferred_key is None or not defer_response(req, deferred_key):
+    if deferred_key is None:
+        held = _defer_worker_job(req, result_dict, chat_scene)
+    else:
+        held = defer_response(req, deferred_key, scene=chat_scene, initial_result=result_dict)
+    if not held:
+        try:
+            if not inspection:
+                archive_history(req.tool_name, req.script, result_dict, chat_scene, req.request_id)
+                if chat_scene:
+                    record_step_end(chat_scene, req.request_id, result_dict, req.session_id)
+        except Exception:
+            logger.exception("Executor history failed (id: %s)", req.request_id)
         from .jsonrpc_client import get_jsonrpc_client
         pump.respond(get_jsonrpc_client(), req, result_dict)
 
-    # Continue timer if more requests pending
-    if not _request_queue.empty():
-        return 0.50  # 500ms between executions (safe for edit mode operations)
+    # After the reply: an agent at work keeps the warm preview worker alive
+    # past its idle stop, so the turn's next render is not a cold process.
+    if execution_started:
+        from mixar.modules.common.render_worker import keep_warm
+        keep_warm.note_agent_activity()
+
+    # Crash safety: the agent changed the scene, so a save point is due once
+    # its scripts pause (coalesced; never written while scripts are queued).
+    if not inspection:
+        _request_save_point("agent_script")
+
+    # Continue timer if more requests pending. The same tab back-to-back
+    # keeps the 500 ms breather (safe for edit mode operations); another
+    # tab's script gets the next tick — round-robin serves it first.
+    if lanes.pending():
+        return TIMER_INTERVAL if lanes.other_pending(lane) else 0.50
 
     return _stop_timer_if_idle()  # Stop timer when queue empty
 
 
-def run_on_main_thread(fn: Callable[[], None]) -> None:
-    """Schedule a callable to run once on Blender's main thread.
+def _defer_worker_job(req, result_dict, chat_scene) -> bool:
+    """Hold the reply of a script that handed its work to a background worker
+    (``{"__deferred_job__": key}``); the job's owner answers it."""
+    from .preview_deferral import deferred_job_key, defer_job
+    key = deferred_job_key(result_dict)
+    if key is None:
+        return False
+    from . import export_package
+    return defer_job(req, key, poll=export_package.poll_job, cancel=export_package.cancel_job,
+                     max_s=export_package.WORKER_REPLY_MAX_S, scene=chat_scene,
+                     initial_result=result_dict)
 
-    Thread-safe: can be called from any thread (including the SSE handler).
-    bpy.app.timers.register is one of the few Blender APIs safe to invoke
-    from a background thread — the callback fires on the main thread.
 
-    Args:
-        fn: Zero-argument callable to execute on the main thread.
-    """
+def accepts_deferred_jobs() -> bool:
+    """Whether the script running now may answer ``{"__deferred_job__": key}``:
+    only a script this GUI executor runs (it holds the reply open). The headless
+    sandbox pump and direct calls have no deferral, so they work in-process."""
+    return _deferrable_depth > 0
+
+
+def may_defer_job() -> bool:
+    """Whether a call may answer ``{"__deferred_job__": key}`` now: a script
+    this executor runs, sent by one of :data:`DEFERRED_JOB_TOOLS`, that has
+    not deferred a call yet."""
+    return accepts_deferred_jobs() and _deferrable_tool in DEFERRED_JOB_TOOLS \
+        and not _deferred_claimed
+
+
+def claim_deferred_job() -> bool:
+    """Take the script's one deferral (the call is about to return its key)."""
+    global _deferred_claimed
+    if not may_defer_job():
+        return False
+    _deferred_claimed = True
+    return True
+
+
+def run_on_main_thread(fn: Callable[[], None]) -> bool:
+    """Schedule once on main; return False on shutdown or registration failure."""
     if _shutdown_requested:
         logger.debug("Dropping main-thread callback during shutdown")
-        return
+        return False
 
     def _wrapper():
         try:
@@ -415,32 +516,52 @@ def run_on_main_thread(fn: Callable[[], None]) -> None:
         return None  # Return None to prevent rescheduling
     try:
         bpy.app.timers.register(_wrapper, first_interval=0.0)
+        return True
     except Exception as e:
         logger.warning(f"run_on_main_thread: failed to register timer: {e}")
+        return False
 
 
 def resume() -> None:
-    """Re-arm the executor after a ``cleanup(shutdown=True)``.
-
-    ``cleanup(shutdown=True)`` runs when the agent connection is torn down
-    via bootstrap unregister (Blender exit, but also "Reload Scripts").
-    Module state survives the subsequent re-register, so without clearing
-    the flag every later script request is silently dropped — no tool
-    response is ever sent and the backend times out on EVERY command until
-    Blender is fully restarted. ConnectionManager.connect() calls this so a
-    new connection always starts with a live executor.
-    """
+    """Re-arm after unregister/reload; module state survives re-registration."""
     global _shutdown_requested
     _shutdown_requested = False
 
 
-def cleanup(shutdown: bool = False) -> None:
-    """
-    Clean up executor state.
+def flush_session(session_id: str) -> int:
+    """Drop the queued scripts of ONE chat session (New Chat / Abort on that
+    tab); every other tab's scripts stay queued. Main thread only. Returns
+    the number dropped, each answered with an error so the backend never
+    waits on it."""
 
-    Call on addon unregister or disconnect to clean up pending requests.
+    def _mine(req) -> bool:
+        return lanes.lane_key(req) == session_id or _request_session_id(req) == session_id
+
+    dropped = lanes.drain(_mine)
+    from .preview_deferral import fail_pending
+    fail_pending("executor_reset", session_id=session_id)
+    for req in dropped:
+        try:
+            _send_error_response(req.request_id, "Agent session not active", req=req)
+        except Exception:  # noqa: BLE001
+            pass
+    if dropped:
+        logger.info("Flushed %d queued script(s) of session %s", len(dropped), session_id[:8])
+    return len(dropped)
+
+
+def cleanup(shutdown: bool = False, session_id: Optional[str] = None) -> None:
+    """Fail pending requests on reset, or flush only the named session.
+
+    An empty id owns no work. Only None resets all tabs. Shutdown must not
+    inspect scene RNA: Blender may already have freed its data.
     """
-    global _timer_active, _timer_fn, _execution_gate_until, _shutdown_requested, _held
+    global _timer_active, _timer_fn, _execution_gate_until, _shutdown_requested
+
+    if session_id is not None:
+        if session_id:
+            flush_session(session_id)
+        return
 
     if shutdown:
         _shutdown_requested = True
@@ -457,19 +578,17 @@ def cleanup(shutdown: bool = False) -> None:
         pass
 
     _execution_gate_until = 0.0
-    _held = None  # drop a prefetch-held request along with the queue
     # A held-open preview tool call belongs to the flushed session/connection.
     try:
         from .preview_deferral import fail_pending
-        fail_pending("executor_reset")
+        fail_pending("executor_reset", update_scene=not shutdown)
     except Exception:
         logger.debug("preview deferral flush skipped", exc_info=True)
 
-    # Clear request queue
-    while not _request_queue.empty():
-        try:
-            _request_queue.get_nowait()
-        except queue.Empty:
-            break
+    # Fail every queued request; clearing silently leaves the backend waiting
+    # for its full timeout even though nothing is executing anymore.
+    for req in lanes.drain(lambda _req: True):
+        _send_error_response(req.request_id, "Executor reset; nothing was executed", "executor_reset", req)
+    lanes.clear()
 
     logger.debug("Main thread executor cleaned up")

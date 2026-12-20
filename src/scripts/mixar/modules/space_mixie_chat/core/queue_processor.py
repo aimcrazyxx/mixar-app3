@@ -14,6 +14,7 @@ functions to safely transfer events to the main thread via timers.
 """
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 import json
 from typing import Optional
 import threading
@@ -25,6 +26,7 @@ from ..constants import (
     STREAMING_BATCH_LIMIT,
     TEMP_PLACEHOLDER_PREFIX,
     TIMER_INTERVAL,
+    is_agent_reply,
 )
 from .session import get_session_manager
 from .slot_processor import SlotEventProcessor, get_slot_processor
@@ -71,18 +73,29 @@ class EventProcessor:
 
         ``run_status`` (first payload of an orchestrated turn and again before
         its final ``complete``) is the run's authoritative open/closed signal;
-        ``cancelled`` closes the run; ``joined`` / ``interjection_failed``
-        settle the queued hint on the user bubble of an interjection.
+        ``cancelled`` closes the run.
         """
         kind = data.get("type")
         if kind == "run_status":
             self._run_status_seen.add(scene.name)
+            status = data.get("status")
+            # A cancelled run (the user's Stop) closes silently; any other
+            # close is the run finishing and plays the completion sound.
             self._session.set_run(
-                scene, str(data.get("run_id") or ""), data.get("status") == "in_progress"
+                scene, str(data.get("run_id") or ""), status == "in_progress",
+                notify=status != "cancelled",
             )
             return True
         if kind == "cancelled":
             self._session.set_run(scene, "", False)
+            return True
+        if kind == "login_required":
+            # A paid tool refused the guest mid-turn: the button is this
+            # bubble, the explanation is the model's own prose.
+            from .login_notice import add_login_required_chat_message
+            add_login_required_chat_message(
+                scene, cta=data.get("cta") or "login", body=data.get("message") or "",
+            )
             return True
         if kind == "activity":
             # One per backend tool call: a step row (merged with the script
@@ -97,7 +110,7 @@ class EventProcessor:
         if scene.name in self._run_status_seen:
             self._run_status_seen.discard(scene.name)
             return
-        self._session.set_run(scene, "", False)
+        self._session.set_run(scene, "", False, notify=True)
 
     # ========================================================================
     # agent Event Dispatch (called from timer on main thread)
@@ -122,7 +135,7 @@ class EventProcessor:
         # the turn begins with the first event and ends on stream
         # complete/error below, or on abort / file load).
         from .executor import get_executor
-        get_executor().begin_agent_turn()
+        get_executor().begin_agent_turn(getattr(scene, "mixie_session_id", "") or "")
 
         # In-band terminal error (backend refused the request before any slot
         # streaming — e.g. a text-only model can't accept an attached image, or
@@ -138,7 +151,7 @@ class EventProcessor:
             if isinstance(data, dict):
                 message = data.get("message") or ""
             self._handle_inband_error(
-                message or "The request could not be completed.", scene
+                message or rpt_("The request could not be completed."), scene
             )
             return
 
@@ -156,32 +169,77 @@ class EventProcessor:
         turn and return to IDLE.
         """
         from .executor import get_executor
-        get_executor().end_agent_turn()
+        get_executor().end_agent_turn(getattr(scene, "mixie_session_id", "") or "", checkpoint=True)
 
-        from .animation_manager import stop_loader_animation
-        stop_loader_animation()
+        # The loader timer walks every scene and stops itself once none shows
+        # a loader (parallel scenes: another tab may still be streaming).
         self._clear_loader_bubbles(scene)
 
         try:
-            add_agent_message(scene, message)
+            from .send_failure import plain_text
+            add_agent_message(scene, plain_text(message))
         except Exception as e:  # noqa: BLE001
             logger.error(f"Error adding in-band error message to chat: {e}")
 
         self._session.set_state(scene, SessionState.IDLE)
 
-    def handle_command_error(self, result, scene):
-        """Display a confirmed command rejection, preserving typed credit actions."""
+    def handle_command_error(self, result, scene, interjection=False):
+        """Show a refused command as ONE agent message: the sign-in, BYOK or
+        credits notice, else a plain-language error (core/send_failure.py).
+        An interjection's turn is still running, so its refusal never ends
+        that turn, clears its loader or changes the state."""
         from .credits_notice import is_credits_exhausted_error, add_credit_upgrade_chat_message
-        message = result.get('message') or 'Message could not be delivered'
+        from .send_failure import refusal_text
+        from mixar.modules.auth.core.guest import login_required_fields
+        message = result.get('message') or ''
         data = result.get('data') or {}
         status = result.get('status_code') or data.get('status_code')
-        if is_credits_exhausted_error(status, message):
+        from .byok_notice import present_refusal
+        refusal = login_required_fields(data)
+        if refusal:
+            # -32021: a guest without a working model key (or over the guest
+            # turn ceiling). The turn never started; the notice names the fix.
+            from .login_notice import add_login_required_chat_message
+            add_login_required_chat_message(
+                scene=scene, cta=refusal['cta'], body=refusal['message'] or message,
+            )
+            self._redraw_ui()
+        elif present_refusal(result, data, scene):
+            # The user's own key: the card (or the cold-start resend) takes over.
+            if interjection:
+                self._redraw_ui()
+            else:
+                self._end_refused_turn(scene)
+        elif is_credits_exhausted_error(status, message):
             actions = data.get('data') or data
             add_credit_upgrade_chat_message(scene=scene, body=message,
                                             action_url=actions.get('action_url'))
             self._redraw_ui()
+            self._continue_refused(scene, result)
+        elif interjection:
+            add_agent_message(scene, refusal_text(result))
+            self._redraw_ui()
         else:
-            self._handle_agent_error_internal(message, scene)
+            self._handle_agent_error_internal(refusal_text(result), scene)
+            self._continue_refused(scene, result)
+
+    @staticmethod
+    def _continue_refused(scene, result) -> None:
+        """A refused crash-restore Continue gets its notice back (no resend
+        path exists for these refusals, unlike a key or sign-in card)."""
+        try:
+            from mixar.modules.session_recovery.runtime import continue_refused
+            continue_refused(scene, result.get('command_id') or '')
+        except Exception:  # noqa: BLE001
+            logger.debug("Continue notice restore skipped", exc_info=True)
+
+    def _end_refused_turn(self, scene) -> None:
+        """A command the backend never started: back to IDLE, no error bubble."""
+        from .executor import get_executor
+        get_executor().end_agent_turn(getattr(scene, "mixie_session_id", "") or "")
+        self._clear_loader_bubbles(scene)
+        self._session.set_state(scene, SessionState.IDLE)
+        self._redraw_ui()
 
     def _handle_agent_error_internal(self, error_message: str, scene) -> None:
         """Handle agent stream-level error (called from main thread timer).
@@ -193,13 +251,13 @@ class EventProcessor:
         Abort button stays visible (the backend may still be processing).
         """
         from .executor import get_executor
-        get_executor().end_agent_turn()
+        from .send_failure import plain_text
+        get_executor().end_agent_turn(getattr(scene, "mixie_session_id", "") or "", checkpoint=True)
 
         logger.error(f"agent stream error: {error_message}")
 
-        # Stop any running slot animations
-        from .animation_manager import stop_loader_animation
-        stop_loader_animation()
+        # Slot animations: the loader timer stops itself once no scene shows a
+        # loader, so another tab's stream keeps animating.
 
         # Hide frozen loader bubbles so the UI doesn't show a stuck spinner
         self._clear_loader_bubbles(scene)
@@ -218,7 +276,6 @@ class EventProcessor:
         # Read timeouts are transient and noisy — backend may still be working.
         # Swallow the chat bubble but keep state cleanup so Abort stays visible.
         is_read_timeout = "read operation timed out" in error_message_lower
-        user_message = self._extract_http_error_message(error_message) if is_http_error else error_message
         was_busy = self._session.get_state(scene) == SessionState.BUSY
 
         try:
@@ -232,28 +289,29 @@ class EventProcessor:
                 # a main-thread-native fallback if the push doesn't arrive.
                 details = self._parse_http_error(error_message)
                 from .credits_notice import is_credits_exhausted_error
-                if is_credits_exhausted_error(details.get("status"), user_message):
+                if is_credits_exhausted_error(details.get("status"), details.get("message")):
                     from .credits_notice import add_credit_upgrade_chat_message
                     add_credit_upgrade_chat_message(
                         scene=scene,
-                        body=details.get("message") or user_message,
+                        body=details.get("message"),
                         action_url=details.get("action_url"),
                     )
                 else:
-                    add_agent_message(scene, user_message)
+                    add_agent_message(scene, plain_text(error_message))
             elif is_pre_stream_error:
                 add_agent_message(
                     scene,
-                    "Couldn't reach the server. Please check your connection and try again.",
+                    rpt_("Couldn't reach the server. Please check your connection and try again."),
                 )
             elif was_busy:
                 add_agent_message(
                     scene,
-                    "Connection to the server was lost. "
-                    "The agent may still be working — press Abort to cancel.",
+                    rpt_("Connection to the server was lost. "
+                         "The agent may still be working — press Abort to cancel."),
                 )
             else:
-                add_agent_message(scene, error_message)
+                # Never the raw exception text (core/send_failure.py).
+                add_agent_message(scene, plain_text(error_message))
         except Exception as e:
             logger.error(f"Error adding error message to chat: {e}")
 
@@ -267,7 +325,7 @@ class EventProcessor:
             # (the sweep re-checks that no session is active before acting).
             try:
                 from .lane_scene_sweep import schedule_lane_scene_sweep
-                schedule_lane_scene_sweep()
+                schedule_lane_scene_sweep(parent_session_id=getattr(scene, "mixie_session_id", "") or "")
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"lane scene sweep scheduling skipped: {e}")
         else:
@@ -276,24 +334,6 @@ class EventProcessor:
             logger.info("agent error while BUSY - keeping BUSY (abort button stays)")
 
         self._redraw_ui()
-
-    @staticmethod
-    def _extract_http_error_message(error_message: str) -> str:
-        """Extract a user-friendly message from an HTTP error string.
-
-        Input format: "HTTP 400: {json_body}" or "HTTP 500: error text"
-        Tries to parse JSON and extract the "message" field.
-        """
-        try:
-            # Split off "HTTP NNN: " prefix
-            _, _, body = error_message.partition(": ")
-            if body:
-                data = json.loads(body)
-                if isinstance(data, dict) and "message" in data:
-                    return data["message"]
-        except (json.JSONDecodeError, ValueError):
-            pass
-        return error_message
 
     @staticmethod
     def _parse_http_error(error_message: str) -> dict:
@@ -358,9 +398,10 @@ class EventProcessor:
         """Handle agent stream completion (called from main thread timer)."""
         # The stream is over: end the executor's undo turn whether the session
         # settles to IDLE or pauses for input (the user's answer starts a new
-        # stream, and with it a new turn / fresh checkpoint budget).
+        # stream, and with it a new turn / fresh checkpoint budget). Ending it
+        # also asks for a crash-recovery save point, settled or paused.
         from .executor import get_executor
-        get_executor().end_agent_turn()
+        get_executor().end_agent_turn(getattr(scene, "mixie_session_id", "") or "", checkpoint=True)
 
         # Don't override AWAITING_INPUT or MODIFYING states
         # (agent is paused on a question — text, choice, or approval —
@@ -389,7 +430,7 @@ class EventProcessor:
             # stale once the session went inactive). Fail-soft, main thread.
             try:
                 from .lane_scene_sweep import schedule_lane_scene_sweep
-                schedule_lane_scene_sweep()
+                schedule_lane_scene_sweep(parent_session_id=getattr(scene, "mixie_session_id", "") or "")
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"lane scene sweep scheduling skipped: {e}")
 
@@ -415,7 +456,7 @@ class EventProcessor:
         # Walk backwards to find the last agent message with content.
         for i in range(len(messages) - 1, -1, -1):
             msg = messages[i]
-            if msg.sender != 'AGENT':
+            if not is_agent_reply(msg):
                 continue
             has_content = bool(
                 getattr(msg, 'content', '') or getattr(msg, 'text', '')

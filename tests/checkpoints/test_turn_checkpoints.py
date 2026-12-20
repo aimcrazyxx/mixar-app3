@@ -20,7 +20,7 @@ _CHAT_ROOT = (Path(__file__).parents[2] / "src" / "scripts" / "mixar"
               / "modules" / "space_mixie_chat")
 
 
-from helpers import _scene, _send, _turns  # noqa: F401,E402
+from helpers import _prepare_restore, _scene, _send, _turns  # noqa: F401,E402
 
 
 # --------------------------------------------------------------------------- #
@@ -40,6 +40,30 @@ def test_capture_writes_a_snapshot_and_a_record(tc):
     assert kwargs["copy"] is True and kwargs["compress"] is True and kwargs["filepath"].endswith(".tmp.mixar")
     assert tc.m.list_checkpoints("sess-1")[0]["id"] == record["id"]
     assert tc.m.has_checkpoints("sess-1") is True
+
+
+def test_capture_skips_the_thumbnail_and_keeps_the_island_open(tc):
+    """The snapshot copy must not hold the Send: no camera-render thumbnail
+    (seconds on a heavy scene) and no save_pre purge of the island/pill."""
+    tc.m.capture(_scene(users=1), "hello")
+    kwargs = tc.bpy.ops.wm.save_as_mainfile.call_args.kwargs
+    assert kwargs["thumbnail"] is False and kwargs["copy"] is True
+    assert tc.snapshot_guard.return_value.__enter__.called
+    assert tc.snapshot_guard.return_value.__exit__.called
+
+
+def test_capture_saves_without_the_thumbnail_switch_on_an_older_binary(tc):
+    real_save = tc.bpy.ops.wm.save_as_mainfile.side_effect
+
+    def strict_save(**kwargs):
+        if "thumbnail" in kwargs:
+            raise TypeError('keyword "thumbnail" unrecognized')
+        return real_save(**kwargs)
+
+    tc.bpy.ops.wm.save_as_mainfile.side_effect = strict_save
+    record = tc.m.capture(_scene(users=1), "hello")
+    assert record is not None and record["bytes"] == len(b"scene-v1")
+    assert "thumbnail" not in tc.bpy.ops.wm.save_as_mainfile.call_args.kwargs
 
 
 def test_capture_assigns_a_session_to_a_new_chat_and_remembers_it(tc):
@@ -122,32 +146,14 @@ def test_listing_skips_records_whose_file_is_gone(tc):
 def test_can_restore_requires_an_idle_session_with_no_open_run(tc):
     scene = _scene()
     assert tc.m.can_restore(scene) == (True, "")
+    tc.session._active_session = True
+    assert tc.m.can_restore(scene) == (False, "Another tab's agent is still running")
+    tc.session._active_session = False
     tc.session._run_open = True
     assert tc.m.can_restore(scene)[0] is False
     tc.session._run_open = False
     tc.session.state = SimpleNamespace(value="busy")
     assert tc.m.can_restore(scene)[0] is False
-
-
-def _prepare_restore(tc, monkeypatch, scene):
-    """One captured-and-sent turn; the document has moved on since."""
-    tc.document["bytes"] = b"scene-turn-2"
-    target = tc.m.capture(scene, "turn two")
-    tc.m.bind_request(target, "cmd-turn-2")
-    _send(scene, "turn two")
-    tc.document["bytes"] = b"scene-now"
-    sent = []
-    monkeypatch.setattr(tc.m, "_send_backend", lambda sid, calls: sent.append((sid, calls)))
-    seen = {}
-
-    def recover(filepath=""):
-        seen["restoring"] = tc.m.is_restoring()
-        seen["bytes"] = open(filepath, "rb").read()
-        return {'FINISHED'}
-
-    tc.bpy.ops.wm.recover_auto_save.side_effect = recover
-    tc.bpy.data.scenes = [scene]
-    return target, sent, seen
 
 
 def test_revert_keeps_the_tip_recovers_the_snapshot_and_never_writes_the_project(tc, monkeypatch):
@@ -438,7 +444,7 @@ def test_restore_operator_runs_in_exec_only_and_the_native_retitle_never_writes(
     assert "save_as_mainfile" not in restore
     assert "_retitle(original_path)" in restore and "timers.register" in restore
     # Every read is preceded by the bubble purge, keep-capture or not.
-    assert restore.index("_close_bubble_windows()") < restore.index("recover_auto_save")
+    assert restore.index("_prepare_read_window()") < restore.index("recover_auto_save")
 
 
 def test_native_card_checkpoint_mode_arms_before_restoring():

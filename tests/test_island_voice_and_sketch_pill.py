@@ -118,7 +118,7 @@ def _fit_rows():
     return rows
 
 
-UPLOAD, SCRIBBLE, VOICE, AUTO, MODEL, READING, CLEAR = range(7)
+UPLOAD, SCRIBBLE, VOICE, AUTO, MODEL, ENGINE, READING, CLEAR = range(8)
 CORE = (SCRIBBLE, VOICE, AUTO, READING, CLEAR)
 
 
@@ -134,6 +134,7 @@ def test_harness_mirrors_the_theme_metrics():
         "SEG_X": "AGENT_SEG_X",
         "SEND_W": "AGENT_BTN_GENERATE_W",
         "CHIP_GAP": "AGENT_CHIP_GAP",
+        "CHIP_H": "AGENT_CHIP_H",
         "CHIP_ICON": "AGENT_CHIP_ICON",
         "CHIP_ICON_GAP": "AGENT_CHIP_ICON_GAP",
         "CHIP_PAD_X": "AGENT_CHIP_PAD_X",
@@ -152,7 +153,10 @@ def test_layout_measures_with_the_island_font_and_places_the_fit():
     assert "agent_chip_forms(" in body
     assert "ui::mixar_text_width(label, size)" in body
     assert "agent_chip_fit(chips, span, gap)" in body
-    assert "layout.btn_generate.xmin - layout.chip_upload.xmin" in body
+    # The span ends at Send, or at Refine / Revert where the chat shows them
+    # (tests/test_island_prompt_refine.py).
+    assert "float row_end = layout.btn_generate.xmin;" in body
+    assert "row_end - layout.chip_upload.xmin" in body
     assert "std::copy_n(fit.form" in body
     assert "int chip_form[AGENT_CHIP_SLOT_COUNT];" in LAYOUT_HH
 
@@ -174,15 +178,15 @@ def test_narrowing_only_ever_takes_away():
     for case, rows in by_case.items():
         rows.sort(key=lambda r: r["window"])
         for narrow, wide in zip(rows, rows[1:]):
-            for slot in CORE + (MODEL,):
+            for slot in CORE + (MODEL, ENGINE):
                 if narrow["counts"][slot] == 0:
                     continue
                 assert wide["forms"][slot] <= narrow["forms"][slot], (case, slot, narrow, wide)
 
 
 def test_core_chips_shed_words_only_after_the_model_chip_is_gone():
-    """Upload is the remainder, so it may win "Reference" back once a long
-    status word sheds — but never its full label, and never beside a model."""
+    """Core labels only shed after the model is gone; the short Attach label
+    may still fit in the remaining space after a longer status word sheds."""
     shed_rows = 0
     for row in _fit_rows():
         shed = any(row["counts"][s] and row["forms"][s] > 0 for s in CORE)
@@ -190,8 +194,22 @@ def test_core_chips_shed_words_only_after_the_model_chip_is_gone():
             continue
         shed_rows += 1
         assert row["widths"][MODEL] == 0.0, row
-        assert row["forms"][UPLOAD] >= 1, row
+        assert row["widths"][ENGINE] == 0.0, row
     assert shed_rows, "the sweep must reach the shedding regime"
+
+
+def test_the_engine_chip_goes_before_the_model_chip():
+    """The engine chip is bought after the model chip on what is left: while
+    it is placed, so is the model chip, at its widest form the row allows."""
+    engine_rows = [r for r in _fit_rows() if r["counts"][ENGINE]]
+    assert engine_rows, "the sweep must cover the engine chip"
+    placed = 0
+    for row in engine_rows:
+        if row["widths"][ENGINE] > 0.0:
+            placed += 1
+            assert row["widths"][MODEL] > 0.0, row
+    assert placed, "the engine chip must fit on a wide row"
+    assert any(r["widths"][ENGINE] == 0.0 for r in engine_rows), "a narrow row must drop it"
 
 
 def test_default_island_keeps_every_label_including_stop_and_its_trace():
@@ -245,7 +263,7 @@ def test_painters_honour_the_fitted_forms():
 
 def test_capturing_is_the_recorders_listening_state():
     """C++ compares the status string; the producer must keep that literal."""
-    assert "s.state = 'Listening'" in VOICE_PY
+    assert "s.state = n_('Listening')" in VOICE_PY
     assert 'STREQ(r_state->voice_status, "Listening")' in STATE_CC
     assert "bool voice_capturing;" in DRAW_HH
     assert '"mixie_chat_voice_level"' in STATE_CC
@@ -253,7 +271,7 @@ def test_capturing_is_the_recorders_listening_state():
 
 def test_voice_chip_reads_stop_with_a_stop_square_and_the_live_trace():
     body = _function_body(VOICE_PAINT_CC, "void agent_ui_draw_voice_chip(")
-    assert 'capturing ? "Stop"' in body
+    assert 'capturing ? IFACE_("Stop")' in body
     assert "agent_ui_draw_stop_glyph(icon, color)" in body
     assert "agent_ui_icon_draw(AGENT_ICON_MIC" in body
     assert "agent_ui_draw_voice_wave(wave, now, level, color)" in body
@@ -495,3 +513,17 @@ def test_new_sources_are_built():
     for name in ("agent_bubble_pill_voice.cc", "agent_ui_voice_paint.cc", "agent_ui_chip_fit.hh",
                  "agent_ui_voice_motion.hh", "agent_ui_voice_paint.hh"):
         assert f"  {name}\n" in CMAKE, name
+
+
+def test_a_long_model_name_elides_before_the_chip_drops_to_its_badge():
+    """The model chip's ladder: Full, Full with the name elided, Label, Icon.
+    A long name must pass through the elided rung on the way down instead of
+    jumping straight from the whole name to the badge alone."""
+    rows = [r for r in _fit_rows() if r["scenario"] == "long_model" and r["counts"][MODEL]]
+    forms = {r["forms"][MODEL] for r in rows}
+    assert 0 in forms and 1 in forms, sorted(forms)
+    for size in {r["size"] for r in rows}:
+        ladder = [r["forms"][MODEL] for r in sorted(rows, key=lambda r: -r["window"])
+                  if r["size"] == size]
+        if 0 in ladder and max(ladder) >= 2:
+            assert 1 in ladder, (size, ladder)

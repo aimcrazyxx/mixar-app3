@@ -13,6 +13,7 @@ toolbar / ``P`` keymap force-refresh if anything ever desynchronises.
 
 from bpy.types import Operator
 
+from mixar.modules.common.i18n import rpt_, tip_
 from ....common.utils.platform_utils import format_shortcut
 from ...core.media_utils import is_video_item
 
@@ -48,21 +49,17 @@ def get_all_image_indices_to_send(scene):
     return image_indices
 
 
-def count_selected_videos(scene) -> int:
-    """Selected board videos the chat sync leaves behind."""
-    return sum(
-        1
-        for img in getattr(scene, "mixie_moodboard_images", [])
-        if getattr(img, "selected", False) and is_video_item(img)
-    )
-
-
 class MIXIE_OT_moodboard_send_to_chat(Operator):
     """Force the moodboard→chat sync to run immediately."""
     bl_idname = "mixie.moodboard_send_to_chat"
     bl_label = "Refresh Chat Attachments"
     bl_description = f"Refresh moodboard→chat attachment sync ({format_shortcut('P')})"
     bl_options = {'REGISTER'}
+
+    @classmethod
+    def description(cls, context, properties):
+        return tip_("Refresh moodboard→chat attachment sync ({shortcut})").format(
+            shortcut=format_shortcut('P'))
 
     @classmethod
     def poll(cls, context):
@@ -83,34 +80,34 @@ class MIXIE_OT_moodboard_send_to_chat(Operator):
                 _reconcile_attachments,
                 _collect_selected_image_names,
             )
+            from mixar.modules.moodboard.core.chat_sync_videos import sync_selected_videos
             selected = _collect_selected_image_names(scene)
             force_resync(scene)
             _reconcile_attachments(scene, selected, animate=True)
+            # Selected videos become context files (the chat has no video pill);
+            # board-owned chips of deselected videos go.
+            attached_videos, _detached = sync_selected_videos(scene, animate=True)
         except Exception as e:  # noqa: BLE001 — keep the keymap functional
-            self.report({'WARNING'}, f"Sync failed: {e}")
+            self.report({'WARNING'}, rpt_("Sync failed: {error}").format(error=e))
             return {'CANCELLED'}
 
         selected_count = sum(
             1 for att in scene.mixie_chat_pending_attachments
             if getattr(att, "is_moodboard", False)
         )
-        skipped_videos = count_selected_videos(scene)
-        if skipped_videos:
-            # The sync silently leaves videos on the board (the chat has no
-            # video content part); tell the user instead of doing nothing.
+        if attached_videos:
             self.report(
-                {'WARNING'},
-                f"Skipped {skipped_videos} video"
-                f"{'s' if skipped_videos != 1 else ''}: the agent accepts "
-                "still images only. Use Video Gen on the moodboard for clips",
+                {'INFO'},
+                (rpt_("Attached {count} video as context") if attached_videos == 1
+                 else rpt_("Attached {count} videos as context")).format(count=attached_videos),
             )
-        if selected_count == 0 and not skipped_videos:
+        if selected_count == 0 and not attached_videos:
             self.report({'INFO'}, "No moodboard images selected")
         elif selected_count:
             self.report(
                 {'INFO'},
-                f"Synced {selected_count} moodboard image"
-                f"{'s' if selected_count != 1 else ''}",
+                (rpt_("Synced {count} moodboard image") if selected_count == 1
+                 else rpt_("Synced {count} moodboard images")).format(count=selected_count),
             )
         return {'FINISHED'}
 
@@ -125,6 +122,11 @@ class MIXIE_CHAT_OT_attach_moodboard_image(Operator):
         f"Refresh moodboard→chat attachment sync ({format_shortcut('P')})"
     )
     bl_options = {'REGISTER'}
+
+    @classmethod
+    def description(cls, context, properties):
+        return tip_("Refresh moodboard→chat attachment sync ({shortcut})").format(
+            shortcut=format_shortcut('P'))
 
     @classmethod
     def poll(cls, context):

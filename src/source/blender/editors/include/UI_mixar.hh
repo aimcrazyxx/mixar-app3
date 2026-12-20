@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "UI_mixar_density.hh"
 #include "UI_mixar_text.hh"
 #include "UI_mixar_chrome.hh"
@@ -43,6 +43,9 @@ void mixar_style_card(Button *button, MixarCardElement element, float legacy_pay
 const char *mixar_component_name(MixarComponent component);
 const char *mixar_theme_name(MixarTheme theme);
 const char *mixar_variant_name(MixarVariant variant);
+/** Horizontal inset, in region pixels, that keeps a Zen action's fill inside a
+ * dropdown menu's rounded outline; 0 outside menus. */
+float mixar_menu_item_inset(const Button &button);
 /** Draws the component backdrop; true means the native text pass is still
  * required. */
 bool mixar_component_draw(Button &button, uiWidgetColors &colors, const rcti &rect);
@@ -80,6 +83,10 @@ inline void mixar_label_center(
   mixar_label_left(text, x - mixar_text_width(text, style) * 0.5f, cy, style, color);
 }
 void mixar_button_tooltip_owned(Button *button, const char *text);
+/** The text set by #mixar_button_tooltip_owned, else null (QA inspection). */
+const char *mixar_button_tooltip_owned_text(const Button &button);
+/** Owned hover tooltip on every button in the layout's subtree. */
+void mixar_tooltip_layout(Layout *layout, const char *text);
 void mixar_button_lit_set(Button *button, bool lit);
 /** True when the context workspace is Mixar's dedicated Zen Mode tab. */
 bool mixar_workspace_is_zen(const bContext *C);
@@ -91,6 +98,28 @@ bool mixar_workspace_is_zen(const bContext *C);
 bool mixar_workspace_floats_viewport_chrome(const bContext *C);
 bool mixar_area_floats_viewport_chrome(const ScrArea *area);
 /**
+ * Zen's floating Move/Rotate/Scale pill: the overlapping TOOLS region of a
+ * Zen View3D. It is chrome over the viewport, not a panel list, so it never
+ * zooms, and only its buttons are a hit (see #ED_region_contains_xy).
+ * Finds the region's area itself, so it also answers for callers without one.
+ */
+bool mixar_region_is_zen_floating_tools(const ARegion *region);
+/**
+ * Zen's adaptive object/light bar host: the overlapping TOOL_HEADER of a Zen
+ * View3D. It spans the whole viewport so the bar can be dragged anywhere, but
+ * only its top toolbar band is chrome; the rest is transparent. Finds the
+ * region's area itself, so it also answers for callers without one.
+ */
+bool mixar_region_is_zen_adaptive_tool_header(const ARegion *region);
+/**
+ * Keep the Zen pill at a fixed on-screen size. Its TOOLS region still carries
+ * the stock "View2D Buttons List" keymap (trackpad pinch, ctrl+MMB, numpad
+ * +/-, ctrl+=/-), whose zoom would otherwise scale the buttons. Locks the
+ * View2D zoom (the zoom operators' poll then fails) and snaps a zoom already
+ * saved in the file back to 1:1. No-op for every other region.
+ */
+void mixar_zen_floating_tools_fixed_scale(const bContext *C, ARegion *region);
+/**
  * Paint the Zen topbar as the family's ISLAND pane instead of the theme
  * header slab. View3D headers use their own toolbar bed. Returns true when
  * the caller must skip
@@ -99,4 +128,5 @@ bool mixar_area_floats_viewport_chrome(const ScrArea *area);
 bool mixar_zen_header_clear(const bContext *C, const ARegion *region);
 /** Zen scene-toolbar bed / transparent empty tool-header clear. */
 bool mixar_zen_floating_header_clear(const bContext *C, const ARegion *region);
+void mixar_zen_adaptive_pan_clamp(const bContext *C, ARegion *region);
 }  // namespace blender::ui

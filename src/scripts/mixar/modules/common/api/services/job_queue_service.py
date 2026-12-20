@@ -14,11 +14,14 @@ Responses are normalized to the Blender-side status names used by
 existing concrete Job classes.
 """
 
+import contextvars
 import uuid
+from contextlib import contextmanager
 from typing import Callable, Optional
 from urllib.parse import quote
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_
 
 from ....auth.core.auth import get_access_token
 from ..constants import APIModule
@@ -28,6 +31,22 @@ from ..response import APIResponse
 from .base_service import BaseService
 
 logger = get_logger(__name__)
+
+
+#: Who asked for the job ("user", "mixar_agent", "mcp"), for the backend's
+#: generation telemetry. Older backends ignore the header.
+ORIGIN_HEADER = "X-Mixar-Job-Origin"
+_submit_origin = contextvars.ContextVar("mixar_job_origin", default="")
+
+
+@contextmanager
+def submitting_as(origin: str):
+    """Stamp ``origin`` on every job submit made inside this block."""
+    token = _submit_origin.set(origin or "")
+    try:
+        yield
+    finally:
+        _submit_origin.reset(token)
 
 
 _STATE_TO_STATUS = {
@@ -68,12 +87,18 @@ class JobQueueService(BaseService):
         state = str(data.get("state") or data.get("status") or "").lower()
         status = _STATE_TO_STATUS.get(state, data.get("status") or "")
         error = data.get("error")
+        if isinstance(error, dict):
+            error = error.get("message") or error.get("detail") or str(error)
         user_message = ""
         if status == "CANCELLED":
-            user_message = "Generation was cancelled"
-            error = error or "Cancelled"
+            user_message = n_("Generation was cancelled")
+            error = error or n_("Cancelled")
         elif status == "FAILED":
-            user_message = "Generation failed — please try again"
+            # The job queue's ``error`` is already a client-safe, per-class
+            # sentence ("The generation was rejected by the provider's content
+            # policy."); a fixed "Generation failed" here hid it from every
+            # surface, since they all prefer user_message.
+            user_message = str(error or "") or n_("Generation failed — please try again")
 
         normalized = {
             "job_id": data.get("job_id") or data.get("id"),
@@ -82,6 +107,11 @@ class JobQueueService(BaseService):
             "result": data.get("result"),
             "error": error,
             "user_message": data.get("user_message") or user_message,
+            # Why it failed, in the provider's own (backend-redacted) words,
+            # its class and the provider's error code. None on older backends.
+            "error_class": data.get("error_class"),
+            "error_reason": data.get("error_reason"),
+            "vendor_code": data.get("vendor_code"),
             "version": data.get("version"),
             "attempts": data.get("attempts"),
             "service": data.get("service"),
@@ -133,6 +163,8 @@ class JobQueueService(BaseService):
                 (e.g. World Labs worlds); None keeps the backend default.
             timeout: Request timeout in seconds.
         """
+        from mixar.modules.common.job_queue.core.blocked_features import check_direct_submit
+        check_direct_submit()  # Only a restricted connection's script, around the queue.
         _require_auth()
         idempotency_key = idempotency_key or str(uuid.uuid4())
         body = {
@@ -143,13 +175,44 @@ class JobQueueService(BaseService):
         }
         if max_retries is not None:
             body["max_retries"] = max_retries
+        origin = _submit_origin.get()
+        extra = {"headers": {ORIGIN_HEADER: origin}} if origin else {}
         return self.post_async(
             "jobs",
             json=body,
+            **extra,
             on_success=self._wrap_success(on_success),
             on_error=on_error,
             on_complete=on_complete,
             timeout=timeout,
+        )
+
+    def enqueue_sync(
+        self,
+        job_type: str,
+        model: str,
+        payload: dict,
+        idempotency_key: Optional[str] = None,
+        timeout: float = 120.0,
+    ) -> APIResponse:
+        """POST /job-queue/jobs (synchronous).
+
+        Background threads only — for a tool that owns its own small job
+        lifecycle (the mask tools' cut-outs) rather than a queue card.
+        """
+        from mixar.modules.common.job_queue.core.blocked_features import check_direct_submit
+        check_direct_submit()
+        _require_auth()
+        body = {
+            "service": job_type,
+            "model": model,
+            "payload": payload,
+            "idempotency_key": idempotency_key or str(uuid.uuid4()),
+        }
+        origin = _submit_origin.get()
+        extra = {"headers": {ORIGIN_HEADER: origin}} if origin else {}
+        return self._normalize_response(
+            self.post("jobs", json=body, timeout=timeout, **extra)
         )
 
     def stage_media(
@@ -158,7 +221,7 @@ class JobQueueService(BaseService):
         media_kind: str,
         filename: str,
         content_type: str,
-        content_length: int,
+        content_length: Optional[int],
         body_factory: Callable[[], object],
         on_success: Optional[Callable[[APIResponse], None]] = None,
         on_error: Optional[Callable[[Exception], None]] = None,
@@ -170,7 +233,9 @@ class JobQueueService(BaseService):
         ``purpose`` selects the backend's validation + key prefix for the file
         (``video_upscale`` for a Video Upscale SOURCE clip); empty keeps the
         backend default (Seedance reference material), so every existing
-        caller is unchanged.
+        caller is unchanged. ``content_length=None`` sends no header: the
+        body is produced on the worker thread (e.g. a PNG encoded there) and
+        ``requests`` sizes the in-memory stream itself.
         """
         _require_auth()
         if media_kind not in {"image", "video"}:
@@ -178,14 +243,16 @@ class JobQueueService(BaseService):
         path = f"uploads/{media_kind}"
         if purpose:
             path = f"{path}?purpose={quote(str(purpose), safe='')}"
+        headers = {
+            "Content-Type": content_type or "application/octet-stream",
+            "X-File-Name": quote(filename, safe=""),
+        }
+        if content_length is not None:
+            headers["Content-Length"] = str(max(0, int(content_length)))
         return self.post_async(
             path,
             data_factory=body_factory,
-            headers={
-                "Content-Type": content_type or "application/octet-stream",
-                "Content-Length": str(max(0, int(content_length))),
-                "X-File-Name": quote(filename, safe=""),
-            },
+            headers=headers,
             on_success=on_success,
             on_error=on_error,
             on_complete=on_complete,

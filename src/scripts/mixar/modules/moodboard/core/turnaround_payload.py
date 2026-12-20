@@ -22,6 +22,7 @@ member, so it can never leak into ``multi_view_images``.
 from typing import List, Tuple
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 
 from .turnaround_views import (
     allowed_view_types, group_items, moodboard_item_for,
@@ -43,24 +44,28 @@ def _encode_image(image) -> str:
 
     data = compress_for_service(image, "image_to_3d")
     if not data:
-        raise ValueError(f"'{image.name}' has no pixel data")
+        raise ValueError(rpt_("'{name}' has no pixel data").format(name=image.name))
     return base64.b64encode(data).decode()
 
 
-def _view_entry(item) -> dict:
+def view_entry(image, view_type: str, s3_key: str = "") -> dict:
     """One ``multi_view_images`` entry for a companion view.
 
     Detected crops forward their S3 key verbatim; manually added views carry
     their pixels inline. The backend accepts a mixed list — job_queue's upload
     stage only touches entries that carry ``image_bytes_b64``.
     """
-    if item.s3_key:
-        return {"s3_key": item.s3_key, "view_type": item.view_type}
+    if s3_key:
+        return {"s3_key": s3_key, "view_type": view_type}
     return {
-        "image_bytes_b64": _encode_image(item.image),
-        "filename": f"{item.view_type}.png",
-        "view_type": item.view_type,
+        "image_bytes_b64": _encode_image(image),
+        "filename": f"{view_type}.png",
+        "view_type": view_type,
     }
+
+
+def _view_entry(item) -> dict:
+    return view_entry(item.image, item.view_type, item.s3_key)
 
 
 def build_multi_view_payload(
@@ -94,14 +99,14 @@ def build_multi_view_payload(
     surface the message and fall back to nothing, never to a malformed job.
     """
     if main_image is None:
-        raise ValueError("Add an input image before generating")
+        raise ValueError(rpt_("Add an input image before generating"))
 
     items = group_items(scene, group_id)
     if not items:
-        raise ValueError("Multi-view set has no images")
+        raise ValueError(rpt_("Multi-view set has no images"))
 
     warnings: List[str] = []
-    payload = _main_fragment(scene, main_image)
+    payload = main_fragment(scene, main_image)
 
     allowed = allowed_view_types(model_slug)
     seen = set()
@@ -111,15 +116,14 @@ def build_multi_view_payload(
             # Belt and braces: the input image should never be a member.
             continue
         if item.view_type not in allowed:
-            warnings.append(
-                f"'{item.image.name}' is a {item.view_type} view, which "
-                f"'{model_slug}' does not accept — it was not sent"
-            )
+            warnings.append(rpt_(
+                "'{image}' is a {view} view, which '{model}' does not accept — it was not sent"
+            ).format(image=item.image.name, view=item.view_type, model=model_slug))
             continue
         if item.view_type in seen:
-            warnings.append(
-                f"More than one '{item.view_type}' view — kept only the first"
-            )
+            warnings.append(rpt_(
+                "More than one '{view}' view — kept only the first"
+            ).format(view=item.view_type))
             continue
         seen.add(item.view_type)
         multi_views.append(_view_entry(item))
@@ -129,7 +133,7 @@ def build_multi_view_payload(
     return payload, warnings
 
 
-def _main_fragment(scene, main_image) -> dict:
+def main_fragment(scene, main_image) -> dict:
     """Primary-image half of the payload — S3 key when we have one."""
     item = moodboard_item_for(scene, main_image)
     s3_key = getattr(item, 's3_key', "") if item is not None else ""

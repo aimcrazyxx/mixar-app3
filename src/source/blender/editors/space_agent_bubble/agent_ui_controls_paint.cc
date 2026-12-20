@@ -5,7 +5,8 @@
 
 #include <algorithm>
 
-#include "BLI_string.h"
+#include "BLI_string.hh"
+#include "BLT_translation.hh"
 #include "UI_interface_c.hh"
 #include "UI_mixar.hh"
 
@@ -14,6 +15,8 @@
 #include "agent_ui_icons.hh"
 #include "agent_ui_layout.hh"
 #include "agent_ui_motion.hh"
+#include "agent_ui_engine.hh"
+#include "agent_ui_provider.hh"
 #include "agent_ui_theme.hh"
 #include "agent_ui_voice_paint.hh"
 
@@ -85,6 +88,7 @@ const AgentIcon g_tab_icons[AGENT_TAB_COUNT] = {
     AGENT_ICON_IMAGE,
     AGENT_ICON_VIDEO,
     AGENT_ICON_SPLAT,
+    AGENT_ICON_ADDON,
     AGENT_ICON_COUNT,
     AGENT_ICON_COUNT,
 };
@@ -135,13 +139,13 @@ void agent_ui_draw_tab_strip(ARegion *region,
 
     const bool has_count = queue && state->queue_count > 0;
     const bool has_icon = g_tab_icons[i] != AGENT_ICON_COUNT;
-    const bool has_badge = i == AGENT_TAB_SPLAT && state->splat_is_new;
+    const bool has_badge = i == AGENT_TAB_ADDON && state->addon_is_new;
     const float gap = AGENT_TAB_ICON_GAP * u;
     const float leading = has_count ? BLI_rctf_size_x(&layout->queue_count) + gap :
                           has_icon ? AGENT_TAB_ICON * u + gap : 0.0f;
     const float trailing = has_badge ? BLI_rctf_size_x(&layout->new_badge) + gap : 0.0f;
     const std::string label = ui::mixar_fit_text(
-        agent_ui_tab_label(AgentTabId(i)),
+        IFACE_(agent_ui_tab_label(AgentTabId(i))),
         std::max(0.0f, BLI_rctf_size_x(&tab.pill) - leading - trailing - gap * 2.0f),
         label_size);
     const float start = group_left(tab.pill, label.c_str(), label_size, leading, trailing);
@@ -189,9 +193,9 @@ void agent_ui_draw_tab_strip(ARegion *region,
       label_left(label.c_str(), start + leading, cy, label_size, label_col);
     }
 
-    if (i == AGENT_TAB_SPLAT && state->splat_is_new) {
+    if (has_badge) {
       fill_round(&badge, AGENT_NEW_BADGE_RADIUS * u, accent);
-      label_centre("NEW",
+      label_centre(IFACE_("NEW"),
                    BLI_rctf_cent_x(&badge),
                    BLI_rctf_cent_y(&badge),
                    AGENT_NEW_BADGE_FONT * agent_ui_text_unit(),
@@ -253,13 +257,13 @@ void agent_ui_draw_chip_row(ARegion *region,
   const float icon_gap = AGENT_CHIP_ICON_GAP * u;
   const float icon_edge = AGENT_CHIP_ICON * u;
 
-  /* Composer chips belong to the Agent tab; other tabs fill the card with
+  /* Composer chips belong to the chat tabs; other tabs fill the card with
    * their own content (Queue rows, later panes). */
-  if (layout->tabs[AGENT_TAB_AGENT].active == false) {
+  if (!agent_ui_tab_shows_chat(AgentTabId(state->active_tab))) {
     return;
   }
 
-  /* Center the full Upload Reference label together with its picture mark. */
+  /* Center Attach together with its paperclip. */
   float upload_fill[4];
   agent_ui_motion_color(
       chip,
@@ -267,8 +271,8 @@ void agent_ui_draw_chip_row(ARegion *region,
       agent_ui_motion_sample(region, AgentIslandControl::Upload, layout->chip_upload),
       upload_fill);
   fill_round(&layout->chip_upload, radius, upload_fill);
-  chip_content(layout->chip_upload, AGENT_ICON_IMAGE,
-               layout->compact_reference ? "Reference" : "Upload Reference",
+  chip_content(layout->chip_upload, AGENT_ICON_ATTACH,
+               IFACE_("Attach"),
                size, icon_edge, icon_gap, text, upload_fill);
 
   /* Sketch becomes Done while drawing. The reading control explains what the
@@ -285,7 +289,7 @@ void agent_ui_draw_chip_row(ARegion *region,
             region, AgentIslandControl::Scribble, layout->chip_scribble, state->scribble_armed),
         scribble_fill);
     fill_round(&layout->chip_scribble, radius, scribble_fill);
-    const char *label = state->scribble_armed ? "Done" : "Sketch";
+    const char *label = state->scribble_armed ? IFACE_("Done") : IFACE_("Sketch");
     if (layout->chip_form[AGENT_CHIP_SLOT_SCRIBBLE] > 0) {
       chip_icon(layout->chip_scribble, AGENT_ICON_PEN, icon_edge, text, scribble_fill);
     }
@@ -306,7 +310,7 @@ void agent_ui_draw_chip_row(ARegion *region,
       /* Elided to the room left of the chevron: a narrow row fits this chip
        * down to a couple of glyphs rather than running it into the next one. */
       const std::string reading = ui::mixar_fit_text(
-          state->mark_intent[0] ? state->mark_intent : "Auto detect",
+          state->mark_intent[0] ? state->mark_intent : IFACE_("Auto detect"),
           std::max(0.0f, BLI_rctf_size_x(&layout->chip_reading) - pad * 2.0f -
                              icon_edge * 0.7f - icon_gap),
           size);
@@ -372,7 +376,7 @@ void agent_ui_draw_chip_row(ARegion *region,
    * jumping. The label brightens with it. */
   {
     MIXAR_THEME_LOAD(accent, AgentAccent);
-    MIXAR_THEME_LOAD(track_off, ChipActive);
+    MIXAR_THEME_LOAD(track_off, Border);
     MIXAR_THEME_LOAD(text_dim, TextSecondary);
     const AgentIslandFeedback feedback = agent_ui_motion_sample(
         region, AgentIslandControl::Auto, layout->chip_auto, state->auto_mode);
@@ -402,62 +406,20 @@ void agent_ui_draw_chip_row(ARegion *region,
       float label_col[4];
       agent_ui_motion_color(text_dim, text, {0.0f, 0.0f, feedback.selected}, label_col);
       const std::string label = ui::mixar_fit_text(
-          "Auto",
+          IFACE_("Auto"),
           std::max(0.0f, track.xmin - icon_gap - (layout->chip_auto.xmin + pad)),
           size);
       label_left(label.c_str(), layout->chip_auto.xmin + pad, cy, size, label_col);
     }
   }
 
-  /* Model, right of Auto: which hosted model the agent runs on. The label is
-   * the Python half's WindowManager mirror — this only reads it. An empty
-   * mirror reads "Mixie" so the control is discoverable before a pick
-   * has been made. While a BYOK key overrides the hosted pick the chip is
-   * inert, and says so by dimming its ink (the native button carries the
-   * explanation as its disabled hint).
-   *
-   * The row is width-budgeted, so the chip may have been stepped down to
-   * label-only or icon-only, or dropped entirely — see
-   * agent_ui_layout_fit_controls. An empty rect means dropped. */
-  if (state->model_available && BLI_rctf_size_x(&layout->chip_model) > 0.0f) {
-    MIXAR_THEME_LOAD(text_dim, TextSecondary);
-    const float *ink = state->model_byok_active ? text_dim : text;
-    float model_fill[4];
-    agent_ui_motion_color(
-        chip,
-        chip,
-        agent_ui_motion_sample(region, AgentIslandControl::Model, layout->chip_model),
-        model_fill);
-    fill_round(&layout->chip_model, radius, model_fill);
+  /* The model chip — who answers the agent and which model
+   * (agent_ui_provider.cc). */
+  agent_ui_draw_provider(region, layout, state);
+  /* The engine chip — the connected game engine (agent_ui_engine.cc). */
+  agent_ui_draw_engine(region, layout, state);
 
-    const float cy = BLI_rctf_cent_y(&layout->chip_model);
-    const char *model_label = state->model_label[0] ? state->model_label : "Mixie";
-    if (layout->model_form == AgentModelChipForm::Icon) {
-      const float ccx = BLI_rctf_cent_x(&layout->chip_model);
-      const rctf glyph{ccx - icon_edge * 0.5f,
-                       ccx + icon_edge * 0.5f,
-                       cy - icon_edge * 0.5f,
-                       cy + icon_edge * 0.5f};
-      agent_ui_icon_draw(AGENT_ICON_STAR, &glyph, ink, model_fill);
-    }
-    else {
-      /* Same centred icon+label group every other chip uses; the chevron,
-       * when it survives the budget, is carved off the right first. */
-      rctf body = layout->chip_model;
-      if (layout->model_form == AgentModelChipForm::Full) {
-        body.xmax -= icon_edge * 0.7f + icon_gap;
-      }
-      chip_content(body, AGENT_ICON_STAR, model_label, size, icon_edge, icon_gap, ink, model_fill);
-      if (layout->model_form == AgentModelChipForm::Full) {
-        rctf chevron = layout->chip_model;
-        chevron.xmax -= pad;
-        chevron.xmin = chevron.xmax - icon_edge * 0.7f;
-        chevron.ymin = cy - icon_edge * 0.35f;
-        chevron.ymax = cy + icon_edge * 0.35f;
-        agent_ui_icon_draw(AGENT_ICON_CHEVRON_DOWN, &chevron, ink, model_fill);
-      }
-    }
-  }
+  agent_ui_draw_refine_controls(region, layout, state);
 
   /* Send. */
   float generate_fill[4];
@@ -467,7 +429,13 @@ void agent_ui_draw_chip_row(ARegion *region,
       agent_ui_motion_sample(region, AgentIslandControl::Generate, layout->btn_generate),
       generate_fill);
   fill_round(&layout->btn_generate, radius, generate_fill);
-  label_centre(state->stop_visible ? "Stop" : "Send",
+  const char *primary = state->stop_visible ? IFACE_("Stop") :
+                        state->steer_visible ? IFACE_("Steer") :
+                                               IFACE_("Send");
+  /* A longer translation of Steer must not spill out of the button. */
+  const std::string primary_fit = ui::mixar_fit_text(
+      primary, std::max(0.0f, BLI_rctf_size_x(&layout->btn_generate) - pad), size);
+  label_centre(primary_fit.c_str(),
                BLI_rctf_cent_x(&layout->btn_generate),
                BLI_rctf_cent_y(&layout->btn_generate),
                size,

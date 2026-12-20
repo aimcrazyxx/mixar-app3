@@ -241,7 +241,13 @@ def test_native_surface_uses_timeline_camera_dropdown_without_top_switcher():
     assert "draw_top_dock" not in overlay
     assert '"3D Editor"' not in overlay
     assert '"Canvas"' not in overlay
-    assert "region->winy - unit * 2 - gap * 2" in overlay
+    # Compact actions must clear Zen's overlapping scene toolbar. Native
+    # visible bounds also avoid compensating twice in a reserved header.
+    assert "ED_region_visible_rect(region)" in overlay
+    assert "BKE_area_find_region_type(area, RGN_TYPE_HEADER)" in overlay
+    assert "header->winrct.ymin - region->winrct.ymin" in overlay
+    assert "action_top - unit * 2 - gap * 2" in overlay
+    assert "region->winy - unit * 2 - gap * 2" not in overlay
     assert "region->winy - unit * 6" not in overlay
     surface_ops = _read("ui/operators/surface_ops.py")
     # The Cinema surface replaced the camera DROPDOWN with the "My Cameras"
@@ -480,7 +486,7 @@ def test_capture_is_bound_to_i_in_a_keymap_dispatched_before_object_mode():
 def test_the_keycap_hint_matches_the_live_binding():
     """A painted hint is a promise; never paint a key the keymap does not bind."""
     top = _read_cc("view3d_director_cinema_top.cc")
-    assert '{0.0f, {"I"}, 1, "Insert keyframe", false}' in top
+    assert '{0.0f, {"I"}, 1, N_("Insert keyframe"), false}' in top
     assert '{"F"}' not in top
 
 
@@ -505,26 +511,16 @@ def test_capture_still_works_on_video_output_scenes():
     assert restore_media < restore_format
 
 
-def test_splat_scene_stills_capture_through_a_real_render():
-    """A splat scene's keyframe still must be a real EEVEE render.
-
-    ``render.opengl`` produces a blank frame in splat scenes: the KIRI
-    proxy draws only during interactive viewport redraws (never inside an
-    OpenGL render), the splat mesh itself is eye-hidden, and the
-    ``splat_render_camera`` handlers that push camera matrices into the
-    geometry-nodes sockets fire only for real renders. The capture path
-    must branch to ``render.render`` with the shot camera and restore
-    engine, samples, and scene camera afterwards.
-    """
+def test_splat_scene_stills_use_the_ordinary_viewport_capture():
+    """Built-in Gaussian splats draw in the viewport, so a splat scene's
+    keyframe still goes through the same ``render.opengl`` capture as any
+    other scene: no EEVEE detour, no camera matrices pushed anywhere."""
     capture = _read("core/capture.py")
 
-    assert "def _render_splat_still" in capture
-    assert "scene_has_splats(scene)" in capture
-    assert "_render_splat_still(scene, camera)" in capture
-    assert "enable_render_updates(scene.objects)" in capture
-    assert "bpy.ops.render.render(write_still=True)" in capture
-    assert "render.engine = old_engine" in capture
-    assert "scene.camera = old_camera" in capture
+    assert "_render_splat_still" not in capture
+    assert "splat_render_camera" not in capture
+    assert "scene_has_splats" not in capture
+    assert "bpy.ops.render.opengl(" in capture
 
 
 def test_navigate_supervises_walk_for_esc_and_cursor_reset():

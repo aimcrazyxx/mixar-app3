@@ -245,6 +245,25 @@ static uint64_t getMessageTime(GHOST_SystemWin32 *system)
   return system->getMilliSeconds() + t_delta;
 }
 
+/* Mixar: refresh a window's HDR state after a move, and say whether it changed.
+ *
+ * A window that only moved asks the window manager for no redraw (see
+ * `wm_window_change_is_move_only` in `wm_window.cc`), and the end of a
+ * title-bar move sends it no event at all. The Vulkan swap-chain reads this
+ * state when it presents, so an idle window carried to a display with another
+ * colour state (SDR to HDR at the same scale, another SDR white level) kept
+ * the old display's output until something else redrew it. The caller asks
+ * for a redraw of this one window when the state changed. */
+static bool mixar_update_hdr_info(GHOST_WindowWin32 *window)
+{
+  const GHOST_WindowHDRInfo before = window->getHDRInfo();
+  window->updateHDRInfo();
+  const GHOST_WindowHDRInfo after = window->getHDRInfo();
+  return before.hdr_enabled != after.hdr_enabled ||
+         before.wide_gamut_enabled != after.wide_gamut_enabled ||
+         before.sdr_white_level != after.sdr_white_level;
+}
+
 uint8_t GHOST_SystemWin32::getNumDisplays() const
 {
   return ::GetSystemMetrics(SM_CMONITORS);
@@ -315,7 +334,7 @@ GHOST_IContext *GHOST_SystemWin32::createOffscreenContext(GHOST_GPUSettings gpu_
 #ifdef WITH_VULKAN_BACKEND
     case GHOST_kDrawingContextTypeVulkan: {
       GHOST_Context *context = new GHOST_ContextVK(
-          context_params_offscreen, (HWND)0, 1, 2, gpu_settings.preferred_device);
+          context_params_offscreen, (HWND)0, 1, 1, gpu_settings.preferred_device);
       if (context->initializeDrawingContext()) {
         return context;
       }
@@ -1637,6 +1656,8 @@ void GHOST_SystemWin32::processTrackpad()
   }
 }
 
+static void mixar_remove_parent_hook(HWND child);
+
 LRESULT WINAPI GHOST_SystemWin32::s_wndProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
 {
   std::unique_ptr<GHOST_Event> event = nullptr;
@@ -1650,6 +1671,12 @@ LRESULT WINAPI GHOST_SystemWin32::s_wndProc(HWND hwnd, uint msg, WPARAM wParam, 
   GHOST_ASSERT(system, "GHOST_SystemWin32::s_wndProc(): system not initialized");
 
   if (hwnd) {
+
+    /* GHOST clears GWLP_USERDATA before DestroyWindow. Retire a tracked child's
+     * HWND even on close paths that never explicitly detach it. */
+    if (msg == WM_NCDESTROY) {
+      mixar_remove_parent_hook(hwnd);
+    }
 
     if (msg == WM_NCCREATE) {
       /* Tell Windows to automatically handle scaling of non-client areas
@@ -2180,7 +2207,9 @@ LRESULT WINAPI GHOST_SystemWin32::s_wndProc(HWND hwnd, uint msg, WPARAM wParam, 
         }
         case WM_EXITSIZEMOVE: {
           window->in_live_resize_ = 0;
-          window->updateHDRInfo();
+          if (mixar_update_hdr_info(window)) {
+            system->pushEvent(processWindowEvent(GHOST_kEventWindowUpdate, window));
+          }
           break;
         }
         case WM_PAINT: {
@@ -2245,7 +2274,9 @@ LRESULT WINAPI GHOST_SystemWin32::s_wndProc(HWND hwnd, uint msg, WPARAM wParam, 
           }
           else {
             event = processWindowEvent(GHOST_kEventWindowMove, window);
-            window->updateHDRInfo();
+            if (mixar_update_hdr_info(window)) {
+              system->pushEvent(processWindowEvent(GHOST_kEventWindowUpdate, window));
+            }
           }
 
           break;
@@ -2982,6 +3013,7 @@ static bool isStartedFromCommandPrompt()
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 static HWND mixar_get_hwnd(void *window_handle)
 {
@@ -3085,9 +3117,18 @@ static void mixar_reposition_child(MixarParentTrackInfo &info)
 
 static void mixar_reposition_children_for_parent(HWND parent)
 {
-  for (auto &pair : s_parent_tracks) {
+  /* SetWindowPos dispatches synchronously. A nested detach, destroy or install
+   * can invalidate the map iterator while the child is moving. */
+  std::vector<HWND> children;
+  for (const auto &pair : s_parent_tracks) {
     if (pair.second.parent == parent) {
-      mixar_reposition_child(pair.second);
+      children.push_back(pair.first);
+    }
+  }
+  for (HWND child : children) {
+    auto it = s_parent_tracks.find(child);
+    if (it != s_parent_tracks.end() && it->second.parent == parent) {
+      mixar_reposition_child(it->second);
     }
   }
 }
@@ -3098,7 +3139,9 @@ static void mixar_schedule_parent_reposition(HWND parent)
     return;
   }
   if (s_parent_track_pending.insert(parent).second) {
-    PostMessage(parent, MIXAR_WM_PARENT_TRACK_REPOSITION, 0, 0);
+    if (!PostMessage(parent, MIXAR_WM_PARENT_TRACK_REPOSITION, 0, 0)) {
+      s_parent_track_pending.erase(parent);
+    }
   }
 }
 
@@ -3111,8 +3154,9 @@ static LRESULT CALLBACK mixar_parent_track_subclass_proc(
     UINT_PTR /*uIdSubclass*/, DWORD_PTR /*dwRefData*/)
 {
   if (uMsg == MIXAR_WM_PARENT_TRACK_REPOSITION) {
-    s_parent_track_pending.erase(hwnd);
-    mixar_reposition_children_for_parent(hwnd);
+    if (s_parent_track_pending.erase(hwnd)) {
+      mixar_reposition_children_for_parent(hwnd);
+    }
     return 0;
   }
   if (uMsg == WM_WINDOWPOSCHANGED) {
@@ -3148,15 +3192,16 @@ static void mixar_install_parent_hook(HWND child, HWND parent,
                                       MixarTrackMode mode, int margin_bottom,
                                       int offset_x, int offset_y)
 {
-  /* Remove existing tracking for this child if any. */
   auto it = s_parent_tracks.find(child);
-  if (it != s_parent_tracks.end()) {
-    s_parent_tracks.erase(it);
+  if (it != s_parent_tracks.end() && it->second.parent != parent) {
+    mixar_remove_parent_hook(child);
   }
 
   /* Install a subclass on the parent window (idempotent — calling
    * SetWindowSubclass with the same proc + ID replaces the entry). */
-  SetWindowSubclass(parent, mixar_parent_track_subclass_proc, 2, 0);
+  if (!SetWindowSubclass(parent, mixar_parent_track_subclass_proc, 2, 0)) {
+    return;
+  }
 
   MixarParentTrackInfo info;
   info.child = child;
@@ -3184,6 +3229,7 @@ static void mixar_remove_parent_hook(HWND child)
       }
     }
     if (!parent_still_tracked) {
+      s_parent_track_pending.erase(parent);
       RemoveWindowSubclass(parent, mixar_parent_track_subclass_proc, 2);
     }
   }
@@ -3653,31 +3699,37 @@ extern "C" bool Mixar_WindowSetBlurBehind(void *window_handle, bool enable)
   if (!hwnd) {
     return false;
   }
-  if (enable && !Mixar_WindowHasAlphaChannel(window_handle)) {
-    Mixar_Win32GlassSetEnabled(hwnd, false);
-    return false;
-  }
-  const bool dwm_ok = Mixar_Win32GlassSetEnabled(hwnd, enable);
 #ifdef WITH_VULKAN_BACKEND
   GHOST_WindowWin32 *win32 = static_cast<GHOST_WindowWin32 *>(window_handle);
   if (win32->getDrawingContextType() == GHOST_kDrawingContextTypeVulkan) {
     GHOST_Context *context = win32->getContext();
-    if (context != nullptr) {
-      GHOST_ContextVK *vk = static_cast<GHOST_ContextVK *>(context);
-      if (!vk->mixar_set_premultiplied_composite_alpha(enable && dwm_ok)) {
-        if (enable && dwm_ok) {
-          Mixar_Win32GlassSetEnabled(hwnd, false);
-          return false;
-        }
-      }
-    }
-    else if (enable && dwm_ok) {
+    if (context == nullptr) {
       Mixar_Win32GlassSetEnabled(hwnd, false);
-      return false;
+      return !enable;
     }
+    /* Vulkan windows draw into Blender's RGBA back-left texture, not the
+     * swapchain, so wm_draw_mixar_glass always has destination alpha to put
+     * the frost under. That frost presents opaque interior pixels clipped by
+     * the rounded HWND region: it never needs the swapchain to hand alpha to
+     * DWM. Windows drivers commonly offer only an opaque surface (NVIDIA
+     * does), and Blender 5.3 made Vulkan the Windows x64 default, so gating
+     * frost on premultiplied composite alpha turned the island and pill
+     * opaque. Premultiply only where the surface supports it. */
+    bool gpu_frost_allowed;
+    const bool dwm_ok = Mixar_Win32GlassSetEnabled(hwnd, enable, &gpu_frost_allowed);
+    GHOST_ContextVK *vk = static_cast<GHOST_ContextVK *>(context);
+    const bool premul = enable && dwm_ok && vk->mixar_supports_non_opaque_composite_alpha();
+    /* A failed switch leaves the swapchain opaque, which the frost tolerates. */
+    vk->mixar_set_premultiplied_composite_alpha(premul);
+    /* The rounded HWND can present our finished GPU composite after DWM rejects alpha. */
+    return dwm_ok || gpu_frost_allowed;
   }
 #endif
-  return dwm_ok;
+  if (enable && !Mixar_WindowHasAlphaChannel(window_handle)) {
+    Mixar_Win32GlassSetEnabled(hwnd, false);
+    return false;
+  }
+  return Mixar_Win32GlassSetEnabled(hwnd, enable);
 }
 
 extern "C" void Mixar_WindowMakeKey(void *window_handle)
@@ -3703,6 +3755,13 @@ extern "C" void Mixar_WindowMakeKey(void *window_handle)
     }
   }
   SetForegroundWindow(hwnd);
+}
+
+/* True when the window is the foreground window (see the Cocoa twin). */
+extern "C" bool Mixar_WindowIsKey(void *window_handle)
+{
+  HWND hwnd = mixar_get_hwnd(window_handle);
+  return hwnd != nullptr && ::GetForegroundWindow() == hwnd;
 }
 
 extern "C" void Mixar_WindowSetFloatingLevel(void *window_handle)
@@ -3878,6 +3937,20 @@ extern "C" void Mixar_WindowOrderFrontNoActivate(void *window_handle)
 
   SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE);
+}
+
+/* Bring Mixar's main window to the foreground after a browser sign-in
+ * succeeded. Best-effort: a minimised window is restored first, and
+ * Mixar_WindowMakeKey carries the AttachThreadInput workaround for a
+ * process that has lost foreground permission. */
+extern "C" void Mixar_AppActivate(void *window_handle)
+{
+  HWND hwnd = mixar_get_hwnd(window_handle);
+  if (!hwnd) return;
+  if (IsIconic(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  }
+  Mixar_WindowMakeKey(window_handle);
 }
 
 extern "C" void Mixar_WindowSetParent(void *child_handle, void *parent_handle)

@@ -22,6 +22,8 @@ set(SRC
   mixie_dragdrop.cc
   mixie_draw_moodboard.cc
   mixie_draw_moodboard_chrome.cc
+  mixie_moodboard_first_use.cc
+  mixie_moodboard_first_use.hh
   mixie_draw_moodboard_annotations.cc
   mixie_draw_moodboard_frames.cc
   mixie_draw_moodboard_frame_actions.cc
@@ -40,6 +42,9 @@ set(SRC
   mixie_moodboard_node_layout.cc
   mixie_moodboard_template_drag.cc
   mixie_moodboard_template_drag.hh
+  mixie_moodboard_template_strip.cc
+  mixie_moodboard_template_strip.hh
+  mixie_moodboard_template_strip_paging.hh
   mixie_draw_moodboard_images.cc
   mixie_draw_moodboard_texture_cache.cc
   mixie_draw_moodboard_textboxes.cc
@@ -60,6 +65,12 @@ set(SRC
   mixie_moodboard_ops_masks.cc
   mixie_moodboard_ops_preview.cc
   mixie_moodboard_ops_preview_window.cc
+  mixie_moodboard_video_card.cc
+  mixie_moodboard_video_glyphs.cc
+  mixie_moodboard_video_audio_device.cc
+  mixie_moodboard_video_player.cc
+  mixie_moodboard_video_player_draw.cc
+  mixie_moodboard_video_session.cc
   mixie_moodboard_ops_frame_select.cc
   mixie_moodboard_ops_rename_frame.cc
   mixie_moodboard_ops_rename_media.cc
@@ -80,6 +91,11 @@ set(SRC
   mixie_moodboard_node_layout.hh
   mixie_moodboard_socket_style.hh
   mixie_moodboard_ops_common.hh
+  mixie_moodboard_video_card.hh
+  mixie_moodboard_video_glyphs.hh
+  mixie_moodboard_video_audio_device.hh
+  mixie_moodboard_video_player.hh
+  mixie_moodboard_video_session.hh
 )
 
 set(LIB
@@ -96,6 +112,7 @@ set(LIB
   PRIVATE bf::intern::guardedalloc
   PRIVATE bf::dependencies::fmt
   PRIVATE bf::windowmanager
+  PRIVATE bf::dependencies::optional::audaspace
   bf_editor_interface
 )
 

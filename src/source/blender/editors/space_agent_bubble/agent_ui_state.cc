@@ -20,7 +20,7 @@
  *                 (no invented "New Chat" fallback)
  *   segmented     scene.mixie_chat_mode == 'AGENT'
  *   auto switch   scene.mixie_chat_auto_mode
- *   model chip    wm.mixar_agent_model_label / wm.mixar_agent_model_byok_active
+ *   model chip    wm.mixar_agent_{source,source_label,chip_name,source_state}
  *                 (absent until the Python half registers them)
  *   placeholder   shown while scene.mixie_chat_input is empty
  *   queue count   live rows in wm.mixie_queue.items
@@ -38,8 +38,10 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_string.h"
-#include "BLI_string_utf8.h"
+#include "BLI_string.hh"
+#include "BLI_string_utf8.hh"
+
+#include "BLT_translation.hh"
 
 #include "BKE_context.hh"
 
@@ -52,10 +54,13 @@
 #include "WM_api.hh"
 
 #include "ED_moodboard_attachment.hh"
+#include "ED_space_api.hh"
 
 #include "agent_ui_draw.hh"
 #include "agent_ui_cat_activity.hh"
 #include "agent_ui_layout.hh"
+#include "agent_ui_engine.hh"
+#include "agent_ui_provider.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -196,13 +201,63 @@ int read_queue_count(wmWindowManager *wm)
 
 }  // namespace
 
+AgentTabId agent_ui_tab_from_identifier(const char *identifier)
+{
+  /* Which content the card shows — wm.mixar_bubble_tab, a WindowManager
+   * enum registered in agent_bubble/ui/properties/bubble_tab_props.py.
+   * Match on stable enum IDENTIFIERS, never display names or indices. */
+  const struct {
+    const char *id;
+    AgentTabId tab;
+  } tab_map[] = {
+      {"AGENT", AGENT_TAB_AGENT},
+      {"THREE_D", AGENT_TAB_3D},
+      {"IMAGE", AGENT_TAB_IMAGE},
+      {"VIDEO", AGENT_TAB_VIDEO},
+      {"SPLAT", AGENT_TAB_SPLAT},
+      {"ADDON", AGENT_TAB_ADDON},
+      {"GENERATIONS", AGENT_TAB_GENERATIONS},
+      {"QUEUE", AGENT_TAB_QUEUE},
+  };
+  if (identifier) {
+    for (const auto &m : tab_map) {
+      if (STREQ(identifier, m.id)) {
+        return m.tab;
+      }
+    }
+  }
+  return AGENT_TAB_COUNT;
+}
+
+bool ED_agent_bubble_tab_shows_chat(const bContext *C, const bool unknown)
+{
+  wmWindowManager *wm = CTX_wm_manager(C);
+  if (!wm) {
+    return unknown;
+  }
+  PointerRNA wm_ptr = RNA_id_pointer_create(&wm->id);
+  PropertyRNA *prop = RNA_struct_find_property(&wm_ptr, "mixar_bubble_tab");
+  if (!prop || RNA_property_type(prop) != PROP_ENUM) {
+    return unknown; /* Not registered yet (the card is Agent until then). */
+  }
+  const char *ident = nullptr;
+  if (!RNA_property_enum_identifier(
+          nullptr, &wm_ptr, prop, RNA_property_enum_get(&wm_ptr, prop), &ident) ||
+      ident == nullptr)
+  {
+    return unknown;
+  }
+  return agent_ui_tab_shows_chat(agent_ui_tab_from_identifier(ident));
+}
+
 void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
 {
   *r_state = {};
 
   r_state->active_tab = AGENT_TAB_AGENT;  /* overwritten from wm below */
-  r_state->splat_is_new = true;
-  r_state->placeholder = "Describe your scene here...";
+  r_state->addon_is_new = true;
+  /* Placeholders are translated per gather (the language can change). */
+  r_state->placeholder = IFACE_("Describe your scene here...");
   r_state->agent_mode = true;
 
   Scene *scene = CTX_data_scene(C);
@@ -211,27 +266,18 @@ void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
   r_state->cat_scene = scene;
 
   if (wm) {
-    /* Which content the card shows — wm.mixar_bubble_tab, a WindowManager
-     * enum registered in agent_bubble/ui/properties/bubble_tab_props.py.
-     * Falls back to AGENT before Python registers it. */
-    /* Match on stable enum IDENTIFIERS, never display names. */
+    /* Falls back to AGENT before Python registers wm.mixar_bubble_tab. */
     PointerRNA wm_tab_ptr = RNA_id_pointer_create(&wm->id);
-    const struct {
-      const char *id;
-      AgentTabId tab;
-    } tab_map[] = {
-        {"AGENT", AGENT_TAB_AGENT},
-        {"THREE_D", AGENT_TAB_3D},
-        {"IMAGE", AGENT_TAB_IMAGE},
-        {"VIDEO", AGENT_TAB_VIDEO},
-        {"SPLAT", AGENT_TAB_SPLAT},
-        {"GENERATIONS", AGENT_TAB_GENERATIONS},
-        {"QUEUE", AGENT_TAB_QUEUE},
-    };
-    for (const auto &m : tab_map) {
-      if (enum_is(&wm_tab_ptr, "mixar_bubble_tab", m.id)) {
-        r_state->active_tab = m.tab;
-        break;
+    if (PropertyRNA *prop = RNA_struct_find_property(&wm_tab_ptr, "mixar_bubble_tab")) {
+      const char *ident = nullptr;
+      if (RNA_property_type(prop) == PROP_ENUM &&
+          RNA_property_enum_identifier(
+              nullptr, &wm_tab_ptr, prop, RNA_property_enum_get(&wm_tab_ptr, prop), &ident))
+      {
+        const AgentTabId tab = agent_ui_tab_from_identifier(ident);
+        if (tab != AGENT_TAB_COUNT) {
+          r_state->active_tab = tab;
+        }
       }
     }
   }
@@ -257,12 +303,14 @@ void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
                              read_bool_prop(&scene_ptr, "mixie_run_open");
     if (r_state->status_active) {
       BLI_strncpy(
-          r_state->status_text, "Working", sizeof(r_state->status_text));
+          r_state->status_text, IFACE_("Working"), sizeof(r_state->status_text));
     }
     r_state->agent_mode = enum_is(&scene_ptr, "mixie_chat_mode", "AGENT");
     /* A scene saved before the chat registered the property reads false —
      * the same default the send path uses (core/composer_send.py). */
     r_state->auto_mode = read_bool_prop(&scene_ptr, "mixie_chat_auto_mode");
+    r_state->prompt_refined = read_bool_prop(&scene_ptr, "mixie_chat_prompt_refined");
+    r_state->prompt_refining = read_bool_prop(&scene_ptr, "mixie_chat_prompt_refining");
     cat.busy = r_state->status_busy;
     cat.waiting = enum_is(&scene_ptr, "mixie_chat_state", "AWAITING_INPUT") ||
                   enum_is(&scene_ptr, "mixie_chat_state", "MODIFYING");
@@ -272,6 +320,14 @@ void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
     read_string_prop(&scene_ptr, "mixie_chat_input", r_state->input_text, sizeof(r_state->input_text));
     r_state->prompt_empty = (r_state->input_text[0] == '\0');
     r_state->stop_visible = r_state->status_busy && r_state->prompt_empty;
+    /* Work under way that a message joins: Send reads Steer and the empty
+     * composer says so. Never MODIFYING / AWAITING_INPUT, where Send answers. */
+    const bool steerable = enum_is(&scene_ptr, "mixie_chat_state", "BUSY") ||
+                           r_state->status_active;
+    r_state->steer_visible = steerable && !r_state->prompt_empty;
+    if (steerable) {
+      r_state->placeholder = IFACE_("Mixie is working. Type here to steer it...");
+    }
 
     PropertyRNA *messages = RNA_struct_find_property(&scene_ptr, "mixie_chat_messages");
     r_state->has_transcript =
@@ -367,24 +423,11 @@ void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
                                std::clamp(RNA_property_float_get(&wm_ptr, level), 0.0f, 1.0f) :
                                0.0f;
   }
-  /* Hosted model pick — the WindowManager mirror the Python half writes
-   * (byok preference state). A build whose Python half has not landed, or
-   * an old .blend opened before the properties registered, reads as "no
-   * picker": the chip is left out entirely instead of popping a menu that
-   * is not registered. */
-  r_state->model_available = false;
-  r_state->model_byok_active = false;
-  r_state->model_label[0] = '\0';
-  if (wm) {
-    PointerRNA wm_ptr = RNA_id_pointer_create(&wm->id);
-    PropertyRNA *label = RNA_struct_find_property(&wm_ptr, "mixar_agent_model_label");
-    if (label && RNA_property_type(label) == PROP_STRING) {
-      r_state->model_available = true;
-      read_string_prop(
-          &wm_ptr, "mixar_agent_model_label", r_state->model_label, sizeof(r_state->model_label));
-      r_state->model_byok_active = read_bool_prop(&wm_ptr, "mixar_agent_model_byok_active");
-    }
-  }
+  /* The model chip: the Python half's WindowManager mirror; absent
+   * properties read as "no picker" (agent_ui_provider.cc). */
+  agent_ui_provider_gather(wm, r_state);
+  /* The engine chip: likewise (agent_ui_engine.cc). */
+  agent_ui_engine_gather(wm, r_state);
 
   cat.listening = r_state->voice_listening;
   if (scene) {
@@ -453,7 +496,7 @@ void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
   }
 
   if (r_state->scribble_armed) {
-    r_state->placeholder = "Draw or type instructions. Enter to send.";
+    r_state->placeholder = IFACE_("Draw or type instructions. Enter to send.");
     if (scene) {
       PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
       read_string_prop(&scene_ptr, "mixie_chat_input", r_state->sketch_prompt,
@@ -461,22 +504,7 @@ void agent_ui_state_gather(const bContext *C, AgentIslandState *r_state)
     }
   }
   else if (r_state->mark_count > 0) {
-    r_state->placeholder = "Sketch ready. Add instructions, then Send.";
-  }
-
-  /* Same property the account card meters — one source of truth for credits.
-   * The backend owns the percentage (grandfathered allocations, trials and
-   * clamping all live there); this only ever reads it. */
-  r_state->credits_remaining = -1.0f;
-  if (wm) {
-    PointerRNA wm_ptr = RNA_id_pointer_create(&wm->id);
-    if (read_bool_prop(&wm_ptr, "mixar_usage_ready")) {
-      PropertyRNA *pct = RNA_struct_find_property(&wm_ptr, "mixar_usage_remaining_pct");
-      if (pct && RNA_property_type(pct) == PROP_FLOAT) {
-        r_state->credits_remaining =
-            std::clamp(RNA_property_float_get(&wm_ptr, pct) / 100.0f, 0.0f, 1.0f);
-      }
-    }
+    r_state->placeholder = IFACE_("Sketch ready. Add instructions, then Send.");
   }
 }
 

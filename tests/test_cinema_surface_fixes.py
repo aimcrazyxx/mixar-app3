@@ -208,7 +208,8 @@ def test_the_stage_spans_the_columns_and_hosts_the_gizmos():
     # the Mixar mark. It is chrome only.
     assert "brand_chip(" in TOP
     assert "ICON_MIXAR_ICON" in TOP
-    assert "CinemaBrandTop" in TOP
+    assert "MIXAR_THEME_LOAD(brand_top, CinemaPillOnA)" in TOP
+    assert "MIXAR_THEME_LOAD(brand_bottom, CinemaPillOnB)" in TOP
     assert (
         "brand_chip(cinema_design_rect(region, margin, STRIP_Y, CINEMA_PANEL_W, CINEMA_PHONE_H))"
         in TOP
@@ -287,7 +288,7 @@ def test_frame_fields_yield_to_the_transport():
 
 
 def test_the_aerial_hint_is_bound():
-    assert '{0.0f, {"O"}, 1, "Aerial view", false}' in TOP
+    assert '{0.0f, {"O"}, 1, N_("Aerial view"), false}' in TOP
     assert '"mixar.director_aerial",' in KEYMAP
     assert "type='O'," in KEYMAP
     assert "director_aerial" in KEYMAP.split("_OPERATOR_NAMES")[1]
@@ -376,11 +377,23 @@ def test_mode_slider_uses_final_window_geometry():
     assert "view2d_scale_get_x" in body
     assert "BLI_rctf_translate(&left->rect" in body
     assert "BLI_rctf_translate(&right->rect" in body
-    assert "UI_HIDDEN" in body  # overflow tabs cannot cover the centered switch
+    # Overflow tabs cannot cover the centered switch: they collapse into the
+    # workspace dropdown (pinned by tests/test_workspace_tab_overflow.py).
+    assert "mixar_topbar_fit_workspace_tabs(C, block, limit)" in body
     source = (WORKFLOW / "ui/headers/mode_filter_header.py").read_text()
     assert "_centring_pad_px" not in source
     assert "MIXAR_MT_engine_workspaces" in source
     assert "MIXAR_PT_scene_controls" in source
+
+
+def test_mode_slider_centring_skips_popups_opened_from_the_topbar():
+    # The splash opened from the Mixar icon keeps the topbar as its context
+    # area; centring its Zen/Engine buttons moved them out of the popup and
+    # left "Choose Your Mode" empty. Only the topbar's own header centres.
+    body = TOPBAR[TOPBAR.index("void mixar_topbar_center_mode_slider("):]
+    guard = body[: body.index("Button *left")]
+    assert "region->regiontype != RGN_TYPE_HEADER" in guard
+    assert "return;" in guard
 
 
 # -------------------------------------------------------------------------

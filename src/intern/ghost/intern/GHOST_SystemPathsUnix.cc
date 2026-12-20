@@ -7,6 +7,7 @@
  * \ingroup GHOST
  */
 
+#include <mutex>
 #include <optional>
 #include <sstream>
 
@@ -118,8 +119,7 @@ const char *GHOST_SystemPathsUnix::getUserDir(int version, const char *versionst
   return user_path.c_str();
 }
 
-std::optional<std::string> GHOST_SystemPathsUnix::getUserSpecialDir(
-    GHOST_TUserSpecialDirTypes type) const
+static std::optional<std::string> user_special_dir_query(GHOST_TUserSpecialDirTypes type)
 {
   const char *type_str;
 
@@ -144,7 +144,9 @@ std::optional<std::string> GHOST_SystemPathsUnix::getUserSpecialDir(
       break;
     case GHOST_kUserSpecialDirCaches: {
       const char *cache_dir = getenv("XDG_CACHE_HOME");
-      if (cache_dir) {
+      /* MIXAR: XDG spec: an empty or relative value is invalid and must be ignored (empty made
+       * the caches root the per-session temp directory, relative left Python no cache). */
+      if (cache_dir && cache_dir[0] == '/') {
         return cache_dir;
       }
 
@@ -185,6 +187,23 @@ std::optional<std::string> GHOST_SystemPathsUnix::getUserSpecialDir(
 
   std::string path = path_stream.str();
   return path[0] ? std::optional(path) : std::nullopt;
+}
+
+std::optional<std::string> GHOST_SystemPathsUnix::getUserSpecialDir(
+    GHOST_TUserSpecialDirTypes type) const
+{
+  /* Cached result to avoid launching a process on every call. */
+  GHOST_ASSERT(uint(type) < uint(GHOST_kUserSpecialDirType_Num), "Invalid type");
+  UserSpecialDirCache &cached = user_special_dir_cache_[type];
+  if (!cached.resolved) {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (!cached.resolved) {
+      cached.path = user_special_dir_query(type);
+      cached.resolved = true;
+    }
+  }
+  return cached.path;
 }
 
 const char *GHOST_SystemPathsUnix::getBinaryDir() const

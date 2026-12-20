@@ -7,7 +7,7 @@
  * \brief Screen-space floating controls for selected moodboard nodes.
  *
  * Shared screen-space model/settings, prompt and action controls.
- * The Python node-settings popup owns the parameter schema renderer.
+ * Direct model selection and an anchored settings overlay preserve the prompt.
  * Both hosts use the same content bounds and native widgets.
  */
 
@@ -18,8 +18,16 @@
 #include "BKE_preview_image.hh"
 #include "BKE_scene.hh"
 
-#include "BLI_string.h"
+#include <array>
+#include <cmath>
+
+#include "BLI_math_geom_c.hh"
+#include "BLI_math_vector_types.hh"
+#include "BLI_string.hh"
+#include "../interface/interface_intern.hh"
 #include "BLI_vector.hh"
+
+#include "BLT_translation.hh"
 
 #include "DNA_object_types.h"
 #include "DNA_theme_types.h"   /* UI_SCALE_FAC */
@@ -121,27 +129,7 @@ static void add_action_toolbar(const bContext *C,
     }
   }
 
-  /* One stable model/settings entry, regardless of host width. */
-  const auto metrics = ui::mixar_density_metrics(ui::MixarDensity::Compact, UI_SCALE_FAC);
-  const int margin = int(metrics.padding);
-  const int height = int(metrics.control_height);
-  char model[MIXIE_GRAPH_LABEL_BUF];
-  mixie_rna_string_get_clamped(node, "model_label", model, sizeof(model));
-  ui::Button *settings = ui::uiDefIconTextButO(block,
-                                               ui::ButtonType::But,
-                                               "MIXIE_OT_moodboard_node_settings",
-                                               wm::OpCallContext::InvokeDefault,
-                                               ICON_PREFERENCES,
-                                               model[0] ? model : "Model & Settings",
-                                               controls.xmin + margin,
-                                               controls.ymax - margin - height,
-                                               BLI_rcti_size_x(&controls) - 2 * margin,
-                                               height,
-                                               "Choose a model and adjust generation settings");
-  ui::mixar_style_button(settings, ui::MixarComponent::Action,
-                        ui::MixarVariant::Secondary, UI_SCALE_FAC * 0.65f);
-  RNA_string_set(ui::button_operator_ptr_ensure(settings), "node_id", node_id);
-  controls.ymax -= height + int(metrics.gap);
+  moodboard_add_node_settings(block, node, controls, generation_running, node_id);
   /* All controls remain anchored to the full card, including off-canvas edges. */
   moodboard_add_node_tile_controls(
       block, node, controls, generation_running, has_result, state, edit_mode, node_id);
@@ -194,10 +182,10 @@ static void add_asset_preview(const bContext *C,
       ui::Button *picker = ui::uiDefIconTextButO(
           block, ui::ButtonType::But, "MIXIE_OT_moodboard_select_mesh",
           wm::OpCallContext::InvokeDefault, ICON_OUTLINER_OB_MESH,
-          object_ptr.data ? "Change Mesh" : "Select Mesh",
+          object_ptr.data ? IFACE_("Change Mesh") : IFACE_("Select Mesh"),
           BLI_rcti_cent_x(&card) - width / 2,
           object_ptr.data ? card.ymin : BLI_rcti_cent_y(&card) - height / 2,
-          width, height, "Choose a mesh from this scene for the Moodboard node");
+          width, height, TIP_("Choose a mesh from this scene for the Moodboard node"));
       ui::mixar_style_button(picker, ui::MixarComponent::Action,
                             ui::MixarVariant::Secondary, UI_SCALE_FAC * 0.65f);
       RNA_string_set(ui::button_operator_ptr_ensure(picker), "node_id", node_id);
@@ -209,7 +197,8 @@ static void add_asset_preview(const bContext *C,
         mixie_rna_string_get_clamped(node, "object_names", names, sizeof(names));
         const auto style = ui::mixar_text_style(ui::MixarTextRole::Caption, UI_SCALE_FAC);
         const std::string label = ui::mixar_fit_text(
-            names[0] ? "Mesh removed from scene" : "Choose a scene mesh", width, style);
+            names[0] ? IFACE_("Mesh removed from scene") : IFACE_("Choose a scene mesh"),
+            width, style);
         ui::mixar_label_center(label.c_str(), BLI_rcti_cent_x(&card),
                               BLI_rcti_cent_y(&card) + height + metrics.gap,
                               style, ui::mixar_tokens::mixar_zen().secondary);
@@ -220,7 +209,7 @@ static void add_asset_preview(const bContext *C,
       mixie_rna_string_get_clamped(node, "object_names", names, sizeof(names));
       const auto style = ui::mixar_text_style(ui::MixarTextRole::Caption, UI_SCALE_FAC);
       const std::string label = ui::mixar_fit_text(
-          names[0] ? "Mesh removed from scene" : "Choose a scene mesh",
+          names[0] ? IFACE_("Mesh removed from scene") : IFACE_("Choose a scene mesh"),
           BLI_rcti_size_x(&card), style);
       ui::mixar_label_center(label.c_str(), BLI_rcti_cent_x(&card), BLI_rcti_cent_y(&card),
                             style, ui::mixar_tokens::mixar_zen().secondary);
@@ -244,10 +233,52 @@ static void add_asset_preview(const bContext *C,
   else {
     const auto style = ui::mixar_text_style(ui::MixarTextRole::Caption, UI_SCALE_FAC);
     const char *message = RNA_boolean_get(node, "scene_mesh_reference") ?
-                              "Mesh unavailable" : "3D asset";
+                              IFACE_("Mesh unavailable") : IFACE_("3D asset");
     const std::string label = ui::mixar_fit_text(message, BLI_rcti_size_x(&card), style);
     ui::mixar_label_center(label.c_str(), BLI_rcti_cent_x(&card), BLI_rcti_cent_y(&card),
                            style, ui::mixar_tokens::mixar_zen().secondary);
+  }
+}
+
+/** The text pass paints after native card controls. Snapshot its rotated
+ * footprints so hidden controls cannot consume clicks meant for that text. */
+static void exclude_text_overlays(ui::Block *block, PointerRNA *scene, View2D *v2d)
+{
+  PropertyRNA *boxes = RNA_struct_find_property(scene, "mixie_moodboard_textboxes");
+  if (!boxes) {
+    return;
+  }
+  Vector<std::array<float2, 4>> footprints;
+  CollectionPropertyIterator iter{};
+  RNA_property_collection_begin(scene, boxes, &iter);
+  while (iter.valid) {
+    const float x = RNA_float_get(&iter.ptr, "position_x");
+    const float y = RNA_float_get(&iter.ptr, "position_y");
+    const float w = RNA_float_get(&iter.ptr, "width");
+    const float h = RNA_float_get(&iter.ptr, "height");
+    const float angle = RNA_float_get(&iter.ptr, "rotation") * (M_PI / 180.0f);
+    const float cosine = std::cos(angle), sine = std::sin(angle);
+    std::array<float2, 4> corners = {float2(-w/2, -h/2), float2(w/2, -h/2),
+                                     float2(w/2, h/2), float2(-w/2, h/2)};
+    for (float2 &p : corners) {
+      const float px = x + w/2 + p.x * cosine - p.y * sine;
+      const float py = y + h/2 + p.x * sine + p.y * cosine;
+      ui::view2d_view_to_region_fl(v2d, px, py, &p.x, &p.y);
+    }
+    footprints.append(corners);
+    RNA_property_collection_next(&iter);
+  }
+  RNA_property_collection_end(&iter);
+  if (!footprints.is_empty()) {
+    block->mixar_point_is_occluded = [footprints = std::move(footprints)](float x, float y) {
+      const float2 point(x, y);
+      for (const auto &quad : footprints) {
+        if (isect_point_quad_v2(point, quad[0], quad[1], quad[2], quad[3])) {
+          return true;
+        }
+      }
+      return false;
+    };
   }
 }
 
@@ -302,6 +333,7 @@ void mixie_draw_moodboard_graph_controls(const bContext *C,
    * (mixie_draw_moodboard_media_actions.cc). */
   moodboard_add_selected_media_actions(C, block, v2d, region, &scene_ptr, cache);
 
+  exclude_text_overlays(block, &scene_ptr, v2d);
   ui::block_end(C, block);
   for (const ObjectPreviewDraw &preview : object_previews) {
     PreviewImage *preview_image = BKE_previewimg_id_ensure(&preview.object->id);

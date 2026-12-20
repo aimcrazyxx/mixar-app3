@@ -12,6 +12,7 @@ import uuid
 
 import bpy
 
+from mixar.modules.common.i18n import data_, rpt_
 from .frame_math import frames_per_beat, next_beat_frame
 from .keying import key_camera_pose
 from .retime import note_beat_timing
@@ -79,43 +80,10 @@ def camera_shared_elsewhere(scene, shot) -> bool:
     )
 
 
-def _render_splat_still(scene, camera):
-    """Capture a splat scene's still through a real EEVEE render.
-
-    A viewport OpenGL capture comes out blank in splat scenes: the KIRI
-    proxy draws only during interactive viewport redraws (never inside
-    ``render.opengl``), the splat mesh itself is eye-hidden, and the
-    splat_render_camera handlers that push camera matrices into the
-    geometry-nodes sockets fire only for real renders. So capture the way
-    the Beauty video pass renders: EEVEE evaluating the splat's
-    camera-facing quads, with the render handlers feeding the camera.
-    """
-    from mixar.modules.moodboard.core.splat_render_camera import (
-        enable_render_updates,
-    )
-
-    render = scene.render
-    old_engine = render.engine
-    old_samples = scene.eevee.taa_render_samples
-    old_camera = scene.camera
-    try:
-        # Safe no-op when already enabled; covers splats from files saved
-        # before import-time enabling existed.
-        enable_render_updates(scene.objects)
-        scene.camera = camera
-        render.engine = 'BLENDER_EEVEE'
-        scene.eevee.taa_render_samples = 16
-        return bpy.ops.render.render(write_still=True)
-    finally:
-        render.engine = old_engine
-        scene.eevee.taa_render_samples = old_samples
-        scene.camera = old_camera
-
-
-def _render_viewport_still(context, scene, camera, display_name: str):
+def _render_viewport_still(context, scene, display_name: str):
     target = find_view3d_context(context)
     if target is None:
-        raise RuntimeError("No 3D viewport is available")
+        raise RuntimeError(rpt_("No 3D viewport is available"))
     window, area, region, space = target
     render = scene.render
     image_settings = render.image_settings
@@ -138,9 +106,6 @@ def _render_viewport_still(context, scene, camera, display_name: str):
             image_settings.media_type = 'IMAGE'
         image_settings.file_format = 'PNG'
         image_settings.color_mode = 'RGB'
-        from mixar.modules.moodboard.core.splat_render_camera import (
-            scene_has_splats,
-        )
 
         with context.temp_override(
             window=window,
@@ -149,15 +114,14 @@ def _render_viewport_still(context, scene, camera, display_name: str):
             space_data=space,
             scene=scene,
         ):
-            if scene_has_splats(scene):
-                result = _render_splat_still(scene, camera)
-            else:
-                result = bpy.ops.render.opengl(
-                    write_still=True,
-                    view_context=True,
-                )
+            # Built-in Gaussian splats draw in the viewport, so a splat scene
+            # captures through the same OpenGL path as any other.
+            result = bpy.ops.render.opengl(
+                write_still=True,
+                view_context=True,
+            )
         if 'FINISHED' not in result or not os.path.isfile(path):
-            raise RuntimeError("Viewport capture did not produce an image")
+            raise RuntimeError(rpt_("Viewport capture did not produce an image"))
 
         # Pack the still into the blend WITHOUT boarding it. Captures used to
         # land on the moodboard immediately, which cluttered the board; stills
@@ -180,6 +144,17 @@ def _render_viewport_still(context, scene, camera, display_name: str):
             pass
 
 
+def _still_in_beats(scene, image, shot=None) -> bool:
+    """Whether any beat still shows *image*: one of *shot*'s, or one in any
+    shot of the scene. A duplicated keyframe shares its still on purpose, and
+    a split moves stills into another shot, so one shot's beats are not
+    enough to know the still is free."""
+    shots = list(getattr(getattr(scene, "mixar_director", None), "shots", ()) or ())
+    if shot is not None:
+        shots.append(shot)
+    return any(beat.image == image for item in shots for beat in item.beats)
+
+
 def _discard_still(scene, image, shot=None) -> None:
     """Drop a replaced capture's packed still if nothing else wants it.
 
@@ -194,7 +169,7 @@ def _discard_still(scene, image, shot=None) -> None:
     board = getattr(scene, "mixie_moodboard_images", None)
     if board is not None and any(item.image == image for item in board):
         return
-    if shot is not None and any(beat.image == image for beat in shot.beats):
+    if _still_in_beats(scene, image, shot):
         return
     if getattr(image, "users", 0) != 0:
         return
@@ -216,11 +191,11 @@ def capture_beat(context, shot, beat_seconds: float, *, replace_existing: bool =
     Manual capture keeps the append, which is the repeat-capture quick flow.
     """
     if shot.state != 'DRAFT':
-        raise ValueError("Create a new take before editing a locked shot")
+        raise ValueError(rpt_("Create a new take before editing a locked shot"))
     camera = shot.camera
     scene = shot_scene(shot, context.scene)
     if camera is None or camera.type != 'CAMERA':
-        raise ValueError("Choose a camera before capturing a keyframe")
+        raise ValueError(rpt_("Choose a camera before capturing a keyframe"))
 
     enter_camera_view(context, camera, remember=False)
     world_matrix = camera.matrix_world.copy()
@@ -270,8 +245,7 @@ def capture_beat(context, shot, beat_seconds: float, *, replace_existing: bool =
         image = _render_viewport_still(
             context,
             scene,
-            camera,
-            f"{shot.name} · Keyframe {number:02d}",
+            data_("{name} · Keyframe {number:02d}").format(name=shot.name, number=number),
         )
         _key_camera(camera, target_frame)
         from .interpolation import apply_interpolation
@@ -332,12 +306,20 @@ def remove_beat(scene, shot, index: int, *, delete_keys: bool = True) -> bool:
     if delete_keys:
         _delete_camera_keys(shot.camera, beat.frame)
 
-    if image is not None and hasattr(scene, "mixie_moodboard_images"):
+    shot.beats.remove(index)
+    shot.active_beat_index = min(index, max(0, len(shot.beats) - 1))
+
+    # The board card goes with the still's LAST beat, in any shot: a
+    # duplicate (Shift+D) shares the still, and its card must survive the
+    # original's deletion.
+    if (
+        image is not None
+        and hasattr(scene, "mixie_moodboard_images")
+        and not _still_in_beats(scene, image, shot)
+    ):
         for item_index in range(len(scene.mixie_moodboard_images) - 1, -1, -1):
             if scene.mixie_moodboard_images[item_index].image == image:
                 scene.mixie_moodboard_images.remove(item_index)
-    shot.beats.remove(index)
-    shot.active_beat_index = min(index, max(0, len(shot.beats) - 1))
 
     _discard_still(scene, image, shot)
     if (

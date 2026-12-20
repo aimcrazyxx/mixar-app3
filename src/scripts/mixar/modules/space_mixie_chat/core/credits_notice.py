@@ -24,6 +24,7 @@ import uuid
 import bpy
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import iface_, n_, rpt_
 
 from .ui_utils import redraw_chat_areas
 
@@ -35,12 +36,30 @@ logger = get_logger(__name__)
 CREDITS_BUBBLE_PREFIX = "credit-upgrade-"
 
 _CONTENT_MAXLEN = 4096
-_DEFAULT_TITLE = "You're out of credits"
-_DEFAULT_BODY = (
-    "You've used your monthly credit allowance. "
-    "Upgrade your plan to keep creating with Mixie."
+_DEFAULT_TITLE = n_("You're out of credits")
+_DEFAULT_BODY = n_(
+    "Get a plan or buy credits to keep creating with Mixie. "
+    "You can also run the agent on your own API key, or connect an AI app through MCP."
 )
-_CTA_LABEL = "Upgrade"
+_CTA_LABEL = n_("Upgrade")
+# An account with no plan (no signup trial any more) is asked to subscribe.
+_SUBSCRIBE_TITLE = n_("Get a subscription")
+_SUBSCRIBE_BODY = n_(
+    "This feature uses credits. Subscribe to a plan or buy credits to keep creating "
+    "with Mixie. You can also run the agent on your own API key, or connect an AI app "
+    "through MCP."
+)
+_SUBSCRIBE_CTA_LABEL = n_("Subscribe")
+
+
+def _needs_subscription() -> bool:
+    try:
+        from mixar.modules.common.usage.core.state import needs_subscription
+
+        return needs_subscription()
+    except Exception as e:
+        logger.debug(f"credit notice tier lookup skipped: {e}")
+        return False
 
 
 def is_credits_exhausted_error(status_code, message: str = "") -> bool:
@@ -64,6 +83,7 @@ def add_credit_upgrade_chat_message(
     title: str = None,
     body: str = None,
     action_url: str = None,
+    request_banner: bool = True,
 ) -> None:
     """Add (or refresh) a Mixie chat bubble with an "Upgrade" CTA.
 
@@ -75,6 +95,9 @@ def add_credit_upgrade_chat_message(
         title / body: Copy from the backend push (defaults applied if absent).
         action_url: manage-subscription URL; stashed so the shared upgrade
             operator opens the right page even without a preceding toast push.
+        request_banner: Also ask for the out-of-credits banner. False for the
+            backend push, which requests it itself with its notification id
+            (so a reconnect replay stays deduped).
     """
     try:
         from mixar.modules.common.notifications.credit_upgrade import (
@@ -84,18 +107,30 @@ def add_credit_upgrade_chat_message(
     except Exception as e:
         logger.debug(f"credit upgrade url stash skipped: {e}")
 
+    # The banner is the headline; this bubble explains the stopped turn in
+    # the transcript.
+    if request_banner:
+        try:
+            from mixar.modules.common.notifications.credits_banner import (
+                request_credits_banner,
+            )
+            request_credits_banner("chat", action_url=action_url)
+        except Exception as e:
+            logger.debug(f"credits banner request skipped: {e}")
+
     if scene is None:
         scene = getattr(bpy.context, "scene", None)
     if not scene or not hasattr(scene, "mixie_chat_messages"):
         logger.warning("Cannot add credit-upgrade chat message - scene missing")
         return
 
-    content = _build_content(title, body)
+    subscribe = _needs_subscription()
+    content = _build_content(title, body, subscribe)
 
     # Refresh an existing notice in place instead of stacking duplicates.
     for msg in scene.mixie_chat_messages:
         if getattr(msg, "bubble_id", "").startswith(CREDITS_BUBBLE_PREFIX):
-            _fill_bubble(msg, content)
+            _fill_bubble(msg, content, subscribe)
             redraw_chat_areas()
             return
 
@@ -103,7 +138,7 @@ def add_credit_upgrade_chat_message(
     msg.bubble_id = f"{CREDITS_BUBBLE_PREFIX}{uuid.uuid4().hex[:8]}"
     msg.sender = "AGENT"
     msg.message_type = "AGENT"
-    _fill_bubble(msg, content)
+    _fill_bubble(msg, content, subscribe)
 
     try:
         from .animation_manager import start_slide_redraw_burst
@@ -113,13 +148,13 @@ def add_credit_upgrade_chat_message(
     redraw_chat_areas()
 
 
-def _build_content(title: str, body: str) -> str:
-    title = (title or _DEFAULT_TITLE).strip()
-    body = (body or _DEFAULT_BODY).strip()
+def _build_content(title: str, body: str, subscribe: bool = False) -> str:
+    title = (title or rpt_(_SUBSCRIBE_TITLE if subscribe else _DEFAULT_TITLE)).strip()
+    body = (body or rpt_(_SUBSCRIBE_BODY if subscribe else _DEFAULT_BODY)).strip()
     return f"**{title}**\n\n{body}"[:_CONTENT_MAXLEN]
 
 
-def _fill_bubble(msg, content: str) -> None:
+def _fill_bubble(msg, content: str, subscribe: bool = False) -> None:
     """Populate a bubble with markdown content + the Upgrade CTA button.
 
     Built manually (not via the slot pipeline): this is a client-originated
@@ -146,6 +181,6 @@ def _fill_bubble(msg, content: str) -> None:
 
     msg.action_items.clear()
     action = msg.action_items.add()
-    action.label = _CTA_LABEL
+    action.label = iface_(_SUBSCRIBE_CTA_LABEL if subscribe else _CTA_LABEL)
     action.value = CREDIT_UPGRADE_CHAT_ACTION
     action.style = "PRIMARY"

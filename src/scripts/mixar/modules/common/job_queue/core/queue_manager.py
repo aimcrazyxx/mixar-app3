@@ -13,7 +13,9 @@ Lifecycle (per job, all callbacks fire on the main thread via api/processor):
 All pending jobs are submitted immediately (the backend handles concurrency
 and queue limits). Once submitted, jobs wait for backend ``job.update`` pushes
 over the agent WebSocket; terminal success reconciles full result data via
-``job.sync`` on that same socket. Download runs on a daemon thread that
+``job.sync`` on that same socket. While that socket is down the watchdog
+polls ``GET /job-queue/jobs/{id}`` instead, so a finished job is never
+stranded behind a push that cannot arrive. Download runs on a daemon thread that
 schedules the import callback back on the main thread — that half of the
 lifecycle lives in ``queue_download.DownloadMixin``.
 """
@@ -29,6 +31,7 @@ from mixar.modules.common.api.exceptions import (
     ConnectionError as APIConnectionError,
     TimeoutError as APITimeoutError,
 )
+from mixar.modules.common.i18n import n_
 from .model_io import (
     get_poll_interval,
     redraw_3d_views,
@@ -40,7 +43,8 @@ from ..constants import (
     MAX_CONSECUTIVE_POLL_ERRORS,
     MAX_POLL_DURATION,
 )
-from .error_helpers import classify_error
+from .error_helpers import OUT_OF_CREDITS_MESSAGE, classify_error
+from .failure_info import apply_client_failure, failure_details, failure_message
 from .job import FAILED_BACKEND_STATUSES, Job, JobState, RUNNING_STATES, TERMINAL_STATES
 from .queue_download import DownloadMixin
 
@@ -59,6 +63,13 @@ _queues: dict = {}
 # active is negligible traffic, and the timer unregisters itself once no job
 # needs reconciling.
 _SYNC_WATCHDOG_INTERVAL = 5.0
+# REST cadence while the agent WebSocket is not connected. Every reconcile
+# path (``job.update`` push, ``job.get``, ``job.sync``) rides that socket, so
+# with it down a job that finished on the backend in five minutes sat in
+# RUNNING_POLL until MAX_POLL_DURATION failed it as "timed out" — and then
+# cancelled a job that had already succeeded. ``GET /job-queue/jobs/{id}``
+# needs no socket; one request per active job every 10 s is cheap.
+_REST_FALLBACK_INTERVAL = 10.0
 _sync_watchdog_registered = False
 _BACKEND_SYNC_STATES = frozenset(
     {
@@ -307,6 +318,25 @@ def _request_backend_job_get(backend_job_id: str) -> bool:
         return False
 
 
+def _rest_poll_fallback(now: float) -> None:
+    """Reconcile RUNNING_POLL jobs over REST while the WebSocket is down.
+
+    Called by the watchdog only when ``job.sync`` could not be sent (no
+    JSON-RPC client, or one that has not completed its handshake). Each job
+    is polled at most once per ``_REST_FALLBACK_INTERVAL``; the response goes
+    through the same parser the socket snapshots use, so DONE starts the
+    download and a backend failure fails the job with its own reason.
+    """
+    for queue in all_queues():
+        for job in queue.snapshot():
+            if job.state != JobState.RUNNING_POLL or not job.backend_job_id:
+                continue
+            if now - job._rest_polled_at < _REST_FALLBACK_INTERVAL:
+                continue
+            job._rest_polled_at = now
+            queue._poll_over_rest(job)
+
+
 def _ensure_sync_watchdog() -> None:
     """Keep active jobs reconciled if an at-most-once job.update push is missed."""
     global _sync_watchdog_registered
@@ -334,7 +364,8 @@ def _ensure_sync_watchdog() -> None:
                 elif (
                     job.state == JobState.RUNNING_DOWNLOAD
                     and job.download_started_at > 0
-                    and now_mono - job.download_started_at
+                    # Time its import waits for a render does not count.
+                    and job.download_elapsed(now_mono)
                     > DOWNLOAD_WATCHDOG_DEADLINE_S
                 ):
                     queue._fail_timed_out(job)
@@ -345,7 +376,8 @@ def _ensure_sync_watchdog() -> None:
             _sync_watchdog_registered = False
             return None
         if any(state in _BACKEND_SYNC_STATES for state in states):
-            _request_backend_job_sync()
+            if not _request_backend_job_sync():
+                _rest_poll_fallback(now)
         return _SYNC_WATCHDOG_INTERVAL
 
     _sync_watchdog_registered = True
@@ -378,11 +410,17 @@ class FeatureQueue(DownloadMixin):
     def submit(self, job: Job) -> bool:
         """Submit a job. Returns False if a duplicate is already queued."""
         # Consume even a rejected enqueue's ref; only accepted jobs own it.
-        from mixar.modules.common.utils.agent_feedback import take_agent_ref
-        from .agent_batches import current_agent_batch
+        from mixar.modules.common.utils.agent_feedback import take_agent_ref, take_job_origin
+        from .agent_batches import current_agent_batch, current_batch_origin
 
         batch = current_agent_batch()
         ref = dict(batch.ref) if batch is not None else take_agent_ref(bpy.context)
+        scoped = current_batch_origin()
+        taken = scoped if scoped is not None else take_job_origin(bpy.context)
+        origin = taken or ("mixar_agent" if ref else "user")
+        from .blocked_features import refuse  # A restricted connection's script.
+        if refuse(self.feature_key, bpy.context):
+            return False
         # Dedup: reject if same label is already active
         if job.label and any(
             j.label == job.label and j.state not in TERMINAL_STATES
@@ -391,6 +429,7 @@ class FeatureQueue(DownloadMixin):
             logger.warning("%s duplicate job rejected: %s", LOG_PREFIX, job.label)
             return False
         job.feature_key = self.feature_key
+        job.origin = origin
         if ref:
             job.agent_ref = ref
         # Stamp the originating scene (submit runs on the main thread) so the
@@ -398,7 +437,14 @@ class FeatureQueue(DownloadMixin):
         # whatever is active when a later notification fires.
         if not job.scene_name:
             try:
-                scene = getattr(bpy.context, "scene", None)
+                scene = None
+                if ref and ref.get("session_id"):
+                    # An agent job belongs to its session's scene (parallel
+                    # scenes: never the tab the user happens to be viewing).
+                    from mixar.modules.common.agent_execution.document import scene_for_session
+                    scene = scene_for_session(str(ref.get("session_id") or ""), bpy)
+                if scene is None:
+                    scene = getattr(bpy.context, "scene", None)
                 if scene is not None:
                     job.scene_name = scene.name
             except Exception:
@@ -411,6 +457,30 @@ class FeatureQueue(DownloadMixin):
         self._pump()
         return True
 
+    def adopt(self, job: Job) -> bool:
+        """Take back a job submitted before Mixar closed (crash restore).
+
+        The job already has its backend id, so it skips submit and waits in
+        RUNNING_POLL like any submitted job; a ``job.get`` for it imports a
+        result that finished while the app was closed. Returns False when the
+        queue already holds that backend job.
+        """
+        if not job.backend_job_id or any(
+            j.backend_job_id == job.backend_job_id for j in self._jobs
+        ):
+            return False
+        job.feature_key = self.feature_key
+        job.state = JobState.RUNNING_POLL
+        job.poll_count = 0
+        job.poll_start_time = time.time()
+        if not job.backend_status:
+            job.backend_status = "PENDING"
+        self._jobs.append(job)
+        self._notify()
+        _ensure_sync_watchdog()
+        _request_backend_job_get(job.backend_job_id)
+        return True
+
     def cancel(self, job_id: str) -> None:
         job = self._find(job_id)
         if job is None or job.state in TERMINAL_STATES:
@@ -420,11 +490,11 @@ class FeatureQueue(DownloadMixin):
             self._cancel_on_backend(job.backend_job_id)
         # Set descriptive error for in-flight jobs (backend can't cancel them)
         if job.state in RUNNING_STATES:
-            job.error = "Cancelled (generation may still complete on server)"
+            job.error = n_("Cancelled (generation may still complete on server)")
         job._submit_retry_scheduled = False
         job.state = JobState.CANCELLED
         if not job.error:
-            job.error = "Cancelled"
+            job.error = n_("Cancelled")
         self._notify()
         self._pump()
 
@@ -436,7 +506,7 @@ class FeatureQueue(DownloadMixin):
                 job._submit_retry_scheduled = False
                 job.state = JobState.CANCELLED
                 if not job.error:
-                    job.error = "Cancelled"
+                    job.error = n_("Cancelled")
         self._notify()
         self._pump()
 
@@ -464,7 +534,7 @@ class FeatureQueue(DownloadMixin):
                 job._submit_retry_scheduled = False
                 job.state = JobState.CANCELLED
                 if not job.error:
-                    job.error = "Cancelled"
+                    job.error = n_("Cancelled")
             # Same release pass _notify() runs for terminal jobs — these are
             # being dropped, so no later notify will see them.
             try:
@@ -643,6 +713,16 @@ class FeatureQueue(DownloadMixin):
         except Exception as e:
             logger.debug("%s agent result report failed: %s", LOG_PREFIX, e)
 
+    @staticmethod
+    def _request_credits_banner() -> None:
+        try:
+            from mixar.modules.common.notifications.credits_banner import (
+                request_credits_banner,
+            )
+            request_credits_banner("job")
+        except Exception as e:
+            logger.debug("%s credits banner request failed: %s", LOG_PREFIX, e)
+
     def _notify_failure_toasts(self) -> None:
         """Surface a viewport toast once for each newly-FAILED job.
 
@@ -654,20 +734,36 @@ class FeatureQueue(DownloadMixin):
         for job in self._jobs:
             if job.state == JobState.FAILED and not job._failure_notified:
                 job._failure_notified = True
+                if (getattr(job, "error_class", "") == "credits"
+                        or job.user_message == OUT_OF_CREDITS_MESSAGE):
+                    # The out-of-credits banner is this failure's notice (the
+                    # API client requested it on the 402); no toast on top.
+                    self._request_credits_banner()
+                    continue
                 try:
-                    from mixar.modules.common.notifications import (
+                    from mixar.modules.common.notifications.store import (
+                        NotificationAction,
                         get_notification_store,
                     )
-                    message = job.user_message or job.error or "Generation failed"
+                    # "Sign-in required" (a guest's job) offers the sign-in.
+                    actions = [NotificationAction(
+                        label=n_("Sign in"), operator="mixie_chat.login",
+                        style="primary",
+                    )] if getattr(job, "error_class", "") == "auth" else None
+                    # Sentence, the provider's own reason, what to do — the
+                    # last left out when a button already is what to do.
+                    message = failure_details(job, include_ids=False,
+                                              include_hint=not actions)
                     # display_label strips the agent-batch prefix + dedup hash
                     # ("ImageGen: a hero [3f2a]") that the raw label carries.
                     title = (
                         getattr(job, "display_label", "")
                         or job.label
-                        or "Generation failed"
+                        or n_("Generation failed")
                     )
                     get_notification_store().push(
                         "error", title, body=message, priority="high",
+                        actions=actions,
                     )
                 except Exception as e:
                     logger.debug(
@@ -710,8 +806,11 @@ class FeatureQueue(DownloadMixin):
         def on_submit_error(error):
             self._on_submit_error(job, error)
 
+        from mixar.modules.common.api.services.job_queue_service import submitting_as
+        from .blocked_features import admitted
         try:
-            job.submit(on_submit_success, on_submit_error)
+            with submitting_as(getattr(job, "origin", "")), admitted():
+                job.submit(on_submit_success, on_submit_error)
         except Exception as e:
             self._on_submit_error(job, e)
 
@@ -728,7 +827,7 @@ class FeatureQueue(DownloadMixin):
         except Exception as e:
             job.state = JobState.FAILED
             job.error = f"Failed to parse submit response: {e}"
-            job.user_message = "Failed to process server response"
+            job.user_message = n_("Failed to process server response")
             self._notify()
             self._pump()
             return
@@ -772,8 +871,7 @@ class FeatureQueue(DownloadMixin):
             if self._retry_submit_later(job, error):
                 return
         job.state = JobState.FAILED
-        job.error = str(error)
-        job.user_message = classify_error(error) or "Submission failed"
+        apply_client_failure(job, error, stage="submit")
         self._notify()
         self._pump()
 
@@ -787,13 +885,13 @@ class FeatureQueue(DownloadMixin):
         job.error = str(error)
         if job.submit_attempts >= job.max_submit_attempts:
             job.state = JobState.FAILED
-            job.user_message = classify_error(error) or "Submission failed"
+            apply_client_failure(job, error, stage="submit")
             self._notify()
             self._pump()
             return True
 
         job.state = JobState.RUNNING_SUBMIT
-        job.user_message = "Submission still pending - retrying"
+        job.user_message = n_("Submission still pending - retrying")
         self._notify()
 
         if job._submit_retry_scheduled:
@@ -805,7 +903,7 @@ class FeatureQueue(DownloadMixin):
             if job.state != JobState.RUNNING_SUBMIT or job.backend_job_id:
                 return None
             job.error = ""
-            job.user_message = "Retrying submission..."
+            job.user_message = n_("Retrying submission...")
             self._notify()
             self._submit_job_attempt(job)
             return None
@@ -835,7 +933,10 @@ class FeatureQueue(DownloadMixin):
             job.error = (
                 f"Job timed out after {int(MAX_POLL_DURATION // 60)} minutes"
             )
-            job.user_message = "Generation timed out — please try again"
+            job.user_message = n_("Generation timed out — please try again")
+            job.error_class = "timeout"
+            job.error_class_source = "client"
+            job.error_reason = job.error
             self._notify()
             self._pump()
             return None
@@ -856,6 +957,42 @@ class FeatureQueue(DownloadMixin):
         custom = job.get_poll_interval()
         return custom if custom > 0 else get_poll_interval(job.poll_count)
 
+    def _poll_over_rest(self, job: Job) -> None:
+        """One ``GET /job-queue/jobs/{id}`` for a job the socket cannot reach."""
+        job.poll_count += 1
+
+        def on_poll_success(response):
+            self._on_poll_success(job, response)
+
+        def on_poll_error(error):
+            self._on_rest_fallback_error(job, error)
+
+        try:
+            job.poll(on_poll_success, on_poll_error)
+        except Exception as e:
+            self._on_rest_fallback_error(job, e)
+
+    def _on_rest_fallback_error(self, job: Job, error) -> None:
+        """A failed fallback poll is retried next interval, never counted.
+
+        The consecutive-error budget in ``_on_poll_error`` was sized for a
+        3-10 s polling loop; with the socket down the network is often the
+        very thing that is flaky, and failing a paid generation after a
+        minute of unreachable backend would be worse than the stranding
+        this fallback exists to fix. MAX_POLL_DURATION stays the only
+        deadline. Auth and 404 keep their existing handling.
+        """
+        if job.state != JobState.RUNNING_POLL:
+            return
+        if (isinstance(error, AuthenticationError)
+                or getattr(error, "status_code", None) == 404):
+            self._on_poll_error(job, error)
+            return
+        logger.warning(
+            "%s REST fallback poll failed for %s (socket down): %s",
+            LOG_PREFIX, job.id, error,
+        )
+
     def _on_poll_success(self, job: Job, response) -> None:
         # Full job.get/job.sync snapshots can arrive while a fast job is still
         # leaving RUNNING_SUBMIT. Retain their display metadata even when the
@@ -868,8 +1005,10 @@ class FeatureQueue(DownloadMixin):
             status, result_files = job.parse_poll_response(response)
         except Exception as e:
             job.state = JobState.FAILED
-            job.error = f"Error parsing poll response: {e}"
-            job.user_message = "Failed to process server response"
+            apply_client_failure(
+                job, e, stage="client",
+                message=n_("Could not read the server's response for this job"),
+            )
             self._notify()
             self._pump()
             return
@@ -887,7 +1026,7 @@ class FeatureQueue(DownloadMixin):
             if not job.error:
                 job.error = "Job failed on backend"
             if not job.user_message:
-                job.user_message = "Generation failed"
+                job.user_message = failure_message(job)
             self._notify()
             self._pump()
             return
@@ -906,7 +1045,10 @@ class FeatureQueue(DownloadMixin):
             job.error = (
                 f"Job timed out after {int(MAX_POLL_DURATION // 60)} minutes"
             )
-            job.user_message = "Generation timed out — please try again"
+            job.user_message = n_("Generation timed out — please try again")
+            job.error_class = "timeout"
+            job.error_class_source = "client"
+            job.error_reason = job.error
         elif job.state == JobState.RUNNING_DOWNLOAD:
             # The worker thread should have failed itself long before this;
             # reaching here means it died without registering either callback.
@@ -916,7 +1058,10 @@ class FeatureQueue(DownloadMixin):
                 "Download did not finish within "
                 f"{int(DOWNLOAD_WATCHDOG_DEADLINE_S // 60)} minutes"
             )
-            job.user_message = "Download timed out — please retry"
+            job.user_message = n_("Download timed out — please retry")
+            job.error_class = "download"
+            job.error_class_source = "client"
+            job.error_reason = job.error
         else:
             return
         job.state = JobState.FAILED
@@ -933,8 +1078,10 @@ class FeatureQueue(DownloadMixin):
         status_code = getattr(error, 'status_code', None)
         if status_code == 404:
             job.state = JobState.FAILED
-            job.error = "Job result expired — please retry"
-            job.user_message = "Job result expired — please retry"
+            apply_client_failure(
+                job, error, stage="client",
+                message=n_("Job result expired — please retry"),
+            )
             self._notify()
             self._pump()
             return
@@ -949,11 +1096,14 @@ class FeatureQueue(DownloadMixin):
         )
         if job.consecutive_poll_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
             job.state = JobState.FAILED
+            apply_client_failure(job, error, stage="poll")
+            job.user_message = (
+                classify_error(error) or "Lost track of this generation — please retry"
+            )
             job.error = (
                 f"Failed after {MAX_CONSECUTIVE_POLL_ERRORS} "
                 f"consecutive poll errors: {error}"
             )
-            job.user_message = classify_error(error) or "Generation failed — please retry"
             self._notify()
             self._pump()
 
@@ -963,7 +1113,7 @@ class FeatureQueue(DownloadMixin):
 
     def _enter_auth_pause(self, job: Job, error) -> None:
         job.state = JobState.PAUSED_AUTH
-        job.error = "Waiting for sign-in"
+        job.error = n_("Waiting for sign-in")
         self._auth_paused = True
         self._notify()
         # Lazy import to avoid circulars

@@ -12,6 +12,8 @@ Centralized configuration values for the Mixie Chat module.
 import sys
 from enum import Enum
 
+from mixar.modules.common.i18n import n_
+
 
 # DEVELOPMENT MODE
 
@@ -23,8 +25,6 @@ DEV_MODE = False
 
 # Delay before agent connection attempts on startup (seconds)
 STARTUP_DELAY_SECONDS = 1.0
-
-
 
 # SCENE ROUTING
 
@@ -56,6 +56,13 @@ def is_non_scene_routing_session(session_id: str) -> bool:
 def is_lane_scene(scene) -> bool:
     """True if a scene is a throwaway agent-lane scene (never a restore target)."""
     return getattr(scene, 'mixie_session_id', '').startswith(AGENT_LANE_SESSION_PREFIX)
+
+
+# Private preview-render scenes (core/render_scene.py); defined with the render
+# coordinator so `common` can filter them without importing this module.
+from mixar.modules.common.render_coordinator.constants import (  # noqa: E402,F401
+    INTERNAL_RENDER_SCENE_PROP, is_internal_scene,
+)
 
 
 # SESSION STATES
@@ -94,12 +101,12 @@ SESSION_STATE_ITEMS = [
 
 # State labels for UI display
 STATE_LABELS = {
-    SessionState.OFFLINE: "Not Connected",
-    SessionState.CONNECTING: "Connecting...",
-    SessionState.IDLE: "Connected",
-    SessionState.BUSY: "Working...",
-    SessionState.MODIFYING: "Modifying...",
-    SessionState.AWAITING_INPUT: "Awaiting Input...",
+    SessionState.OFFLINE: n_("Not Connected"),
+    SessionState.CONNECTING: n_("Connecting..."),
+    SessionState.IDLE: n_("Connected"),
+    SessionState.BUSY: n_("Working..."),
+    SessionState.MODIFYING: n_("Modifying..."),
+    SessionState.AWAITING_INPUT: n_("Awaiting Input..."),
 }
 
 
@@ -126,6 +133,9 @@ class JSONRPCMethod:
     LLM_REQUEST = "llm.request"
     # Server -> Client (requests - capability-scoped local add-on workspace)
     ADDON_PROJECT_PREFIX = "addon_project."
+    # Server -> Client (request - a Moodboard video as sampled frames; name
+    # resolved on the main thread, decoded off-thread, reply deferred)
+    MOODBOARD_VIEW_VIDEO = "moodboard.view_video"
     # Server -> Client (requests - harness v3 execution protocol: activate /
     # bind_task / status / commit / revoke; handled on the main thread by
     # mixar.modules.common.agent_execution.handlers, replies deferred)
@@ -231,6 +241,34 @@ WS_LIVENESS_TIMEOUT = 45.0
 # GIL-starved wake-up proves the link alive within ~1s and carries on.
 WS_LIVENESS_PROBE_GRACE = 5.0
 
+# Unanswered-command probe: the server answers a command (chat, input,
+# cancel, …) within ~100 ms of receiving it, and pings run on their own lane
+# there, so a command with no answer AND no inbound traffic this long after
+# its frame left the client means the path probably died under it. The
+# client probes at once instead of waiting out WS_LIVENESS_TIMEOUT, so a lost
+# message is resent ~15 s after the send, not ~76 s (socket_liveness.py).
+WS_ACK_TIMEOUT = 8.0
+
+# Patience for a path that keeps stalling: each socket torn down because a
+# reply did not come in time doubles the unanswered-command window and its
+# probe grace for this session, up to this factor (8 s + 5 s becomes 24 s +
+# 15 s, still inside the idle watchdog). A long-haul path (prod 2026-10-25,
+# Shanghai → us-west-1) stalled its downstream 13–30 s at a time while the
+# server kept reading every frame; the fixed 13 s tore down a live socket
+# every ~35 s, and each reconnect replayed the turn into the same stall.
+WS_ACK_PATIENCE_MAX = 3.0
+
+# Each span this long with no unanswered probe steps the patience down one
+# level (3 -> 1.5 -> 1): a path that only stalls now and then keeps what holds
+# its sockets up, a recovered one is back to resending lost commands fast.
+WS_ACK_PATIENCE_RESET_S = 300.0
+
+# The slowest uplink still treated as alive: every frame sent holds the fast
+# probes off for size / this rate (a 250 KB image ~16 s), since a local proxy
+# or TLS-inspecting antivirus can swallow a frame at once and upload it slowly
+# where the kernel's send backlog cannot show it (socket_liveness.uploaded).
+WS_ACK_MIN_UPLINK_BPS = 16_000
+
 # UI transport-staleness threshold: how long recv may be silent before the
 # status surfaces (bubble pill, chat header) stop implying a healthy
 # connection. A healthy connection carries at least a pong per ~15s ping, so
@@ -252,7 +290,16 @@ CHAT_INPUT_PLACEHOLDER = "Type your message..."
 # PROPERTY DEFAULTS
 
 CHAT_INPUT_DEFAULT = ""
-CHAT_INPUT_MAXLEN = 10000
+# RNA buffer of the composer (scene.mixie_chat_input, the quick prompt and the
+# Refine stash). Blender's ``maxlen`` is a BYTE count: the draft holds at
+# most CHAT_INPUT_MAXLEN UTF-8 bytes (measured live on the 5.2 fork) and the
+# text editor silently refuses keystrokes past that. Sized to the chat-history
+# ``text`` slot (65536) and well under MAX_MESSAGE_LENGTH, the send-time wire
+# check, so rules + draft can never overflow a send. No C++ buffer is sized
+# from this value: the bubble reads the draft through clamped
+# ``read_string_prop`` calls into its own fixed tails. Byte-aware clamping and
+# the "draft is full" check live in core/composer_limit.py.
+CHAT_INPUT_MAXLEN = 65536
 
 # Project rules (scene.mixie_chat_rules) — persisted in the file and
 # prepended to the first message of every new chat session. Bounded well
@@ -407,17 +454,17 @@ MAX_IMAGE_SIZE_MB = 25
 MAX_IMAGE_SIZE_BYTES = MAX_IMAGE_SIZE_MB * 1024 * 1024
 SUPPORTED_IMAGE_FORMATS = {'.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif', '.webp'}
 # Movie containers the moodboard accepts. The agent chat has no video content
-# part on the wire (agent.chat carries image_url data URLs only), so these are
-# refused with a specific message instead of the generic "Unsupported format".
+# part on the wire (agent.chat carries image_url data URLs only): a video is
+# never an image PILL. The picker and the drop route one to a context-file chip
+# instead (context_folder.core.files); this message is what a restored legacy
+# video pill and the encoder still show.
 VIDEO_FILE_FORMATS = {
     '.avi', '.avs', '.divx', '.dv', '.flc', '.flv', '.gif', '.m2t', '.m2ts',
     '.m2v', '.m4v', '.mkv', '.mov', '.movie', '.mp4', '.mpeg', '.mpg', '.mpg2',
     '.mts', '.mv', '.mxf', '.ogg', '.ogv', '.r3d', '.ts', '.vob', '.webm',
     '.wmv', '.xvid',
 }
-VIDEO_ATTACHMENT_REJECTED = (
-    "Videos require Video mode. Remove the video to send to Agent."
-)
+VIDEO_ATTACHMENT_REJECTED = n_("Attach the video as a file: videos become context the agent can watch")
 THUMBNAIL_SIZE = (128, 128)
 MAX_ATTACHMENTS_PER_MESSAGE = 10
 
@@ -446,8 +493,6 @@ CHAT_HISTORY_MEDIA_MAX_BYTES = 50 * 1024 * 1024
 # Timer interval for agent event queue processing (~60fps for short content)
 TIMER_INTERVAL = 1 / 60  # ~0.016s
 
-# Timeout threshold for script execution warnings (seconds)
-SCRIPT_TIMEOUT_THRESHOLD = 30.0
 # Longest a render_viewport(quality="final") tool call is held open waiting for
 # its native preview job (core/preview_deferral.py); the job itself keeps going.
 PREVIEW_DEFERRED_MAX_S = 240.0
@@ -463,16 +508,41 @@ PREVIEW_DEFERRED_MAX_S = 240.0
 # granularity/cost is governed here.
 #
 # AGENT_UNDO_GROUP_PER_TURN
-#   False (default): every script gets its own checkpoint (bounded by the cap
-#   below), so Ctrl-Z steps back through a turn one tool at a time — e.g.
-#   revert just the applied texturing and keep the build.
-#   True: one shared checkpoint per agent turn — the pre-turn state is one
-#   Ctrl-Z away and undo memory stays flat in very heavy scenes, at the price
-#   of all-or-nothing undo.
+#   True (default since 2026-09-29): one checkpoint per agent turn — the
+#   pre-turn state, pushed before the turn's first script — so one Ctrl-Z
+#   reverts what the agent did this turn and NO checkpoint captures a
+#   half-done turn. A mid-turn checkpoint of an orchestrated turn holds a
+#   worker lane scene and a pre-merge object set; undoing to it resurrected
+#   the lane, moved the window into it and crashed the depsgraph on the
+#   replaced objects (prod 4.1.2, 2026-09-29; lab notes in mixar-backend
+#   docs/agent/parallel-scene-tabs). Per-tab undo will bring finer steps back.
+#   False: every script gets its own checkpoint (bounded by the cap below).
 # Turn boundaries come from queue_processor: begin_agent_turn on the first
 # streamed event, end_agent_turn on stream complete/error (and on abort /
-# file load), so a checkpoint-less turn cannot leak into the next one.
-AGENT_UNDO_GROUP_PER_TURN = False
+# tab close / file load / undo handlers), so a checkpoint-less turn cannot
+# leak into the next one. The closing "Mixie Chat Turn" step is pushed only
+# on complete / error / replay-unavailable / Abort (checkpoint=True), never
+# from tab close, load_pre or the undo/redo handlers.
+AGENT_UNDO_GROUP_PER_TURN = True
+
+# Read-only tools: no undo checkpoint and the turn does not count as having
+# run, so chat-only turns leave no no-op steps. NOT render_gate.READ_ONLY_TOOLS
+# (that set includes render_scene_*, which write data).
+AGENT_UNDO_NEUTRAL_TOOLS = frozenset({
+    "_scene_digest", "_wait_generation_poll", "_detect_views_poll",
+    "_await_generation_image", "poll_generation", "get_all_queue_status",
+    "list_scene_meshes", "list_rules", "list_moodboard_images",
+    "get_paint_layer_stack", "get_paint_channels", "inspect_moodboard_image",
+})
+
+# The agent's verification render (``render_viewport``: the final render and
+# the inspection preview). It renders a snapshot in a background worker, or a
+# private scene copy whose temporary settings and rig are undone on every exit,
+# so the user's document is unchanged: no undo checkpoint, no turn mark, and no
+# before/after scene diff (two full walks of every object and its animation on
+# the main thread, which reported the in-process rig's ``_rv_*`` objects as
+# created). NOT render_gate.READ_ONLY_TOOLS: the native fallback adds a scene.
+AGENT_RENDER_TOOLS = frozenset({"render_viewport"})
 
 # Per-script checkpoints are capped per turn. Blender keeps U.undosteps
 # (32 by default) memfile steps, so an uncapped long turn would evict the
@@ -494,6 +564,18 @@ STREAMING_BATCH_LIMIT = 8
 # Prefix for temporary placeholder bubble IDs (optimistic UI loading indicator).
 # Used in chat_ops.py (creation) and slot_processor.py (cleanup).
 TEMP_PLACEHOLDER_PREFIX = "temp_placeholder_"
+LOCAL_NOTICE_PREFIX = "local-notice:"
+
+
+def is_agent_reply(message) -> bool:
+    """Client notices share the agent's side of the chat but own no tool activity or feedback."""
+    bubble_id = getattr(message, "bubble_id", "") or ""
+    return getattr(message, "sender", "") == "AGENT" and not bubble_id.startswith(
+        (LOCAL_NOTICE_PREFIX, TEMP_PLACEHOLDER_PREFIX))
 
 # Let a synchronous tool or final response remain readable between draw frames.
 CAT_ACTIVITY_HOLD_SECONDS = 0.9
+MANUAL_SCENE_NAME_PROP = "mixar_scene_name_manual"
+
+SOUND_FEEDBACK_TIMING = (0.20, 1.20, 0.22)  # Expand, hold, collapse.
+SOUND_FEEDBACK_WIDTHS = (1.8, 6.0)

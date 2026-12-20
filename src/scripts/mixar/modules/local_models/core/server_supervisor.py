@@ -43,6 +43,7 @@ import urllib.request
 from typing import Callable, Optional
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 
 from ..constants import (
     DEFAULT_CTX_SIZE,
@@ -86,11 +87,20 @@ def server_log_path() -> str:
 
 def build_server_argv(server_bin: str, gguf_path: str, port: int,
                       api_token: str, mmproj_path: Optional[str] = None,
-                      ctx_size: int = DEFAULT_CTX_SIZE) -> list:
-    """The exact llama-server argv we launch."""
+                      ctx_size: int = DEFAULT_CTX_SIZE,
+                      alias: Optional[str] = None) -> list:
+    """The exact llama-server argv we launch.
+
+    ``alias`` is the model id the server reports in ``/v1/models`` and every
+    completion. Without it llama-server reports ``gguf_path`` — an absolute
+    path naming the user's account — which the detected-apps probe would
+    offer as a model name and the backend would record. The path stays in
+    this argv only.
+    """
     argv = [
         server_bin,
         "-m", gguf_path,
+        "--alias", alias or os.path.basename(gguf_path),
         "--host", "127.0.0.1",
         "--port", str(port),
         "--no-webui",
@@ -169,7 +179,8 @@ def _watch(proc, gen: int, port: int, variant: str, on_state: OnState) -> None:
                 return  # superseded by a stop/restart
         if proc.poll() is not None:
             _report_startup_death(gen, variant, on_state,
-                                  f"server exited with code {proc.returncode}")
+                                  rpt_("server exited with code {code}").format(
+                                      code=proc.returncode))
             return
         if _health_ok(port):
             with _lock:
@@ -191,7 +202,7 @@ def _watch(proc, gen: int, port: int, variant: str, on_state: OnState) -> None:
         threading.Thread(target=_reap, args=(proc,), daemon=True).start()
         _report_startup_death(
             gen, variant, on_state,
-            f"no healthy response within {HEALTH_TIMEOUT_S}s",
+            rpt_("no healthy response within {seconds}s").format(seconds=HEALTH_TIMEOUT_S),
         )
         return
 
@@ -307,6 +318,7 @@ def start_server(model_id: str, on_state: OnState, *,
         token = manifest.get_api_token()
         argv = build_server_argv(
             binary, files["gguf"], port, token, mmproj_path=files["mmproj"],
+            alias=model_id,
         )
         try:
             logf = open(server_log_path(), "w")
@@ -325,7 +337,7 @@ def start_server(model_id: str, on_state: OnState, *,
             if logf:
                 logf.close()
             _current["state"] = "failed"
-            on_state("failed", f"could not launch server: {exc}")
+            on_state("failed", rpt_("could not launch server: {error}").format(error=exc))
             return False
         _proc = proc
         _logf = logf

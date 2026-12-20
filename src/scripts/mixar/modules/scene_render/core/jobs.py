@@ -7,6 +7,7 @@ Handlers only set Python flags. A main-thread timer finalizes after native
 teardown, keeping the shared render reservation through persistence/restore.
 No chat lifetime, polling RPC, preview caps or synchronous fallback.
 """
+import json
 import re
 import shutil
 import tempfile
@@ -16,14 +17,47 @@ import bpy
 from bpy.app.handlers import persistent
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 from mixar.modules.common.render_coordinator import core as slot
-from ..constants import RESULTS_NS, MAX_RESULTS, TICK_SECONDS, LOST_AFTER_SECONDS
+from ..constants import (RESULTS_NS, MAX_RESULTS, TICK_SECONDS, LOST_AFTER_SECONDS,
+                         CALLBACK_FEATURE_KEY, CALLBACK_JOB_TYPES, CALLBACK_STATUSES)
 from .settings import Settings, render_info
 from .outputs import deliver, notify
 
 logger = get_logger(__name__)
 _job = None
 _records = {}
+_AGENT_REF_FIELDS = ('generation_id', 'session_id', 'run_id')
+
+
+def _agent_ref(raw):
+    """The agent run identity, or None: a bad ref must never block a render."""
+    try:
+        ref = json.loads(raw) if raw else None
+    except Exception:
+        return None
+    if not isinstance(ref, dict):
+        return None
+    if all(isinstance(ref.get(name), str) and ref[name] for name in _AGENT_REF_FIELDS):
+        return ref
+    return None
+
+
+def _report(job, status, error='', result_name=''):
+    """One ``generation.agent_result`` through the job-queue outbox (retried there)."""
+    ref = job.get('agent_ref')
+    if not ref:
+        return
+    try:
+        from mixar.modules.common.job_queue.core.agent_results import report_agent_result_params
+        report_agent_result_params(job['key'], dict(
+            agent_ref=dict(ref), generation_id=ref['generation_id'],
+            feature_key=CALLBACK_FEATURE_KEY, job_type=CALLBACK_JOB_TYPES[job['kind']],
+            model='', label=job.get('label', ''), backend_job_id=job['key'],
+            status=CALLBACK_STATUSES[status], error=error,
+            result_names=[result_name] if result_name else []))
+    except Exception:
+        logger.exception('Scene render agent callback failed')
 
 
 def _publish(key, value):
@@ -36,6 +70,13 @@ def _publish(key, value):
 
 def _reply(key, status, **extra):
     return dict(job_id=key, status=status, success=status in ('started', 'done'), **extra)
+
+
+def _busy(key):
+    """``render_kind`` names what holds the render, so the backend can wait out
+    the agent's own bake instead of reporting "another render"."""
+    kind = slot.native_render_kind()
+    return _reply(key, 'busy', error='another_render_running', **({'render_kind': kind} if kind else {}))
 
 
 @persistent
@@ -72,7 +113,8 @@ def _before_load(_unused, _extra=None):
     if _job is not None:
         # The timer retains only its old job and cleans files after native teardown.
         _job['invalidated'] = True
-        notify(_job['key'], _job['kind'], 'cancelled', 'The project was closed.')
+        notify(_job['key'], _job['kind'], 'cancelled', rpt_('The project was closed.'))
+        _report(_job, 'cancelled', 'project_closed')
         slot.release(_job['reservation'])
     _job = None
     _records.clear()
@@ -116,12 +158,13 @@ def _tick(job):
     value['elapsed_seconds'] = round(time.monotonic() - job['started'], 2)
     _publish(job['key'], value)
     notify(job['key'], job['kind'], value['status'],
-           'Open Moodboard to view it.' if value['status'] == 'done' else
-           'Check the scene camera and render settings, then try again.' if value['status'] == 'failed' else '')
+           rpt_('Open Moodboard to view it.') if value['status'] == 'done' else
+           rpt_('Check the scene camera and render settings, then try again.') if value['status'] == 'failed' else '')
+    _report(job, value['status'], value.get('error', ''), value.get('moodboard_image_name', ''))
     return None
 
 
-def start(context, key, kind='image', label='', expected_session='', **options):
+def start(context, key, kind='image', label='', expected_session='', agent_ref_json='', **options):
     global _job
     if not isinstance(key, str) or not re.fullmatch('[a-f0-9]{32}', key):
         return _reply('', 'failed', error='invalid_job_id')
@@ -137,7 +180,7 @@ def start(context, key, kind='image', label='', expected_session='', **options):
                     scene_session=str(getattr(origin, 'mixie_session_id', '') or ''),
                     moodboard_image_name=item.image.name))
     if _job is not None or slot.busy():
-        return _reply(key, 'busy', error='another_render_running')
+        return _busy(key)
     scene = context.scene
     if scene is None:
         return _reply(key, 'failed', error='scene_unavailable')
@@ -159,9 +202,9 @@ def start(context, key, kind='image', label='', expected_session='', **options):
     if kind == 'video' and (first if first is not None else scene.frame_start) >= (
             last if last is not None else scene.frame_end):
         return _reply(key, 'failed', error='animation_range_required')
-    reservation = slot.acquire('scene-render:' + key)
+    reservation = slot.acquire(f'scene-render:{kind}:{key}')
     if reservation is None:
-        return _reply(key, 'busy', error='another_render_running')
+        return _busy(key)
     job = None
     folder = ''
     try:
@@ -170,7 +213,8 @@ def start(context, key, kind='image', label='', expected_session='', **options):
         settings = Settings(scene)
         job = dict(key=key, kind=kind, scene=scene, session=session, settings=settings,
                    folder=folder, path=path, label=label[:200], started=time.monotonic(),
-                   terminal=None, written=0, reservation=reservation, render={})
+                   terminal=None, written=0, reservation=reservation, render={},
+                   agent_ref=_agent_ref(agent_ref_json))
         _job = job
         settings.apply(kind, path, **options)
         job['render'] = render_info(scene)
@@ -195,8 +239,8 @@ def start(context, key, kind='image', label='', expected_session='', **options):
         value = _publish(key, _reply(key, 'started', kind=kind, scene_session=session,
                                      render=job['render']))
         notify(key, kind, 'started',
-               ('Using EEVEE because this scene exceeds the Cycles memory budget. ' if settings.downgraded else '') +
-               'It will appear in Moodboard when finished. Use the render progress control to cancel.')
+               (rpt_('Using EEVEE because this scene exceeds the Cycles memory budget.') + ' ' if settings.downgraded else '') +
+               rpt_('It will appear in Moodboard when finished. Use the render progress control to cancel.'))
         return value
     except Exception:
         logger.exception('Could not start scene render')
@@ -212,5 +256,5 @@ def start(context, key, kind='image', label='', expected_session='', **options):
         slot.release(reservation)
         if folder:
             shutil.rmtree(folder, ignore_errors=True)
-        notify(key, kind, 'failed', 'Check the scene camera and render settings, then try again.')
+        notify(key, kind, 'failed', rpt_('Check the scene camera and render settings, then try again.'))
         return _publish(key, _reply(key, 'failed', error='async_render_unavailable'))

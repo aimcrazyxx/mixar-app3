@@ -259,11 +259,11 @@ def test_a_finished_job_puts_running_down_even_when_the_camera_is_gone():
     from mixar.modules.director.core import render_outputs, render_target
 
     settings = SimpleNamespace(render_is_running=True, render_progress=0.4, render_status="Rendering")
-    scene = SimpleNamespace(name="Scene", mixar_camera_export=settings, mixar_director=None)
-    ref = {"kind": "CAMERA", "camera_name": "gone"}
+    scene = SimpleNamespace(name="Scene", session_uid=7, objects={}, mixar_camera_export=settings, mixar_director=None)
+    ref = {"kind": "CAMERA", "camera_name": "gone", "camera_uid": 9}
     assert render_target.resolve_status_owner(scene, ref) is settings
 
-    render_outputs._job = {"scene_name": "Scene", "target": ref, "configured": False}
+    render_outputs._job = {"scene_name": "Scene", "scene_uid": 7, "target": ref, "configured": False}
     with MagicMock() as bpy_mock:
         bpy_mock.app.is_job_running.return_value = False
         bpy_mock.data.scenes.get.return_value = scene
@@ -278,3 +278,40 @@ def test_a_finished_job_puts_running_down_even_when_the_camera_is_gone():
     assert settings.render_is_running is False
     assert settings.render_progress == 0.0
     assert "removed" in settings.render_status
+
+
+def test_native_render_kind_names_the_owner_of_the_job_thread(renderer):
+    """render_gate tells the backend which render refused a script: a preview
+    is waited out, anything else is reported to the user."""
+    assert slot.native_render_kind() is None  # no native job at all
+    renderer.app.is_job_running.return_value = True
+    assert slot.native_render_kind() == 'other'  # the user's F12
+    for owner, kind in (('agent-preview:' + KEY, 'preview'),
+                        ('scene-render:video:' + KEY, 'scene_video'),
+                        ('scene-render:image:' + KEY, 'scene_image'),
+                        ('director-guides', 'other')):
+        slot._active = slot.Reservation(owner)
+        assert slot.native_render_kind() == kind, owner
+    renderer.app.is_job_running.return_value = False
+    assert slot.native_render_kind() is None  # finalizing: the job thread is gone
+
+
+def test_a_bake_or_compositor_job_makes_the_renderer_busy(renderer):
+    """Prod 4.4.0 crashed in graph_id_tag_update when the scene changed during
+    an INVOKE_DEFAULT bake. Every busy() caller (result imports, scene renders,
+    previews, archives) waits for bakes and compositor jobs like a render."""
+    for job, kind in (('OBJECT_BAKE', 'bake'), ('COMPOSITE', 'composite')):
+        renderer.app.is_job_running.side_effect = lambda name, job=job: name == job
+        assert slot.busy() and slot.native_render_kind() == kind
+        assert slot.acquire('scene-render:image:' + KEY) is None
+    renderer.app.is_job_running.side_effect = lambda name: name in ('RENDER', 'OBJECT_BAKE')
+    assert slot.native_render_kind() == 'other'  # a render names itself first
+    renderer.app.is_job_running.side_effect = lambda name: False
+    assert not slot.busy() and slot.acquire('thumbnail') is not None
+
+
+def test_scene_render_owner_carries_its_kind():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1]
+           / 'src/scripts/mixar/modules/scene_render/core/jobs.py').read_text()
+    assert "slot.acquire(f'scene-render:{kind}:{key}')" in src

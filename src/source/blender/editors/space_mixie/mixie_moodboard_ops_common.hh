@@ -18,11 +18,11 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_time.h"
+#include "BLI_time.hh"
 
 #include "BLI_path_utils.hh"
 #include "BLI_vector.hh"
-#include "BLI_string.h"
+#include "BLI_string.hh"
 
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
@@ -102,6 +102,21 @@ bool moodboard_graph_select_link(PointerRNA *scene_ptr, int index);
 /** The Image datablock a moodboard item references, or null. Shared so the
  * preview window resolves media exactly the way playback does. */
 Image *moodboard_item_image(PointerRNA *scene_ptr, int index);
+
+/* mixie_moodboard_ops_preview_window.cc */
+/**
+ * Act on a movie card control (MOODBOARD_VIDEO_CARD_*) of the board item at
+ *  media_index: open the preview player (for a board tile by its own
+ *  media_id, for a node result by  node_id), toggle playback, or toggle
+ * sound. The caller's window/area/region context is kept.
+ */
+wmOperatorStatus moodboard_video_card_press(bContext *C,
+                                            PointerRNA *scene_ptr,
+                                            int media_index,
+                                            int button,
+                                            const char *media_id,
+                                            const char *node_id,
+                                            ReportList *reports);
 
 /* mixie_moodboard_ops_graph_video.cc */
 /**

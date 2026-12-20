@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 import bpy
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,7 @@ def download_images_to_moodboard(
     base_name: str = "",
     scene_name: str = "",
     should_apply=None,
+    session_id: str = "",
 ) -> None:
     """Download images from URLs in bg thread, add to moodboard on main thread.
 
@@ -134,7 +136,7 @@ def download_images_to_moodboard(
 
             def _apply():
                 if not downloaded_files:
-                    on_error("Failed to download generated images")
+                    on_error(n_("Failed to download generated images"))
                     return None
                 from mixar.modules.common.utils.image_utils import (
                     add_image_to_moodboard,
@@ -169,13 +171,14 @@ def download_images_to_moodboard(
                         cleanup_temp_image(temp_path)
 
                 if not loaded_images:
-                    on_error("Failed to load generated images")
+                    on_error(n_("Failed to load generated images"))
                     return None
 
                 target_scene = None
-                if scene_name:
+                if scene_name or session_id:
                     try:
-                        target_scene = bpy.data.scenes.get(scene_name)
+                        from .queue_download import resolve_job_scene
+                        target_scene = resolve_job_scene(scene_name, session_id)
                     except Exception:
                         target_scene = None
                     if target_scene is None:
@@ -184,7 +187,7 @@ def download_images_to_moodboard(
                                 bpy.data.images.remove(img)
                             except Exception:
                                 pass
-                        on_error(f"Originating scene '{scene_name}' no longer exists")
+                        on_error(rpt_("Originating scene '{name}' no longer exists").format(name=scene_name))
                         return None
                 else:
                     target_scene = getattr(bpy.context, "scene", None)
@@ -194,7 +197,7 @@ def download_images_to_moodboard(
                             bpy.data.images.remove(img)
                         except Exception:
                             pass
-                    on_error("No Blender scene is available for generated images")
+                    on_error(n_("No Blender scene is available for generated images"))
                     return None
 
                 added_images = []
@@ -217,7 +220,7 @@ def download_images_to_moodboard(
                             pass
 
                 if not added_images:
-                    on_error("Failed to add generated images to the moodboard")
+                    on_error(n_("Failed to add generated images to the moodboard"))
                     return None
 
                 names = ", ".join(img.name for img in added_images)
@@ -258,7 +261,10 @@ def download_images_to_moodboard(
                         on_error(f"Could not finalize generated images: {e}")
                         return None
                 if undo_message:
-                    bpy.ops.ed.undo_push(message=undo_message)
+                    # The step belongs to the originating tab, not to the tab the
+                    # window shows when the images land (per-tab undo).
+                    from mixar.modules.common.utils.undo import push_undo_step
+                    push_undo_step(undo_message, scene=target_scene)
                 logger.debug(
                     "[Queue] image moodboard update completed job=%s count=%d total=%.3fs",
                     job_id,

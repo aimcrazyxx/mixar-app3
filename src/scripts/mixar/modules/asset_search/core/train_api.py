@@ -29,6 +29,7 @@ from mixar.modules.asset_search.constants import (
     ASSET_TRAIN_ENDPOINT,
     ASSET_TRAIN_PREPARE_ENDPOINT,
 )
+from mixar.modules.common.i18n import rpt_
 
 logger = get_logger(__name__)
 
@@ -48,6 +49,15 @@ def train_client():
     return metered_client()
 
 
+def _set_prepare_result(operator, result):
+    """A pending request may outlive its Blender operator (e.g. file load)."""
+    try:
+        operator._bg_result = result
+    except ReferenceError:
+        # The modal consumer is gone. Never report failure through freed RNA.
+        logger.debug("[Asset Training] Prepare result discarded: operator removed")
+
+
 def prepare_api(metadata, operator):
     """POST metadata to /train/prepare; result into ``operator._bg_result``."""
     try:
@@ -59,12 +69,12 @@ def prepare_api(metadata, operator):
             raise_for_status=False,
         )
         if not resp.success:
-            msg = resp.message or f"Server returned {resp.status_code}"
-            operator._bg_result = {"success": False, "message": msg}
+            msg = resp.message or rpt_("Server returned {status}").format(status=resp.status_code)
+            _set_prepare_result(operator, {"success": False, "message": msg})
             return
         data = resp.data or {}
         inner = data.get("data", data)
-        operator._bg_result = {
+        _set_prepare_result(operator, {
             "success": True,
             "action": inner.get("action", "full_train"),
             "new_assets": inner.get("new_assets", []),
@@ -72,10 +82,13 @@ def prepare_api(metadata, operator):
             "asset_count": inner.get("asset_count", 0),
             "unchanged_count": inner.get("unchanged_count", 0),
             "metadata_checksum": inner.get("metadata_checksum"),
-        }
+        })
     except Exception as exc:
         logger.error("[Asset Training] Prepare error: %s", exc)
-        operator._bg_result = {"success": False, "message": f"Prepare failed: {exc}"}
+        _set_prepare_result(operator, {
+            "success": False,
+            "message": rpt_("Prepare failed: {error}").format(error=exc),
+        })
 
 
 def build_upload_batches(assets):
@@ -146,6 +159,15 @@ def post_batches(batches, mode, removed_assets, metadata_checksum, operator):
       operator._upload_embedded                       — images embedded so far
     Final result in ``operator._bg_result``.
     """
+    try:
+        _post_batches(batches, mode, removed_assets, metadata_checksum, operator)
+    except ReferenceError:
+        # Blender can free the modal operator while an upload is in flight.
+        # Do not try to report the failure through that same invalid RNA.
+        logger.debug("[Asset Training] Upload owner was removed; dropping result")
+
+
+def _post_batches(batches, mode, removed_assets, metadata_checksum, operator):
     operator._upload_total = max(len(batches), 1)
     operator._upload_done = 0
     operator._upload_embedded = 0
@@ -168,14 +190,15 @@ def post_batches(batches, mode, removed_assets, metadata_checksum, operator):
                 raise_for_status=False,
             )
             if not resp.success:
-                msg = resp.message or f"Server returned {resp.status_code}"
+                msg = resp.message or rpt_("Server returned {status}").format(status=resp.status_code)
                 operator._bg_result = {"success": False, "message": msg}
                 return
             inner = (resp.data or {}).get("data", resp.data or {})
             operator._upload_done = 1
             operator._bg_result = {
                 "success": True,
-                "message": f"{inner.get('removed', len(removed_assets))} removed",
+                "message": rpt_("{count} removed").format(
+                    count=inner.get('removed', len(removed_assets))),
                 "embedded": 0,
             }
             return
@@ -210,14 +233,15 @@ def post_batches(batches, mode, removed_assets, metadata_checksum, operator):
             )
             del files_list
             if not resp.success:
-                msg = resp.message or f"Server returned {resp.status_code}"
+                msg = resp.message or rpt_("Server returned {status}").format(status=resp.status_code)
                 operator._bg_result = {
                     "success": False,
-                    "message": (
-                        f"Batch {i + 1}/{len(batches)} failed: {msg} — "
-                        f"{total_embedded} assets were embedded before the "
+                    "message": rpt_(
+                        "Batch {batch}/{total} failed: {error} — "
+                        "{count} assets were embedded before the "
                         "failure and are saved; run Train again to continue"
-                    ),
+                    ).format(batch=i + 1, total=len(batches), error=msg,
+                             count=total_embedded),
                     "embedded": total_embedded,
                 }
                 return
@@ -229,13 +253,15 @@ def post_batches(batches, mode, removed_assets, metadata_checksum, operator):
 
         operator._bg_result = {
             "success": True,
-            "message": f"{total_embedded} assets embedded",
+            "message": rpt_("{count} assets embedded").format(count=total_embedded),
             "embedded": total_embedded,
         }
+    except ReferenceError:
+        raise  # The owner-lifetime guard must not write to the operator again.
     except Exception as exc:
         logger.error("[Asset Training] Upload error: %s", exc)
         operator._bg_result = {
             "success": False,
-            "message": f"Upload failed: {exc}",
+            "message": rpt_("Upload failed: {error}").format(error=exc),
             "embedded": getattr(operator, "_upload_embedded", 0),
         }

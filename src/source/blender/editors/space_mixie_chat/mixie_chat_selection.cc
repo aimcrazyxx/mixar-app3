@@ -14,9 +14,9 @@
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 #include "BLI_string_ref.hh"
-#include "BLI_string_utf8.h"
+#include "BLI_string_utf8.hh"
 #include "BLI_vector.hh"
 
 #include "BLF_api.hh"
@@ -54,7 +54,7 @@ static SpaceMixieChat *get_space_mixie_chat(const bContext *C)
    * (see DNA_space_types.h), so this cast is valid for both. */
   if (area && (area->spacetype == SPACE_AGENT_BUBBLE))
   {
-    return static_cast<SpaceMixieChat *>(area->spacedata.first);
+    return area->spacedata.first_as<SpaceMixieChat>();
   }
   return nullptr;
 }
@@ -100,7 +100,7 @@ char *mixie_chat_get_selected_text(const bContext *C)
   MixieChatRuntime *rt = mixie_chat_ensure_runtime(smixie);
   if (rt->sel_md_seg >= 0) {
     const char *seg_text = mixie_chat_message_segment_text(
-        C, smixie->sel_message_index, rt->sel_md_seg, /*code_only=*/false);
+        C, smixie->sel_message_index, rt->sel_md_seg, /*code_only=*/false, /*display_text=*/true);
     if (!seg_text || seg_text[0] == '\0') {
       return nullptr;
     }
@@ -238,8 +238,8 @@ void chat_ui_draw_text_selection(const rctf *text_rect,
   /* Wrap the text exactly the way the draw pass does, then highlight the
    * selected span per visual line — the old single-rect version measured
    * the whole selection as one line, which was wrong for any wrapped text. */
-  const blender::Vector<blender::StringRef> lines =
-      BLF_string_wrap(font_id, text, int(BLI_rctf_size_x(text_rect)), wrap_mode);
+  blender::Vector<blender::StringRef> lines;
+  chat_ui_wrap_lines(font_id, text, int(BLI_rctf_size_x(text_rect)), wrap_mode, lines);
   if (lines.is_empty()) {
     return;
   }
@@ -380,7 +380,7 @@ static wmOperatorStatus mixie_chat_select_invoke(bContext *C, wmOperator *op, co
   if (!mixie_chat_pos_to_text(C, region, event->mval, &msg_idx, &seg_idx, &char_offset)) {
     clear_selection(smixie);
     ED_region_tag_redraw(region);
-    /* Inside a bubble but not on selectable text (list/table segments,
+    /* Inside a bubble but not on selectable text (bullets, table borders,
      * padding): eat the click — passing it through would reach window-level
      * handlers, and in the Agent Bubble the global LEFTMOUSE binding starts
      * a window drag from inside the message card. */

@@ -20,15 +20,26 @@ installation package could not be opened" before it starts.  The same
 happens under some endpoint-protection policies that block execution out
 of ``%TEMP%``.
 
-So the installer is staged under ``%ProgramData%`` instead: readable by
-every account on the machine, writable by us (the directory we create is
-owned by the creating user), and outside both the app directory the MSI
-replaces and the temp directories AV products police.  The per-user
+So an install the MSI elevates stages under ``%ProgramData%`` instead:
+readable by every account on the machine, writable by us (the directory we
+create is owned by the creating user), and outside both the app directory
+the MSI replaces and the temp directories AV products police.  The per-user
 directory remains as a fallback, but the caller is told when the shared
 location was unavailable so it can warn instead of failing at the UAC
 prompt.
+
+A per-user install (#2079: in the user's own profile, updated by msiexec
+running as the user, never by another account) stages in
+``%LocalAppData%`` first: nothing else needs to read it, and a
+``%ProgramData%`` folder another account created may not be writable.
+Results are read from every existing directory (:func:`result_dirs`): the
+update that moved a Program Files install was run by the old app's helper,
+which wrote its result under ``%ProgramData%``. Another account's results
+land there too, so one outside this copy's own directory is read only when
+``result_owner`` says it is this user's.
 """
 
+import ntpath
 import os
 import shutil
 import subprocess
@@ -38,7 +49,12 @@ import tempfile
 from mixar.config.logging_config import get_logger
 
 from ..constants import (
+    HELPER_LOG_KEEP_BYTES,
+    HELPER_LOG_MAX_BYTES,
+    HELPER_LOG_NAME,
     HELPER_RESULT_NAME,
+    MSI_LOG_NAME,
+    MSI_PREV_LOG_NAME,
     PARTIAL_SUFFIX,
     STAGING_DIR_NAME,
     STAGING_VENDOR_DIR,
@@ -82,14 +98,33 @@ class StagingDir:
 # ============================================================================
 
 
+def _in_profile(path: str) -> bool:
+    from .app_paths import is_within
+
+    roots = [os.environ.get("LOCALAPPDATA"), os.environ.get("USERPROFILE")]
+    return any(is_within(path, root) for root in roots if root)
+
+
+def _per_user_install() -> bool:
+    """Does this copy run from the user's own profile (a per-user install)?
+
+    Judged on the interpreter path, which lies inside the install and is
+    safe to read off the main thread.
+    """
+    return _in_profile(sys.executable)
+
+
 def _windows_candidates() -> list:
     """(root, shared) pairs for Windows, best first."""
     candidates = []
     program_data = os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE")
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata and _per_user_install():
+        # Nobody but this user installs it: per-user is the right home.
+        candidates.append((local_appdata, True))
     if program_data:
         candidates.append((program_data, True))
-    local_appdata = os.environ.get("LOCALAPPDATA")
-    if local_appdata:
+    if local_appdata and not _per_user_install():
         candidates.append((local_appdata, False))
     candidates.append((tempfile.gettempdir(), False))
     return candidates
@@ -153,10 +188,12 @@ def _grant_machine_read(path: str) -> None:
     """
     if not _is_windows():
         return
+    from .app_paths import windows_system_dir
+
     try:
         subprocess.run(
             [
-                "icacls", path,
+                ntpath.join(windows_system_dir(), "icacls.exe"), path,
                 "/grant", f"{_SID_USERS}:(OI)(CI)RX",
                 "/grant", f"{_SID_ADMINS}:(OI)(CI)F",
             ],
@@ -199,8 +236,9 @@ def resolve_staging_dir() -> StagingDir:
         if not _is_usable(path):
             continue
         # Only on creation: re-running icacls on every launch would put a
-        # subprocess on the startup path for no gain.
-        if shared and windows and first_run:
+        # subprocess on the startup path for no gain. Never in the user's
+        # profile: a per-user install's folder stays private to its user.
+        if shared and windows and first_run and not _in_profile(root):
             _grant_machine_read(vendor)
         if not shared:
             logger.warning(
@@ -214,23 +252,72 @@ def resolve_staging_dir() -> StagingDir:
     raise OSError("No writable staging directory found for updates")
 
 
+def existing_staging_dirs() -> list:
+    """Every candidate staging directory that already exists, best first.
+
+    Creates nothing — the startup check runs before anything else touches
+    staging. The shared Windows directory may hold another account's
+    update, which is just as live for this machine.
+    """
+    candidates = _windows_candidates() if _is_windows() else _posix_candidates()
+    paths = []
+    for root, _shared in candidates:
+        path = os.path.join(root, STAGING_VENDOR_DIR, STAGING_DIR_NAME)
+        if path not in paths and os.path.isdir(path):
+            paths.append(path)
+    return paths
+
+
+def result_dirs(resolved: str) -> list:
+    """Where a helper's result may be, *resolved* first.
+
+    Windows: also every other existing candidate. The helper that moved a
+    Program Files install into the profile was the old app's, and it wrote
+    to the shared directory the new app no longer stages in. The caller
+    reads the others through ``result_owner.foreign_filter``.
+    """
+    dirs = [resolved]
+    if _is_windows():
+        dirs.extend(path for path in existing_staging_dirs() if path != resolved)
+    return dirs
+
+
 def installer_path(staging: StagingDir, version: str, extension: str) -> str:
     """Full path of the staged installer for *version*."""
     return os.path.join(staging.path, f"Mixar-{version}{extension}")
 
 
 def purge_stale(staging: StagingDir, keep_filenames=()) -> None:
-    """Delete previously staged installers, helpers and logs.
+    """Delete previously staged installers and helpers; keep the evidence.
 
     A 400 MB installer per release adds up, and a stale helper script from
     a cancelled attempt must never be found and run later.  Anything named
-    in *keep_filenames* survives.
+    in *keep_filenames* survives, and so does the helper's result while it
+    is still unread: reading it at the next launch is what reports the
+    attempt.  The logs are always kept — they are the only record of why
+    an attempt failed, and the update check that purges runs seconds after
+    the relaunch has read (and deleted) the result. ``update.log`` is
+    trimmed to its tail instead; the MSI logs are overwritten per attempt.
+
+    Nothing is touched while the update-in-progress marker names a live
+    helper: its script, installer and marker are in use (another Mixar is
+    mid-update). A stale marker is purged like any leftover.
     """
+    from .install_marker import guards_staging
+
+    if guards_staging(staging.path):
+        logger.info("An update is being installed - leaving %s as it is", staging.path)
+        return
     keep = set(keep_filenames)
+    keep.update((HELPER_LOG_NAME, MSI_LOG_NAME, MSI_PREV_LOG_NAME))
     try:
         entries = os.listdir(staging.path)
     except OSError:
         return
+    if HELPER_RESULT_NAME in entries:
+        keep.add(HELPER_RESULT_NAME)
+    if HELPER_LOG_NAME in entries:
+        _trim_log(os.path.join(staging.path, HELPER_LOG_NAME))
 
     for name in entries:
         if name in keep:
@@ -245,6 +332,24 @@ def purge_stale(staging: StagingDir, keep_filenames=()) -> None:
             logger.debug("Could not purge stale update file %s: %s", target, e)
 
 
+def _trim_log(path: str) -> None:
+    """Cut *path* back to its last HELPER_LOG_KEEP_BYTES once it is too big.
+
+    Starts at a line boundary so the first kept line is whole.
+    """
+    try:
+        if os.path.getsize(path) <= HELPER_LOG_MAX_BYTES:
+            return
+        with open(path, "rb") as handle:
+            handle.seek(-HELPER_LOG_KEEP_BYTES, os.SEEK_END)
+            tail = handle.read()
+        tail = tail[tail.find(b"\n") + 1:]
+        with open(path, "wb") as handle:
+            handle.write(tail)
+    except OSError as e:
+        logger.debug("Could not trim %s: %s", path, e)
+
+
 def result_path(staging_dir_path: str) -> str:
     """Where the update helper records what it did.
 
@@ -252,6 +357,24 @@ def result_path(staging_dir_path: str) -> str:
     generators — which only ever know a directory — can share it.
     """
     return os.path.join(staging_dir_path, HELPER_RESULT_NAME)
+
+
+def has_unread_attempt(directory, target):
+    path = result_path(directory)
+    if not _is_windows():
+        return os.path.lexists(path)
+    from . import install_marker, installer, result_owner
+
+    if os.path.lexists(path):
+        # A start record with no PID marker can outlast an aborted attempt. Keep
+        # the evidence, and allow another launch once its normal wait has expired.
+        if not os.path.lexists(install_marker.marker_path(directory)) and install_marker._past_age_cap(path):
+            result = installer.read_result(directory) or {}
+            if result.get("stage") == "started" and result_owner.own_attempt(result.get("attempt_id")):
+                return False
+        return True
+    marker = install_marker.read(directory) or {}
+    return marker.get("target") == target and result_owner.own_attempt(marker.get("attempt_id"))
 
 
 def partial_path(final_path: str) -> str:

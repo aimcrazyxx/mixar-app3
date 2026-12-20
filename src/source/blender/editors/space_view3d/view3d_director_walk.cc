@@ -62,8 +62,8 @@
 
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_vector.hh"
-#include "BLI_time.h"
-#include "BLI_utildefines.h"
+#include "BLI_time.hh"
+#include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
 #include "BKE_object.hh"
@@ -112,9 +112,9 @@ constexpr float WALK_SLOW_FACTOR = 1.0f / WALK_FAST_FACTOR;
  * \{ */
 
 struct DirectorWalkData {
-  /** Resolved at invoke and re-resolved every tick, so a shot switch or a
-   * deleted camera ends the walk instead of writing through a stale
-   * pointer. */
+  /** Re-resolved before every write (#director_follow_move_camera): a new
+   * camera or a shot switch is followed, and a deleted one ends the walk
+   * instead of being written through a stale pointer. */
   Object *camera = nullptr;
   /** Running WORLD matrix; both halves of the walk write into it. */
   float4x4 matrix;
@@ -122,6 +122,10 @@ struct DirectorWalkData {
   unsigned int held = 0;
   /** The left button is DOWN: mouse motion aims the camera. */
   bool looking = false;
+  /** Where the look-drag last aimed from, in window space. The drag delta is
+   * measured against this rather than `event->prev_xy`: see the MOUSEMOVE
+   * branch of #director_walk_modal. */
+  int look_xy[2] = {0, 0};
   double last_tick = 0.0;
   bool moved = false;
   wmTimer *timer = nullptr;
@@ -192,15 +196,13 @@ void walk_move(bContext *C,
  * on from the running matrix snapped the camera back to wherever the walk
  * last left it, so using the timeline mid-walk was undone by the next W.
  *
- * False when the camera is no longer the walk's to move (a shot switch, a
- * deleted camera, a locked take): the caller ends the walk rather than read
- * through a stale pointer.
+ * False when there is no camera left to move (a deleted camera, a locked
+ * take): the caller ends the walk rather than read through a stale pointer.
  */
 bool walk_resync(bContext *C, DirectorWalkData *data)
 {
-  bool locked = false;
-  Object *camera = director_move_camera(CTX_data_scene(C), &locked);
-  if (camera == nullptr || camera != data->camera || locked) {
+  Object *camera = director_follow_move_camera(CTX_data_scene(C), data->camera, data->matrix);
+  if (camera == nullptr) {
     return false;
   }
   data->matrix = camera->object_to_world();
@@ -331,10 +333,9 @@ wmOperatorStatus director_walk_tick(bContext *C,
      * chip stops it, so a director can stop, look, and drive on. */
     return OPERATOR_RUNNING_MODAL;
   }
-  bool locked = false;
-  Object *camera = director_move_camera(CTX_data_scene(C), &locked);
-  if (camera != data->camera || locked) {
-    /* Shot switched, camera removed, or the take got locked mid-walk. */
+  Object *camera = director_follow_move_camera(CTX_data_scene(C), data->camera, data->matrix);
+  if (camera == nullptr) {
+    /* Camera removed, or the take got locked mid-walk. */
     return director_walk_finish(C, op);
   }
   walk_move(C, data, camera, dt, speed_factor);
@@ -353,6 +354,14 @@ wmOperatorStatus director_walk_modal(bContext *C, wmOperator *op, const wmEvent 
       return OPERATOR_PASS_THROUGH;
     }
     return director_walk_tick(C, op, data, walk_speed_factor(event));
+  }
+
+  if (event->type == WINDEACTIVATE) {
+    /* Focus left (the island is its own OS window): no release will come, so
+     * drop what is held. The walk stays; WINDEACTIVATE must always pass. */
+    data->held = 0;
+    data->looking = false;
+    return OPERATOR_PASS_THROUGH;
   }
 
   /* No key or button ends the walk; the Walk chip is the one switch.
@@ -376,6 +385,8 @@ wmOperatorStatus director_walk_modal(bContext *C, wmOperator *op, const wmEvent 
         return director_walk_finish(C, op);
       }
       data->looking = true;
+      data->look_xy[0] = event->xy[0];
+      data->look_xy[1] = event->xy[1];
       return OPERATOR_RUNNING_MODAL;
     }
     /* The release ends the drag it started — and only that drag. A release
@@ -392,16 +403,23 @@ wmOperatorStatus director_walk_modal(bContext *C, wmOperator *op, const wmEvent 
        * tooltips appear exactly as they do when the walk is not running. */
       return OPERATOR_PASS_THROUGH;
     }
-    bool locked = false;
-    Object *camera = director_move_camera(CTX_data_scene(C), &locked);
-    if (camera != data->camera || locked) {
+    Object *camera = director_follow_move_camera(CTX_data_scene(C), data->camera, data->matrix);
+    if (camera == nullptr) {
       return director_walk_finish(C, op);
     }
-    walk_look(C,
-              data,
-              camera,
-              float(event->xy[0] - event->prev_xy[0]),
-              float(event->xy[1] - event->prev_xy[1]));
+    /* The drag is measured from where the walk last aimed, never from
+     * `event->prev_xy`. The window queue coalesces motion: a MOUSEMOVE queued
+     * behind another demotes that one to INBETWEEN_MOUSEMOVE and takes ITS
+     * position as `prev_xy`, so the in-between motion is simply gone. A
+     * still look-drag drains the queue between moves and hardly notices;
+     * while W/A/S/D are held every tick commits the camera and redraws, the
+     * moves pile up behind the redraw, and most of the drag was dropped —
+     * the camera would drive or turn, never both. */
+    const int dx = event->xy[0] - data->look_xy[0];
+    const int dy = event->xy[1] - data->look_xy[1];
+    data->look_xy[0] = event->xy[0];
+    data->look_xy[1] = event->xy[1];
+    walk_look(C, data, camera, float(dx), float(dy));
     return OPERATOR_RUNNING_MODAL;
   }
 
@@ -417,8 +435,14 @@ wmOperatorStatus director_walk_modal(bContext *C, wmOperator *op, const wmEvent 
      * to be — the outliner, the properties editor, the chat, a moodboard,
      * another workspace's 3D viewport — and W meant "walk" in editors that
      * have their own W. It is the same question the look handle asks, so a
-     * press over a card or a text field goes to the card or the field. */
-    if (!director_pointer_on_stage(C, event)) {
+     * press over a card or a text field goes to the card or the field.
+     *
+     * Except DURING a look-drag: the drag began on the stage and the pointer
+     * is the look handle until the button comes up, wherever it has been
+     * dragged to — over the chat bar, a card or off the region. Asking
+     * where it is then handed W to whatever the drag happened to cross, so
+     * driving while looking worked only until the pointer left the stage. */
+    if (!data->looking && !director_pointer_on_stage(C, event)) {
       return OPERATOR_PASS_THROUGH;
     }
     /* The first key of a burst, with no look-drag running either: nothing

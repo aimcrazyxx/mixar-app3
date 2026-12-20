@@ -39,6 +39,7 @@ import time
 from bpy.types import Operator
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import rpt_
 from mixar.modules.scribble_mark.constants import (
     INTENT_SKETCH,
     MARK_COMMIT_IDLE_S,
@@ -120,19 +121,9 @@ class MIXAR_OT_scribble_mark_draw(Operator):
             self.report({"WARNING"}, "No 3D viewport to mark")
             return {"CANCELLED"}
 
-        space = area.spaces.active
-        rv3d = getattr(space, "region_3d", None)
-        if getattr(rv3d, "view_perspective", "") == "CAMERA":
-            # In camera view the region shows the camera frame letterboxed
-            # inside it, and render.opengl captures only that frame — so a
-            # mark's region coordinates would not correspond to any position
-            # in the still, and every raycast would land somewhere the user
-            # did not point. Refusing is the honest option; silently marking
-            # the wrong place is not.
-            self.report({"WARNING"},
-                        "Leave camera view (Numpad 0) before marking")
-            return {"CANCELLED"}
-
+        # Camera view freezes like any other: the capture renders the whole
+        # region, not just the letterboxed camera frame (freeze
+        # ._camera_view_matches_region), so ink, still and raycasts agree.
         self._session = FreezeSession()
         frame = self._session.take(context, window, area, region)
         if frame is None:
@@ -235,6 +226,19 @@ class MIXAR_OT_scribble_mark_draw(Operator):
             self._end_stroke(context)
             return {"RUNNING_MODAL"}
 
+        # Escape ends Sketch wherever the cursor is in this window — over the
+        # top bar, the Zen toolbar or the status bar as much as over the frozen
+        # frame. Checked before the viewport test below, which passes
+        # everything outside the frame through and so used to swallow it.
+        # Anything that owns Escape for itself (a text field being edited, an
+        # open menu or popup) is a handler ABOVE this window modal and gets it
+        # first; push-to-talk's cancel is handled above too.
+        if event.type == "ESC" and event.value == "PRESS":
+            self._commit_pending(context)
+            self._disarm(context)
+            self._finish(context)
+            return {"FINISHED"}
+
         inside = overlay.point_in_region(region, event.mouse_x, event.mouse_y)
         if not inside:
             # Outside the frozen viewport the app is entirely normal — the
@@ -247,13 +251,6 @@ class MIXAR_OT_scribble_mark_draw(Operator):
             # "Mark removed", and Tab in the Properties editor flipped the
             # ink reading instead of switching mode.
             return {"PASS_THROUGH"}
-
-        # Escape belongs to this drawing surface, not a docked composer or popup.
-        if event.type == "ESC" and event.value == "PRESS":
-            self._commit_pending(context)
-            self._disarm(context)
-            self._finish(context)
-            return {"FINISHED"}
 
         # Typing over the drawing surface goes straight into the Agent draft.
         # Backspace edits words; undoing ink has its own explicit chord.
@@ -382,8 +379,17 @@ class MIXAR_OT_scribble_mark_draw(Operator):
             return
 
         if mark_store.count(context.scene, drafts_only=True) >= MAX_MARKS_PER_TURN:
-            self.report({"WARNING"},
-                        f"Only {MAX_MARKS_PER_TURN} marks per message")
+            # The cap bounds marks, never ink: past it the group JOINS the
+            # newest mark of this freeze instead of vanishing as it settles.
+            world = resolve.strokes_world(context, region, self._rv3d(context), strokes)
+            if mark_store.join_newest(context.scene, self._session.view_name,
+                                      self._session.region_size, strokes,
+                                      world) is not None:
+                overlay.push_settled(strokes)
+            else:
+                self.report({"WARNING"}, rpt_("Only {count} marks per message").format(
+                    count=MAX_MARKS_PER_TURN))
+            mark_store.refresh_reading(context.scene, context.window_manager)
             overlay.tag_redraw()
             return
 

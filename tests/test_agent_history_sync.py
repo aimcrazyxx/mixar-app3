@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """Discovery and sync failures use the real client loop without Blender/network."""
+import hashlib
 import importlib.util
+import json
 import sys
 import threading
 import time
@@ -107,9 +109,9 @@ def test_failed_write_is_not_acknowledged_and_recovery_clears_error(module, monk
     notifications = Mock()
     monkeypatch.setitem(sys.modules, 'mixar.modules.common.notifications',
         types.SimpleNamespace(get_notification_store=lambda: notifications))
-    def notice(code):
+    def notice(code, **kwargs):
         notices.append(code)
-        original(code)
+        original(code, **kwargs)
     monkeypatch.setattr(sync, '_notice', notice)
     def send(method, params, callback, timeout):
         sent.append(params)
@@ -122,6 +124,8 @@ def test_failed_write_is_not_acknowledged_and_recovery_clears_error(module, monk
     assert [params['acknowledgements'] for params in sent] == [[], [], [ack]]
     assert notices == [expected] and sync.last_error is None
     assert 'sensitive' not in str(notifications.push.call_args)
+    assert notifications.push.call_args.kwargs['id'] == module.SYNC_NOTICE_ID
+    notifications.dismiss.assert_called_with(module.SYNC_NOTICE_ID)
 
 
 def test_transient_failures_log_without_toasting(module, monkeypatch):
@@ -325,3 +329,155 @@ def test_stop_during_materialize_skips_the_write(module, monkeypatch):
     monkeypatch.setattr(sync, '_capture_scene_ids', lambda: True)
     sync._run()
     writer.assert_not_called()
+
+
+def test_validation_warning_names_the_failed_check_but_no_payload(module, monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, 'mixar.modules.common.notifications',
+        types.SimpleNamespace(get_notification_store=Mock))
+    sync = module.ArchiveSync(types.SimpleNamespace())
+    with caplog.at_level('WARNING'):
+        sync._notice('archive_validation_failed', reason=module._reason(ValueError('archive_record_hash_mismatch')))
+    assert 'archive_record_hash_mismatch' in caplog.text
+    assert module._reason(ValueError('/Users/me/secret payload')) == 'ValueError'
+
+
+def test_scene_rebinding_does_not_wedge_the_session(module, monkeypatch):
+    """Regression: a session re-paired with another scene id (chat restored into
+    another scene, undo past the id's lazy assignment, a checkpoint) failed every
+    later batch with archive_validation_failed and was never acknowledged again."""
+    import hashlib, json
+    def packet(seq):
+        record = {'version': 1, 'run_id': 'run', 'task_id': 'orchestrator', 'kind': 'message',
+                  'payload': {'id': 'm%d' % seq, 'role': 'ai', 'text': 'reply %d' % seq}}
+        raw = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+        return {'session_id': 'conversation', 'epoch': 'a' * 32, 'status': 'available',
+                'records': [{'seq': seq, 'event_id': hashlib.sha256(raw).hexdigest(), 'record': record}]}
+    sent, notices = [], []
+    client = types.SimpleNamespace(is_connected=True)
+    sync = module.ArchiveSync(client)
+    scenes = iter(['scene-before', 'scene-after', 'scene-after'])
+    def capture():
+        sync.scene_ids = {'conversation': next(scenes)}
+        return True
+    monkeypatch.setattr(sync, '_capture_scene_ids', capture)
+    monkeypatch.setattr(module, 'POLL_SECONDS', 0)
+    monkeypatch.setattr(sync, '_notice', lambda code, **kwargs: notices.append(code))
+    def send(method, params, callback, timeout):
+        sent.append(params)
+        callback({'version': 1, 'owner_id': 'owner',
+                  'sessions': [packet(len(sent))] if len(sent) < 3 else []})
+        if len(sent) == 3:
+            client.is_connected = False
+        return 'request'
+    client.send_request = send
+    sync._run()
+    assert notices == []
+    assert [a['seq'] for a in sent[2]['acknowledgements']] == [2]
+    manifest = json.loads((module.store.root() / 'conversation/manifest.json').read_text())
+    assert manifest['scene_history_id'] == 'scene-before'
+    assert manifest['scene_history_aliases'] == ['scene-after']
+
+
+def test_recovery_clears_only_archive_warning_across_workers(module, monkeypatch):
+    items = {'unrelated': 'keep me'}
+    notifications = Mock()
+    notifications.push.side_effect = lambda *args, **kw: items.update({kw['id']: kw['body']})
+    notifications.dismiss.side_effect = lambda key: items.pop(key, None)
+    monkeypatch.setitem(sys.modules, 'mixar.modules.common.notifications',
+        types.SimpleNamespace(get_notification_store=lambda: notifications))
+    old = module.ArchiveSync(types.SimpleNamespace())
+    old._notice('archive_validation_failed')
+    old._notice('archive_disk_full')
+    assert len(items) == 2
+    assert 'disk is full' in items[module.SYNC_NOTICE_ID]
+    old._notice('archive_sync_timeout')
+    assert module.SYNC_NOTICE_ID in items  # disconnected does not mean recovered
+    replacement = module.ArchiveSync(types.SimpleNamespace())
+    replacement._recovered()
+    assert items == {'unrelated': 'keep me'}
+    notifications.dismiss.assert_called_once_with(module.SYNC_NOTICE_ID)
+
+
+def test_idle_discovery_is_bounded_but_live_scenes_and_new_owner_are_immediate(module, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    discovered = Mock(side_effect=[['old-a'], ['old-a', 'old-b'], ['other-owner']])
+    monkeypatch.setattr(module.store, 'known_sessions', discovered)
+    sync = module.ArchiveSync(types.SimpleNamespace())
+    sync.scene_ids = {'live-a': 'history-a'}
+    assert sync._known_sessions() == ['live-a']
+    discovered.assert_not_called()
+    sync.owner = 'owner'
+    assert sync._known_sessions() == ['live-a', 'old-a']
+    sync.scene_ids['live-b'] = 'history-b'
+    now[0] += module.DISCOVERY_SECONDS - 1
+    assert sync._known_sessions() == ['live-a', 'live-b', 'old-a']
+    discovered.assert_called_once_with('owner')
+    now[0] += 1
+    assert sync._known_sessions() == ['live-a', 'live-b', 'old-a', 'old-b']
+    sync.owner = 'different'
+    assert sync._known_sessions() == ['live-a', 'live-b', 'other-owner']
+    assert discovered.call_count == 3
+
+
+def archive_packet(store, seq, session):
+    record = {'version': 1, 'run_id': 'run', 'task_id': 'worker', 'kind': 'message',
+              'payload': {'id': 'message%d' % seq, 'role': 'assistant', 'text': 'turn %d' % seq}}
+    return {'session_id': session, 'epoch': 'a' * 32, 'status': 'available',
+            'records': [{'seq': seq, 'event_id': hashlib.sha256(store.canonical(record)).hexdigest(),
+                         'record': record}]}
+
+
+def run_two_polls(module, monkeypatch, first_reply):
+    """Two real sync polls over the real store; returns (requests sent, notification store)."""
+    notifications = Mock()
+    monkeypatch.setitem(sys.modules, 'mixar.modules.common.notifications',
+        types.SimpleNamespace(get_notification_store=lambda: notifications))
+    monkeypatch.setattr(module, 'POLL_SECONDS', 0)
+    client = types.SimpleNamespace(is_connected=True)
+    sync = module.ArchiveSync(client)
+    monkeypatch.setattr(sync, '_capture_scene_ids', lambda: True)
+    sent = []
+    def send(method, params, callback, timeout):
+        sent.append(params)
+        callback(first_reply if len(sent) == 1 else {**first_reply, 'sessions': []})
+        if len(sent) == 2:
+            client.is_connected = False
+        return 'request'
+    client.send_request = send
+    sync._run()
+    return sent, notifications
+
+
+def test_claimed_guest_archive_is_refiled_before_the_batch_is_written(module, monkeypatch):
+    """A 4.3.x sign-in left the archive under the guest id: every batch of that
+    session failed the owner check and the toast never cleared."""
+    store = module.store
+    store.write_batch('guest', archive_packet(store, 1, 'session'))
+    reassign = Mock(wraps=store.reassign_owner)
+    monkeypatch.setattr(store, 'reassign_owner', reassign)
+    sent, notifications = run_two_polls(module, monkeypatch, {
+        'version': 1, 'owner_id': 'account', 'claimed_owner_ids': ['guest'],
+        'sessions': [archive_packet(store, 2, 'session')]})
+    assert sent[1]['acknowledgements'] == [{'session_id': 'session', 'epoch': 'a' * 32, 'seq': 2}]
+    assert 'session' in sent[1]['session_ids']  # discovered as the account's own now
+    reassign.assert_called_once_with('guest', 'account')  # once, not on every poll
+    notifications.push.assert_not_called()
+    assert json.loads((store.root() / 'session/manifest.json').read_text())['owner_id'] == 'account'
+
+
+@pytest.mark.parametrize('claimed, session, owner', [
+    (['guest'], 'other', 'stranger'),  # an owner the server did not name
+    (None, 'session', 'guest'),        # an older backend that names nobody
+])
+def test_unclaimed_owners_still_fail_closed(module, monkeypatch, claimed, session, owner):
+    store = module.store
+    store.write_batch('guest', archive_packet(store, 1, 'session'))
+    store.write_batch('stranger', archive_packet(store, 1, 'other'))
+    reply = {'version': 1, 'owner_id': 'account', 'sessions': [archive_packet(store, 2, session)]}
+    if claimed is not None:
+        reply['claimed_owner_ids'] = claimed
+    sent, notifications = run_two_polls(module, monkeypatch, reply)
+    assert [params['acknowledgements'] for params in sent] == [[], []]
+    assert notifications.push.call_args.args[1] == 'Agent history needs attention'
+    assert json.loads((store.root() / session / 'manifest.json').read_text())['owner_id'] == owner

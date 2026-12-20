@@ -19,9 +19,9 @@
 #include <algorithm>
 #include <cmath>
 
-#include "BLI_math_base.h"
-#include "BLI_rect.h"
-#include "BLI_utildefines.h"
+#include "BLI_math_base_c.hh"
+#include "BLI_rect.hh"
+#include "BLI_utildefines.hh"
 
 #include "GPU_framebuffer.hh"
 #include "GPU_immediate.hh"
@@ -38,6 +38,9 @@
  * because this unit must not depend on a bubble header, and with C linkage to
  * match every other declaration of it in the tree. */
 extern "C" bool Mixar_WindowSetBlurBehind(void *window_handle, bool enable);
+#endif
+#ifdef __linux__
+extern "C" bool Mixar_WindowSupportsTransparency(void *window_handle);
 #endif
 
 /* Mixar 5.2 port: namespace wrap. */
@@ -256,6 +259,10 @@ bool mixar_glass_window_apply_translucency(void *ghostwin, const bool enable)
     return false;
   }
   return Mixar_WindowSetBlurBehind(ghostwin, enable);
+#elif defined(__linux__)
+  /* X11 composites the captured host frost; Wayland presents per-pixel alpha
+   * directly. Never fade the entire window: text and controls remain opaque. */
+  return enable && Mixar_WindowSupportsTransparency(ghostwin);
 #else
   /* No definition of the underlying call exists on this platform, so calling
    * it would be an undefined reference at link time. A window that cannot be

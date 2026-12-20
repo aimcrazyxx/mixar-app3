@@ -5,7 +5,47 @@
 version = 1
 
 [[annotations]]
-path = "docs/development/windows-glass-validation/*.png"
+path = ["docs/development/moodboard-video-playback/*", "tests/qa/evidence/agent-session-robustness/*"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "docs/development/claude-subscription-evidence/*",
+  "docs/development/layered-mask-freeze-evidence/*",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = "docs/development/scenes-drawer-transparency/*"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+  "docs/development/forest-runtime-fixed.png",
+  "docs/development/glb-round-trip.png",
+  "docs/development/forest-review-viewport.png",
+  "docs/development/modeling-bicycle.png",
+  "docs/development/modeling-forest-fixed.png",
+  "docs/development/modeling-forest-terrain.png",
+  "docs/development/modeling-spiral-staircase.png",
+  "docs/development/modeling-vanity.png",
+  "docs/development/watch-performance-live.png",
+  "docs/development/watch-performance-plates.png",
+  "tests/qa/modeling_prompt_cases.json",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = "docs/development/scene-performance-merge.png"
+precedence = "closest"
 SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
 SPDX-License-Identifier = "GPL-2.0-or-later"
 
@@ -18,6 +58,7 @@ path = [
   ".serena/.gitignore",
   "Makefile",
   "VERSION",
+  "MIN_BACKEND_VERSION",
   "scripts/windows/codesign-tools/.gitignore",
   "scripts/windows/codesign-tools/metadata.json",
   "src/build_files/windows/*.cmd",
@@ -28,7 +69,7 @@ SPDX-License-Identifier = "GPL-2.0-or-later"
 
 # Test fixtures: data files with no comment syntax for an inline header.
 [[annotations]]
-path = "tests/**/fixtures/*.json"
+path = ["tests/**/fixtures/*.json", "tests/**/fixtures/*.crashlog"]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
 SPDX-License-Identifier = "GPL-2.0-or-later"
@@ -42,6 +83,7 @@ SPDX-License-Identifier = "GPL-2.0-or-later"
 [[annotations]]
 path = [
   "src/scripts/mixar/modules/onboarding/assets/**",
+  "src/scripts/mixar/modules/space_mixie_chat/core/assets/*.mp3",
   "src/scripts/mixar/modules/testing/*.json",
   "src/scripts/mixar/modules/texel_density/texel/*.json",
   "src/scripts/startup/bl_app_templates_system/**/*.blend",
@@ -86,19 +128,16 @@ path = [
   "src/release/datafiles/blender_icons16/icon16_mixar_icon.dat",
   "src/release/datafiles/blender_icons32/icon32_mixar_icon.dat",
   "src/release/datafiles/icons_svg/mixar_icon.svg",
+  "src/release/datafiles/icons_svg/credits_upgrade.svg",
+  "src/release/datafiles/icons_svg/credits_slide.svg",
+  "src/release/datafiles/icons_svg/credits_refer.svg",
+  "src/release/datafiles/icons_svg/credits_creator.svg",
   "src/release/datafiles/mixar_icons.svg",
+  "src/scripts/mixar/modules/common/notifications/assets/mixie_mascot.webp",
   "src/release/freedesktop/icons/scalable/apps/mixar.svg",
   "src/release/freedesktop/icons/symbolic/apps/mixar-symbolic.svg",
   "src/release/windows/icons/winmixar.ico",
   "src/release/windows/icons/winmixarfile.ico",
-  "docs/development/moodboard-add-mesh-node/*.png",
-  "docs/development/agent-window-spacing/*.png",
-  "docs/development/evidence/sketch-preview/*.png",
-  "docs/development/agent-stack-notifications/*.png",
-  "docs/development/zen-toolbar-alignment/*.png",
-  "docs/development/zen-toolbar-controls/*.png",
-  "docs/development/library-responsive-layout/*.png",
-  "docs/development/director-auto-key/*.png",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
@@ -108,34 +147,56 @@ SPDX-License-Identifier = "LicenseRef-Mixar-Brand"
 path = [
   "docs/open-source/asset-provenance-review.csv",
   "docs/open-source/audit/**",
-  "docs/development/moodboard-add-mesh-node/verdict.json",
-  "docs/development/agent-window-spacing/verdict.json",
-  "docs/development/evidence/sketch-preview/*.json",
-  "docs/development/agent-stack-notifications/verdict.json",
-  "docs/development/agent-stack-notifications/review-verdict.json",
-  "docs/development/zen-toolbar-alignment/verdict.json",
-  "docs/development/zen-toolbar-controls/*.json",
-  "docs/development/library-responsive-layout/verdict.json",
-  "docs/development/director-auto-key/verdict.json",
+  "docs/development/i18n-translation/review_notes.json",
+  "docs/development/i18n-translation/terms/*.json",
+  "docs/development/i18n-translation/logical/*.json",
+  "scripts/dev/tour_subtitles/*.json",
+  "scripts/dev/tour_subtitles/*.txt",
+  "scripts/dev/tour_subtitles/*.srt",
+  "src/scripts/mixar/modules/common/i18n/locale/*.po",
+  "docs/development/posthog-blastoff/*.json",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Adeveda Enterprises Private Limited"
 SPDX-License-Identifier = "GPL-3.0-or-later"
 
-# Unmodified KIRI 3DGS Render distribution files that cannot safely carry
-# inline SPDX comments (binary assets and shader payloads). The vendored
-# distribution includes its upstream Apache-2.0 license.
+# Excerpts of Blender's own interface translations (term glossaries for
+# translators), extracted from upstream locale/po.
+[[annotations]]
+path = "docs/development/i18n-translation/glossary/*.json"
+precedence = "override"
+SPDX-FileCopyrightText = "2012-2026 Blender Authors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+# The Python sign-in page and its generated C header embed Clash Grotesk
+# Regular and Medium WOFF2 data. Aggregate the font attribution with the
+# SPDX headers for the surrounding code.
 [[annotations]]
 path = [
-  "src/scripts/addons_core/kiri_3dgs_render/Important",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/3DGS Render APPEND V4.blend",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/Addon speel 2.png",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/SuperHive Logo White.png",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/composite_frag.glsl",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/composite_vert.glsl",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/frag.glsl",
-  "src/scripts/addons_core/kiri_3dgs_render/assets/vert.glsl",
+  "src/release/datafiles/fonts/ClashGrotesk-Regular.otf",
+  "src/scripts/mixar/modules/auth/core/sso_pages.py",
+  "src/source/creator/mixar_sso_success_page.h",
 ]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Indian Type Foundry"
+SPDX-License-Identifier = "LicenseRef-ITF-FFL"
+
+# Game-engine logos on the Connect engine sheet's ENGINES rows, shown only to
+# name the engine Mixar connects to (nominative use; no endorsement).
+# Godot: the official icon (godotengine/godot misc/logo/icon.svg, rendered to
+# PNG), by Andrea Calabró under CC BY 4.0.
+[[annotations]]
+path = "src/scripts/mixar/modules/space_mixie_chat/assets/engines/godot.png"
 precedence = "override"
-SPDX-FileCopyrightText = "KIRI Engine contributors"
-SPDX-License-Identifier = "Apache-2.0"
+SPDX-FileCopyrightText = "2017 Andrea Calabró"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+# Unreal Engine: the "U" mark from the engine's own editor resources
+# (Engine/Content/Slate/Starship/Common/UELogo.svg, rendered to PNG). Unreal
+# and the Unreal Engine logo are trademarks of Epic Games, Inc.; not covered
+# by Mixar's source license.
+[[annotations]]
+path = "src/scripts/mixar/modules/space_mixie_chat/assets/engines/unreal.png"
+precedence = "override"
+SPDX-FileCopyrightText = "Epic Games, Inc."
+SPDX-License-Identifier = "LicenseRef-Epic-Unreal-Logo"

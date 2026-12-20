@@ -15,10 +15,10 @@
 #include <string>
 #include <vector>
 
-#include "BLI_listbase.h"
-#include "BLI_rect.h"
-#include "BLI_string.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_rect.hh"
+#include "BLI_string.hh"
+#include "BLI_utildefines.hh"
 
 #include "DNA_screen_types.h"
 #include "DNA_windowmanager_types.h"
@@ -32,12 +32,14 @@
 #include "UI_interface_c.hh"
 
 #include "WM_api.hh"
+#include "WM_mixar.hh"
 #include "WM_types.hh"
 
 #include "interface_intern.hh"
 #include "interface_mixar_multiline_qa.hh"
 #include "interface_mixar_section.hh"
 #include "interface_qa_inspect.hh"
+#include "interface_qa_button_type.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -103,69 +105,6 @@ void json_str(std::string &out, const char *key, const std::string &value)
   out += "\":\"";
   json_escape_append(out, value.data(), value.size());
   out += '"';
-}
-
-const char *but_type_name(const blender::ui::ButtonType type)
-{
-  using blender::ui::ButtonType;
-  switch (type) {
-    case ButtonType::But:
-      return "But";
-    case ButtonType::Row:
-      return "Row";
-    case ButtonType::Text:
-      return "Text";
-    case ButtonType::Menu:
-      return "Menu";
-    case ButtonType::ButMenu:
-      return "ButMenu";
-    case ButtonType::Num:
-      return "Num";
-    case ButtonType::NumSlider:
-      return "NumSlider";
-    case ButtonType::Toggle:
-      return "Toggle";
-    case ButtonType::ToggleN:
-      return "ToggleN";
-    case ButtonType::IconToggle:
-      return "IconToggle";
-    case ButtonType::IconToggleN:
-      return "IconToggleN";
-    case ButtonType::ButToggle:
-      return "ButToggle";
-    case ButtonType::Checkbox:
-      return "Checkbox";
-    case ButtonType::CheckboxN:
-      return "CheckboxN";
-    case ButtonType::Color:
-      return "Color";
-    case ButtonType::Tab:
-      return "Tab";
-    case ButtonType::Popover:
-      return "Popover";
-    case ButtonType::Scroll:
-      return "Scroll";
-    case ButtonType::Block:
-      return "Block";
-    case ButtonType::Label:
-      return "Label";
-    case ButtonType::Pulldown:
-      return "Pulldown";
-    case ButtonType::ListBox:
-      return "ListBox";
-    case ButtonType::ListRow:
-      return "ListRow";
-    case ButtonType::SearchMenu:
-      return "SearchMenu";
-    case ButtonType::HotkeyEvent:
-      return "HotkeyEvent";
-    case ButtonType::Image:
-      return "Image";
-    case ButtonType::Progress:
-      return "Progress";
-    default:
-      return "Other";
-  }
 }
 
 /* A widget scrolled out of its region still has valid geometry, but in window
@@ -256,7 +195,7 @@ void qa_emit_custom_targets(std::string &out,
   }
   for (const MixarQATarget &t : targets) {
     rcti rect = t.rect_win;
-    if (!qa_clip_to_region(region, &rect)) {
+    if (!t.window_level && !qa_clip_to_region(region, &rect)) {
       continue;
     }
     if (!first_widget) {
@@ -296,6 +235,7 @@ void qa_emit_custom_targets(std::string &out,
 }
 
 void qa_dump_region(std::string &out,
+                    bool &pending,
                     bool &first_widget,
                     const wmWindow *win,
                     const ScrArea *area, /* may be null for screen-level popups */
@@ -308,11 +248,17 @@ void qa_dump_region(std::string &out,
   if (BLI_rcti_size_x(&region->winrct) <= 0 || BLI_rcti_size_y(&region->winrct) <= 0) {
     return;
   }
+  /* Timers can inspect between an edit and the redraw which replaces buttons.
+   * Their RNA targets may already be freed. Do not inspect a pending rebuild
+   * (or a re-entrant draw), including custom providers and panel tab blocks. */
+  if (region->runtime == nullptr ||
+      (region->runtime->do_draw & (RGN_DRAW | RGN_DRAW_PARTIAL | RGN_DRAWING | RGN_REFRESH_UI)))
+  {
+    pending = true;
+    return;
+  }
   if (area != nullptr) {
     qa_emit_custom_targets(out, first_widget, win, area, region);
-  }
-  if (region->runtime == nullptr) {
-    return;
   }
 
   for (const blender::ui::Block &block : region->runtime->uiblocks) {
@@ -320,8 +266,12 @@ void qa_dump_region(std::string &out,
      * "rebuilt during the current free-inactive pass", not "on screen": every
      * region that is not mid-redraw carries live blocks with it clear, and
      * filtering on it dropped ~95% of the UI (measured: 11 widgets instead of
-     * several hundred, the whole topbar and island missing). The stale-block
-     * problem it was meant to solve needs a real liveness stamp instead. */
+     * several hundred, the whole topbar and island missing). */
+    /* block_region_set retains the replaced block until free-inactive runs.
+     * The name map identifies the current block without relying on active. */
+    if (region->runtime->block_name_map.lookup_default(block.name, nullptr) != &block) {
+      continue;
+    }
     for (const std::unique_ptr<blender::ui::Button> &but_ptr : block.buttons_ptrs) {
       const blender::ui::Button *but = but_ptr.get();
       if (but->flag & blender::ui::UI_HIDDEN) {
@@ -377,7 +327,7 @@ void qa_dump_region(std::string &out,
       }
 
       out += "\"type\":\"";
-      out += but_type_name(but->type);
+      out += mixar_qa::but_type_name(but->type);
       out += "\",";
 
       const std::string &text = but->drawstr.empty() ? but->str : but->drawstr;
@@ -391,9 +341,24 @@ void qa_dump_region(std::string &out,
       out += "\"mixar_motion\":{\"hover\":" + std::to_string(motion.hover) +
              ",\"press\":" + std::to_string(motion.press) +
              ",\"selected\":" + std::to_string(motion.selected) + "},";
-      json_str(out, "text", text);
+      const bool secret = but->rnaprop && RNA_property_subtype(but->rnaprop) == PROP_PASSWORD;
+      out += secret ? "\"secret\":true," : "";
+      json_str(out, "text", secret ? std::string() : text);
       out += ',';
-      if (!but->tip.is_empty()) {
+      /* The hint an empty field shows, as set by the code that built it. */
+      if (but->placeholder != nullptr) {
+        json_str(out, "placeholder", but->placeholder);
+        out += ',';
+      }
+      if (secret) {
+        json_str(out, "tip", "");
+        out += ',';
+      }
+      else if (const char *owned_tip = blender::ui::mixar_button_tooltip_owned_text(*but)) {
+        json_str(out, "tip", owned_tip);
+        out += ',';
+      }
+      else if (!but->tip.is_empty()) {
         json_str(out, "tip", std::string(but->tip.data(), size_t(but->tip.size())));
         out += ',';
       }
@@ -446,6 +411,7 @@ std::string Mixar_ui_qa_inspect_json(const wmWindowManager *wm)
 
   const auto motion_stats = blender::ui::mixar_motion_stats();
   const auto cat_stats = ED_agent_bubble_motion_stats();
+  const auto chat_stats = ED_agent_chat_animation_stats();
   out += "{\"motion\":{\"pending_regions\":" + std::to_string(motion_stats.pending_regions) +
          ",\"ticks\":" + std::to_string(motion_stats.ticks) +
          ",\"redraws\":" + std::to_string(motion_stats.redraws) + "},\"mascot\":{\"ticks\":" +
@@ -454,44 +420,48 @@ std::string Mixar_ui_qa_inspect_json(const wmWindowManager *wm)
          ",\"quiet_frames\":" + std::to_string(cat_stats.quiet_frames) +
          ",\"scheduled\":" + (cat_stats.scheduled ? "true" : "false") +
          ",\"awaiting_draw\":" + (cat_stats.awaiting_draw ? "true" : "false") +
-         ",\"next_frame_seconds\":" + std::to_string(cat_stats.next_frame_seconds) + "},\"windows\":[";
-  bool first_win = true;
-  for (const wmWindow &win_ref : wm->windows) {
-    const wmWindow *win = &win_ref;
-    if (!first_win) {
-      out += ',';
-    }
-    first_win = false;
-    out += "{\"ptr\":" + std::to_string(uintptr_t(win)) +
-           ",\"size\":[" + std::to_string(int(win->sizex)) + ',' +
-           std::to_string(int(win->sizey)) + "]}";
-  }
-  out += "],\n\"widgets\":[";
+         ",\"next_frame_seconds\":" + std::to_string(cat_stats.next_frame_seconds) +
+         "},\"chat_animation\":{\"ticks\":" + std::to_string(chat_stats.ticks) +
+         ",\"scheduled\":" + (chat_stats.scheduled ? "true" : "false") + "},\n\"widgets\":[";
 
+  /* Per window: `skipped` (wm_draw_update does not draw it: not on screen, so
+   * no widgets and nothing to capture) and `pending` (one of its regions
+   * awaits a redraw, so its export is incomplete). */
+  std::string windows;
   bool first_widget = true;
+  bool pending = false;
   for (const wmWindow &win_ref : wm->windows) {
     const wmWindow *win = &win_ref;
     const bScreen *screen = WM_window_get_active_screen(win);
-    if (screen == nullptr) {
-      continue;
-    }
-    for (const ScrArea &area : screen->areabase) {
-      for (const ARegion &region : area.regionbase) {
-        qa_dump_region(out, first_widget, win, &area, &region, false);
+    /* A skipped window never clears its redraw tags until shown again (the
+     * island resting as a pill), so it must not hold the dump pending. */
+    const bool skipped = screen == nullptr || Mixar_window_draw_skipped(win);
+    bool win_pending = false;
+    if (!skipped) {
+      for (const ScrArea &area : screen->areabase) {
+        for (const ARegion &region : area.regionbase) {
+          qa_dump_region(out, win_pending, first_widget, win, &area, &region, false);
+        }
+      }
+      /* Global areas: topbar / statusbar. */
+      for (const ScrArea &area : win->global_areas.areabase) {
+        for (const ARegion &region : area.regionbase) {
+          qa_dump_region(out, win_pending, first_widget, win, &area, &region, false);
+        }
+      }
+      /* Screen-level temporary regions: popups, menus, dropdowns, tooltips. */
+      for (const ARegion &region : screen->regionbase) {
+        qa_dump_region(out, win_pending, first_widget, win, nullptr, &region, true);
       }
     }
-    /* Global areas: topbar / statusbar. */
-    for (const ScrArea &area : win->global_areas.areabase) {
-      for (const ARegion &region : area.regionbase) {
-        qa_dump_region(out, first_widget, win, &area, &region, false);
-      }
-    }
-    /* Screen-level temporary regions: popups, menus, dropdowns, tooltips. */
-    for (const ARegion &region : screen->regionbase) {
-      qa_dump_region(out, first_widget, win, nullptr, &region, true);
-    }
+    pending |= win_pending;
+    windows += std::string(windows.empty() ? "" : ",") + "{\"ptr\":" +
+               std::to_string(uintptr_t(win)) + ",\"size\":[" + std::to_string(int(win->sizex)) +
+               ',' + std::to_string(int(win->sizey)) + "],\"skipped\":" +
+               (skipped ? "true" : "false") + ",\"pending\":" + (win_pending ? "true" : "false") +
+               '}';
   }
-  out += "\n]}";
+  out += "\n],\"windows\":[" + windows + "],\"pending\":" + (pending ? "true" : "false") + '}';
   return out;
 }
 

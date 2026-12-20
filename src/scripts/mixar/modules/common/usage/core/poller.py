@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Background refresher for the account card's usage figures.
+"""Background refresher for the account card's credit balance.
 
 Follows the house handler pattern: a light repeating ``bpy.app.timers``
 tick decides *whether* to fetch, a daemon thread does the HTTP call and
@@ -12,7 +12,7 @@ reads :mod:`.state`.
 
 Refresh triggers, in order of how much they matter:
 
-* the TTL tick (the meter must not go stale while the app sits open),
+* the TTL tick (the balance must not go stale while the app sits open),
 * login (a fresh account must not inherit the previous user's figures),
 * queue drain (generations are what actually spend credits, so the
   number the user just watched change is refreshed as soon as it does).
@@ -95,9 +95,10 @@ def _mirror_to_rna(snapshot: state.UsageSnapshot) -> None:
         wm.mixar_usage_ready = snapshot.fetched_at > 0.0
         wm.mixar_usage_has_subscription = snapshot.has_subscription
         wm.mixar_usage_plan_name = snapshot.plan_name
-        wm.mixar_usage_remaining_pct = snapshot.remaining_pct
         wm.mixar_usage_credits_remaining = snapshot.credits_remaining
-        wm.mixar_usage_credits_total = snapshot.credits_total
+        wm.mixar_usage_monthly_remaining = snapshot.monthly_remaining
+        wm.mixar_usage_bonus_remaining = snapshot.bonus_remaining
+        wm.mixar_usage_has_allowance = snapshot.has_allowance
         wm.mixar_usage_can_top_up = snapshot.can_top_up
         wm.mixar_usage_stale = bool(snapshot.error)
     except AttributeError:
@@ -128,6 +129,18 @@ def _refresh_agent_models_on_tier_change(previous: state.UsageSnapshot,
         logger.debug("usage meter: agent models refresh failed: %s", exc)
 
 
+def _notify_low_credit(previous: state.UsageSnapshot,
+                      current: state.UsageSnapshot) -> None:
+    """A live drop to the low-credit threshold offers Refer a Friend in a
+    toast; the rule lives with the dialog it points at."""
+    try:
+        from mixar.modules.referrals.core import low_credit
+
+        low_credit.notify_if_crossed(previous, current)
+    except Exception as exc:  # noqa: BLE001 — never break the meter
+        logger.debug("usage meter: low-credit toast failed: %s", exc)
+
+
 def _apply_snapshot(snapshot: state.UsageSnapshot) -> None:
     """Main-thread write-back. Registered as a one-shot timer."""
     previous = state.get_snapshot()
@@ -135,6 +148,7 @@ def _apply_snapshot(snapshot: state.UsageSnapshot) -> None:
     _mirror_to_rna(snapshot)
     _tag_topbar_redraw()
     _refresh_agent_models_on_tier_change(previous, snapshot)
+    _notify_low_credit(previous, snapshot)
 
 
 def _schedule_apply(snapshot: state.UsageSnapshot) -> None:
@@ -204,9 +218,12 @@ def _start_fetch() -> None:
 
 
 def _is_logged_in() -> bool:
+    """A signed-in ACCOUNT: a guest has no wallet and the status route
+    answers it 403, so the meter stays empty until the sign-in."""
     try:
-        return bool(
-            getattr(bpy.context.window_manager, "mixie_chat_is_logged_in", False)
+        wm = bpy.context.window_manager
+        return bool(getattr(wm, "mixie_chat_is_logged_in", False)) and not bool(
+            getattr(wm, "mixie_chat_is_guest", False)
         )
     except Exception:  # noqa: BLE001 — no window manager yet
         return False

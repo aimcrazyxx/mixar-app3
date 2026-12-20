@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -21,6 +21,11 @@ struct bContext;
 struct wmOperatorType;
 struct wmEvent;
 bool agent_bubble_should_dismiss(bContext *C, const wmEvent *event, void *bubble, void *pill);
+#ifdef __linux__
+enum class AgentBubbleWindowEvent { PassThrough, Handled, Resizing };
+AgentBubbleWindowEvent agent_bubble_linux_handle_event(
+    bContext *C, const wmEvent *event, void *bubble, bool minimised);
+#endif
 struct wmWindowManager;
 
 /* -------------------------------------------------------------------- */
@@ -41,6 +46,7 @@ void agent_bubble_header_region_init(wmWindowManager *wm, ARegion *region);
 void agent_bubble_header_region_draw(const bContext *C, ARegion *region);
 
 void agent_bubble_composer_focus_request(bContext *C, void *ghost_window);
+void agent_bubble_composer_deactivate(bContext *C, void *ghost_window);
 void agent_bubble_composer_focus_tick(bContext *C, void *ghost_window, bool minimised);
 void agent_bubble_composer_focus_if_pending(bContext *C);
 bool agent_bubble_composer_has_focused_draft(const bContext *C, void *ghost_window);
@@ -59,6 +65,11 @@ bool agent_bubble_composer_has_focused_draft(const bContext *C, void *ghost_wind
  * WM_window_open_temp. Python idname: mixar.agent_bubble_show_window. */
 void MIXAR_OT_agent_bubble_show_window(wmOperatorType *ot);
 
+/* Brings Mixar in front of other applications after a browser sign-in
+ * succeeded (Mixar_AppActivate: Cocoa app activation / Win32 foreground;
+ * no-op elsewhere). Python idname: mixar.activate_app. */
+void MIXAR_OT_activate_app(wmOperatorType *ot);
+
 /* Resizes the Agent Bubble floating window via the platform-specific
  * Mixar_WindowForceSize helper (Cocoa / Win32). Python idname:
  * mixar.bubble_set_size(width, height). */
@@ -70,9 +81,8 @@ void MIXAR_OT_bubble_sync_attachment_size(wmOperatorType *ot);
 
 /* Hands off window-drag tracking to the native platform code path
  * via Mixar_WindowBeginDrag (AppKit on macOS, WM_NCLBUTTONDOWN on
- * Win32). Python idname: mixar.bubble_window_begin_drag. Called once
- * by the Python drag op; the OS handles per-frame tracking from
- * there until the user releases the mouse. */
+ * Win32, _NET_WM_MOVERESIZE + XQueryPointer on X11). Python idname:
+ * mixar.bubble_window_begin_drag. */
 void MIXAR_OT_bubble_window_begin_drag(wmOperatorType *ot);
 void MIXAR_OT_bubble_window_update_drag(wmOperatorType *ot);
 void MIXAR_OT_bubble_window_end_drag(wmOperatorType *ot);
@@ -111,6 +121,12 @@ void MIXAR_OT_bubble_pill_voice(wmOperatorType *ot);
 /* Make the host window key again (macOS/Windows; no-op elsewhere), so typing
  * over a frozen Sketch viewport continues after a pill control is clicked. */
 void agent_bubble_return_key_to_host();
+
+/* `window` is the minimised island's resting pill (macOS/Windows: the pill
+ * window; Linux: the island window itself while collapsed). The open
+ * island's small status pill is excluded. */
+struct wmWindow;
+bool agent_bubble_is_resting_pill_window(const wmWindow *window);
 
 /** \} */
 

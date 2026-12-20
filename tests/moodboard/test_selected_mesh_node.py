@@ -288,7 +288,7 @@ def test_viewport_object_menu_registers_the_mesh_action():
 
 def test_asset_node_draws_its_object_preview_and_suppresses_the_empty_hint():
     node_ui = NODE_UI.read_text(encoding="utf-8")
-    drawer = (NODE_UI.parent / "mixie_draw_moodboard_chrome.cc").read_text(encoding="utf-8")
+    drawer = (NODE_UI.parent / "mixie_moodboard_first_use.cc").read_text(encoding="utf-8")
 
     assert '"mixie_moodboard_asset_nodes"' in node_ui
     assert "add_asset_preview(C, v2d, region, block, &iter.ptr, object_previews)" in node_ui
@@ -304,6 +304,6 @@ def test_a_short_mesh_list_uses_a_sized_menu():
         ROOT / "src/scripts/mixar/modules/moodboard/ui/operators/mesh_reference_ops.py"
     ).read_text(encoding="utf-8")
     assert "_COMPACT_MESH_MENU_LIMIT = 8" in source
-    assert "popup_menu(draw, title=\"Select Mesh\")" in source
+    assert "popup_menu(draw, title=iface_(\"Select Mesh\"))" in source
     assert "return {'INTERFACE'}" in source
     assert "invoke_search_popup(self)" in source

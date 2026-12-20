@@ -14,11 +14,11 @@
 #include "DNA_sequence_types.h"
 #include "DNA_userdef_types.h"
 
-#include "BLI_math_base.h"
-#include "BLI_math_rotation.h"
-#include "BLI_string_utf8_symbols.h"
+#include "BLI_math_base_c.hh"
+#include "BLI_math_rotation_c.hh"
+#include "BLI_string_utf8_symbols.hh"
 #ifdef WIN32
-#  include "BLI_winstuff.h"
+#  include "BLI_winstuff.hh"
 #endif
 
 #include "BLT_date_string.hh"
@@ -58,6 +58,11 @@ const EnumPropertyItem rna_enum_preference_section_items[] = {
      "Browse, install and manage extensions from remote and local repositories"},
     RNA_ENUM_ITEM_SEPR,
     {USER_SECTION_ADDONS, "ADDONS", 0, "Add-ons", "Manage add-ons installed via Extensions"},
+    {USER_SECTION_ASSETS,
+     "ASSETS",
+     0,
+     "Asset Libraries",
+     "Manage remote, local, and extension asset libraries"},
     {USER_SECTION_THEME, "THEMES", 0, "Themes", "Edit and save themes installed via Extensions"},
 #if 0 /* def WITH_USERDEF_WORKSPACES */
     RNA_ENUM_ITEM_SEPR,
@@ -65,8 +70,6 @@ const EnumPropertyItem rna_enum_preference_section_items[] = {
     {USER_SECTION_WORKSPACE_ADDONS, "WORKSPACE_ADDONS", 0, "Add-on Overrides", ""},
     {USER_SECTION_WORKSPACE_KEYMAPS, "WORKSPACE_KEYMAPS", 0, "Keymap Overrides", ""},
 #endif
-    RNA_ENUM_ITEM_SEPR,
-    {USER_SECTION_ASSETS, "ASSETS", 0, "Asset Libraries", ""},
     RNA_ENUM_ITEM_SEPR,
     {USER_SECTION_INPUT, "INPUT", 0, "Input", ""},
     {USER_SECTION_NAVIGATION, "NAVIGATION", 0, "Navigation", ""},
@@ -213,6 +216,18 @@ static const EnumPropertyItem rna_enum_preference_gpu_backend_items[] = {
     {GPU_BACKEND_VULKAN, "VULKAN", 0, "Vulkan", "Use Vulkan backend"},
     {0, nullptr, 0, nullptr, nullptr},
 };
+static const EnumPropertyItem rna_enum_preference_video_decoding_device_items[] = {
+    {USER_VIDEO_DECODING_DEVICE_AUTOMATIC,
+     "AUTOMATIC",
+     0,
+     "Automatic",
+     "Use the first device that supports the video"},
+    {USER_VIDEO_DECODING_DEVICE_VIDEOTOOLBOX, "VIDEOTOOLBOX", 0, "VideoToolbox", ""},
+    {USER_VIDEO_DECODING_DEVICE_D3D11VA, "D3D11VA", 0, "Direct3D 11", ""},
+    {USER_VIDEO_DECODING_DEVICE_CUDA, "CUDA", 0, "CUDA", ""},
+    {USER_VIDEO_DECODING_DEVICE_VULKAN, "VULKAN", 0, "Vulkan", ""},
+    {0, nullptr, 0, nullptr, nullptr},
+};
 static const EnumPropertyItem rna_enum_preference_gpu_preferred_device_items[] = {
     {0, "AUTO", 0, "Auto", "Auto detect best GPU for running Blender"},
     RNA_ENUM_ITEM_SEPR,
@@ -239,11 +254,12 @@ static const EnumPropertyItem rna_enum_preferences_extension_repo_source_type_it
 
 #  include "AS_remote_library.hh"
 
-#  include "BLI_listbase.h"
-#  include "BLI_math_vector.h"
+#  include "BLI_listbase.hh"
+#  include "BLI_math_vector_c.hh"
 #  include "BLI_memory_cache.hh"
-#  include "BLI_string.h"
-#  include "BLI_string_utf8.h"
+#  include "BLI_rand_c.hh"
+#  include "BLI_string.hh"
+#  include "BLI_string_utf8.hh"
 #  include "BLI_string_utils.hh"
 
 #  include "DNA_object_types.h"
@@ -252,16 +268,20 @@ static const EnumPropertyItem rna_enum_preferences_extension_repo_source_type_it
 #  include "BKE_addon.h"
 #  include "BKE_appdir.hh"
 #  include "BKE_blender.hh"
+#  include "BKE_blender_project.hh"
 #  include "BKE_blender_version.h"
 #  include "BKE_callbacks.hh"
 #  include "BKE_global.hh"
 #  include "BKE_idprop.hh"
 #  include "BKE_image.hh"
+#  include "BKE_image_gpu.hh"
 #  include "BKE_main.hh"
 #  include "BKE_mesh_runtime.hh"
 #  include "BKE_object.hh"
+#  include "BKE_object_types.hh"
 #  include "BKE_paint.hh"
 #  include "BKE_preferences.h"
+#  include "BKE_scene.hh"
 #  include "BKE_screen.hh"
 #  include "BKE_sound.hh"
 
@@ -281,6 +301,7 @@ static const EnumPropertyItem rna_enum_preferences_extension_repo_source_type_it
 #  include "ED_asset_library.hh"
 #  include "ED_asset_list.hh"
 #  include "ED_screen.hh"
+#  include "ED_userpref.hh"
 
 #  include "UI_interface.hh"
 
@@ -330,7 +351,7 @@ static void rna_userdef_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *
 static void rna_userdef_update_compact_tabs(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   rna_userdef_update(bmain, scene, ptr);
-  auto *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  auto *wm = bmain->wm.first();
   if (!wm) {
     return;
   }
@@ -405,7 +426,7 @@ static void rna_userdef_screen_update(Main * /*bmain*/, Scene * /*scene*/, Point
 static void rna_userdef_screen_update_header_default(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   if (U.uiflag & USER_HEADER_FROM_PREF) {
-    for (bScreen *screen = static_cast<bScreen *>(bmain->screens.first); screen;
+    for (bScreen *screen = bmain->screens.first(); screen;
          screen = static_cast<bScreen *>(screen->id.next))
     {
       BKE_screen_header_alignment_reset(screen);
@@ -449,6 +470,13 @@ static void rna_userdef_asset_library_name_set(PointerRNA *ptr, const char *valu
   BKE_preferences_asset_library_name_set(&U, library, value);
 }
 
+static StructRNA *rna_UserAssetLibrary_refine(PointerRNA *ptr)
+{
+  const bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(ptr->data);
+  return (library->flag & ASSET_LIBRARY_PROJECT_DEFINED) ? RNA_ProjectAssetLibrary :
+                                                           RNA_PreferencesAssetLibrary;
+}
+
 static void rna_userdef_asset_library_path_set(PointerRNA *ptr, const char *value)
 {
   bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(ptr->data);
@@ -466,6 +494,17 @@ int rna_userdef_asset_library_path_editable(const PointerRNA *ptr, const char **
   return PROP_EDITABLE;
 }
 
+static void rna_userdef_asset_libraries_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  if (RNA_struct_is_a(ptr->type, RNA_ProjectAssetLibrary)) {
+    bke::BlenderProject *project = BKE_blender_project_get(bmain);
+    bke::with_blender_project_write_lock([&] { project->is_dirty = true; });
+    WM_main_add_notifier(NC_WINDOW, nullptr);
+    return;
+  }
+  rna_userdef_update(bmain, scene, ptr);
+}
+
 static void rna_userdef_asset_libraries_refresh(bContext *C, PointerRNA *ptr)
 {
   ed::asset::list::clear_all_library(C);
@@ -473,6 +512,13 @@ static void rna_userdef_asset_libraries_refresh(bContext *C, PointerRNA *ptr)
   /* Trigger refresh for the Asset Browser. */
   WM_event_add_notifier(C, NC_SPACE | ND_SPACE_ASSET_PARAMS, nullptr);
 
+  if (RNA_struct_is_a(ptr->type, RNA_ProjectAssetLibrary)) {
+    Main *bmain = CTX_data_main(C);
+    bke::BlenderProject *project = BKE_blender_project_get(bmain);
+    bke::with_blender_project_write_lock([&] { project->is_dirty = true; });
+    WM_main_add_notifier(NC_WINDOW, nullptr);
+    return;
+  }
   rna_userdef_update(CTX_data_main(C), CTX_data_scene(C), ptr);
 }
 
@@ -492,11 +538,76 @@ static void rna_userdef_asset_library_remote_url_update(bContext *C, PointerRNA 
   rna_userdef_asset_libraries_refresh(C, ptr);
 }
 
+static void rna_userdef_asset_library_uuid_get(PointerRNA *ptr, char *value)
+{
+  const bUserAssetLibrary *library = (bUserAssetLibrary *)ptr->data;
+  if (!library->invalid_uuid) {
+    BLI_uuid_format(value, library->uuid);
+  }
+  else {
+    value[0] = '\0';
+  }
+}
+
+static int rna_userdef_asset_library_uuid_length(PointerRNA *ptr)
+{
+  const bUserAssetLibrary *library = (bUserAssetLibrary *)ptr->data;
+  /* UUID_STRING_SIZE - 1 as we exclude the null terminator. */
+  return (!library->invalid_uuid) ? UUID_STRING_SIZE - 1 : 0;
+}
+
 static void rna_userdef_asset_libraries_use_online_essentials_update(bContext *C, PointerRNA *ptr)
 {
   const AssetLibraryReference essentials = asset_system::essentials_library_reference();
   ed::asset::list::clear(&essentials, C);
   rna_userdef_update(CTX_data_main(C), CTX_data_scene(C), ptr);
+}
+
+static void rna_userdef_asset_library_auth_token_get(PointerRNA *ptr, char *value)
+{
+  bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(ptr->data);
+  if (library->auth_token) {
+    strcpy(value, library->auth_token);
+  }
+  else {
+    value[0] = '\0';
+  }
+}
+
+static int rna_userdef_asset_library_auth_token_length(PointerRNA *ptr)
+{
+  bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(ptr->data);
+  return (library->auth_token) ? strlen(library->auth_token) : 0;
+}
+
+static void rna_userdef_asset_library_auth_token_set(PointerRNA *ptr, const char *value)
+{
+  bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(ptr->data);
+
+  if (library->auth_token) {
+    /* Replace the existing token with random characters to avoid leaving it in memory. */
+    RNG *rng = BLI_rng_new_srandom(uint(intptr_t(library->auth_token)));
+    BLI_rng_get_char_n(rng, library->auth_token, strlen(library->auth_token));
+    BLI_rng_free(rng);
+    /* Now we can more comfortably delete the token. */
+    MEM_delete(library->auth_token);
+    library->auth_token = nullptr;
+  }
+
+  if (value[0]) {
+    BKE_preferences_remote_asset_library_auth_token_set(library, value);
+  }
+}
+
+static void rna_userdef_asset_library_use_auth_token_update(bContext * /*C*/, PointerRNA *ptr)
+{
+  bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(ptr->data);
+  const bool use_auth_token = (library->flag & ASSET_LIBRARY_USE_AUTH_TOKEN) != 0;
+
+  if (!use_auth_token && library->auth_token) {
+    /* Make sure the token is wiped if we are not using it. */
+    rna_userdef_asset_library_auth_token_set(ptr, "");
+  }
 }
 
 /**
@@ -616,11 +727,14 @@ static void rna_userdef_script_autoexec_update(Main * /*bmain*/,
                                                PointerRNA *ptr)
 {
   UserDef *userdef = static_cast<UserDef *>(ptr->data);
-  if (userdef->flag & USER_SCRIPT_AUTOEXEC_DISABLE) {
-    G.f &= ~G_FLAG_SCRIPT_AUTOEXEC;
-  }
-  else {
-    G.f |= G_FLAG_SCRIPT_AUTOEXEC;
+  /* The command line takes precedence over the preference. */
+  if (!G.autoexec_override.has_value()) {
+    if (userdef->flag & USER_SCRIPT_AUTOEXEC_DISABLE) {
+      G.f &= ~G_FLAG_SCRIPT_AUTOEXEC;
+    }
+    else {
+      G.f |= G_FLAG_SCRIPT_AUTOEXEC;
+    }
   }
 
   USERDEF_TAG_DIRTY;
@@ -720,19 +834,61 @@ static void rna_userdef_script_directory_remove(ReportList *reports, PointerRNA 
 }
 
 static bUserAssetLibrary *rna_userdef_asset_library_new(const bContext *C,
+                                                        ReportList *reports,
                                                         const char *name,
-                                                        const char *directory)
+                                                        const char *directory,
+                                                        const char *remote_url,
+                                                        const char *extension_id)
 {
-  bUserAssetLibrary *new_library = BKE_preferences_asset_library_add(
-      &U, name ? name : "", directory ? directory : "");
-
-  ed::asset::list::clear_all_library(C);
-
-  /* Trigger refresh for the Asset Browser. */
-  WM_main_add_notifier(NC_SPACE | ND_SPACE_ASSET_PARAMS, nullptr);
+  const bool is_remote = remote_url && remote_url[0];
+  const bool is_extension = extension_id && extension_id[0];
+  if (is_extension && !is_remote) {
+    BKE_report(reports, RPT_ERROR, "Extension defined asset libraries require a remote URL");
+    return nullptr;
+  }
+  bUserAssetLibrary *new_library;
+  if (is_extension) {
+    /* NOTE: don't use #ED_userpref_asset_library_new which activates the library in the UI
+     * and requests a download, the extension system manages these libraries. */
+    new_library = BKE_preferences_remote_asset_library_add(
+        &U, name ? name : "", remote_url, nullptr);
+    STRNCPY(new_library->extension_id, extension_id);
+    WM_main_add_notifier(NC_WINDOW | ND_SPACE_ASSET_PARAMS, nullptr);
+    ed::asset::list::clear_all_library(C);
+  }
+  else {
+    new_library = ED_userpref_asset_library_new(
+        C,
+        name ? name : "",
+        is_remote ? remote_url : (directory ? directory : ""),
+        is_remote ? bUserAssetLibraryAddType::Remote : bUserAssetLibraryAddType::Local,
+        false,
+        {},
+        {});
+  }
 
   USERDEF_TAG_DIRTY;
   return new_library;
+}
+
+static PointerRNA rna_AssetLibraryCollection_active_get(PointerRNA *ptr)
+{
+  return RNA_pointer_create_with_parent(
+      *ptr, RNA_UserAssetLibrary, ED_userpref_asset_library_active_get());
+}
+
+static void rna_AssetLibraryCollection_active_set(PointerRNA * /*ptr*/,
+                                                  PointerRNA value,
+                                                  ReportList * /*reports*/)
+{
+  if (const bUserAssetLibrary *library = static_cast<bUserAssetLibrary *>(value.data)) {
+    ED_userpref_asset_library_active_set(*library);
+  }
+}
+
+static bool rna_userdef_asset_library_is_available(bUserAssetLibrary *library)
+{
+  return BKE_preferences_asset_library_is_available(&U, library);
 }
 
 static void rna_userdef_asset_library_remove(bContext *C, ReportList *reports, PointerRNA *ptr)
@@ -744,15 +900,7 @@ static void rna_userdef_asset_library_remove(bContext *C, ReportList *reports, P
     return;
   }
 
-  BKE_preferences_asset_library_remove(&U, library);
-  ed::asset::list::clear_all_library(C);
-
-  /* Update active library index to be in range. */
-  const int count_remaining = U.asset_libraries.count();
-  CLAMP(U.active_asset_library, 0, count_remaining - 1);
-
-  /* Trigger refresh for the Asset Browser. */
-  WM_main_add_notifier(NC_SPACE | ND_SPACE_ASSET_PARAMS, nullptr);
+  ED_userpref_asset_library_remove(C, library);
 
   ptr->invalidate();
   USERDEF_TAG_DIRTY;
@@ -828,7 +976,7 @@ static void rna_userdef_window_csd_params_update(Main *bmain, Scene *scene, Poin
 
 static void rna_userdef_gl_texture_limit_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
-  BKE_image_free_all_gputextures(bmain);
+  BKE_image_free_all_gpu_texture_caches(bmain);
   rna_userdef_update(bmain, scene, ptr);
 }
 
@@ -1001,9 +1149,7 @@ static void rna_UserDef_subdivision_update(Main *bmain, Scene *scene, PointerRNA
 {
   Object *ob;
 
-  for (ob = static_cast<Object *>(bmain->objects.first); ob;
-       ob = static_cast<Object *>(ob->id.next))
-  {
+  for (ob = bmain->objects.first(); ob; ob = static_cast<Object *>(ob->id.next)) {
     if (BKE_object_get_last_subsurf_modifier(ob) != nullptr) {
       DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
     }
@@ -1030,9 +1176,7 @@ static void rna_UserDef_weight_color_update(Main *bmain, Scene *scene, PointerRN
 {
   Object *ob;
 
-  for (ob = static_cast<Object *>(bmain->objects.first); ob;
-       ob = static_cast<Object *>(ob->id.next))
-  {
+  for (ob = bmain->objects.first(); ob; ob = static_cast<Object *>(ob->id.next)) {
     if (ob->mode & OB_MODE_WEIGHT_PAINT) {
       DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY);
     }
@@ -1066,7 +1210,7 @@ static bool rna_userdef_is_microsoft_store_install_get(PointerRNA * /*ptr*/)
 
 static void rna_userdef_autosave_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
-  wmWindowManager *wm = static_cast<wmWindowManager *>(bmain->wm.first);
+  wmWindowManager *wm = bmain->wm.first();
 
   if (wm) {
     WM_file_autosave_init(wm);
@@ -1236,7 +1380,7 @@ static void rna_Addon_module_set(PointerRNA *ptr, const char *value)
    * In practice this is something only add-on developers should run into,
    * so it's more of a paper cut for developers. */
   const size_t submodule_len_limit = sizeof(bAddon::module) / 2;
-  if (UNLIKELY(module_len >= submodule_len_limit)) {
+  if (module_len >= submodule_len_limit) [[unlikely]] {
     char *submodule_end = addon->module + module_len;
     char *submodule_beg = addon->module;
     for (size_t i = module_len - 1; i > 0; i--) {
@@ -1274,7 +1418,7 @@ static PointerRNA rna_Addon_preferences_get(PointerRNA *ptr)
     return RNA_pointer_create_with_parent(*ptr, apt->rna_ext.srna, addon->prop);
   }
   else {
-    return PointerRNA_NULL;
+    return {};
   }
 }
 
@@ -1557,6 +1701,43 @@ static const EnumPropertyItem *rna_preference_gpu_backend_itemf(bContext * /*C*/
   return result;
 }
 
+static const EnumPropertyItem *rna_preference_video_decoding_device_itemf(bContext * /*C*/,
+                                                                          PointerRNA * /*ptr*/,
+                                                                          PropertyRNA * /*prop*/,
+                                                                          bool *r_free)
+{
+  int totitem = 0;
+  EnumPropertyItem *result = nullptr;
+  for (int i = 0; rna_enum_preference_video_decoding_device_items[i].identifier != nullptr; i++) {
+    const EnumPropertyItem *item = &rna_enum_preference_video_decoding_device_items[i];
+#  ifdef __APPLE__
+    if (ELEM(item->value,
+             USER_VIDEO_DECODING_DEVICE_D3D11VA,
+             USER_VIDEO_DECODING_DEVICE_CUDA,
+             USER_VIDEO_DECODING_DEVICE_VULKAN))
+    {
+      continue;
+    }
+#  elif defined(_WIN32)
+    if (item->value == USER_VIDEO_DECODING_DEVICE_VIDEOTOOLBOX) {
+      continue;
+    }
+#  else
+    if (ELEM(item->value,
+             USER_VIDEO_DECODING_DEVICE_VIDEOTOOLBOX,
+             USER_VIDEO_DECODING_DEVICE_D3D11VA))
+    {
+      continue;
+    }
+#  endif
+    RNA_enum_item_add(&result, &totitem, item);
+  }
+
+  RNA_enum_item_end(&result, &totitem);
+  *r_free = true;
+  return result;
+}
+
 static const EnumPropertyItem *rna_preference_gpu_preferred_device_itemf(bContext * /*C*/,
                                                                          PointerRNA * /*ptr*/,
                                                                          PropertyRNA * /*prop*/,
@@ -1662,8 +1843,11 @@ static const EnumPropertyItem *rna_preference_asset_libray_import_method_itemf(
   return items;
 }
 
-int rna_preference_asset_libray_import_method_default(PointerRNA * /*ptr*/, PropertyRNA * /*prop*/)
+int rna_preference_asset_libray_import_method_default(PointerRNA *ptr, PropertyRNA * /*prop*/)
 {
+  if (RNA_struct_is_a(ptr->type, RNA_ProjectAssetLibrary)) {
+    return ASSET_IMPORT_LINK;
+  }
   return U.experimental.no_data_block_packing ? ASSET_IMPORT_APPEND_REUSE : ASSET_IMPORT_PACK;
 }
 
@@ -1686,6 +1870,34 @@ static void rna_ThemeAgentBubble_bg_alpha_set(PointerRNA *ptr, float value)
 {
   ThemeSpace *ts = (ThemeSpace *)ptr->data;
   ts->back[3] = (unsigned char)(value * 255.0f + 0.5f);
+}
+
+static void rna_experimental_use_3d_texture_paint_update(bContext *C, PointerRNA *ptr)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  rna_userdef_update(bmain, scene, ptr);
+
+  Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
+  Object *object = CTX_data_active_object(C);
+  if (!object || (object->mode & OB_MODE_TEXTURE_PAINT) == 0) {
+    return;
+  }
+
+  PropertyRNA *prop = RNA_struct_find_property(ptr, "use_3d_texture_paint");
+  const bool new_value = RNA_property_boolean_get(ptr, prop);
+
+  if (new_value) {
+    if (object->runtime->sculpt_session == nullptr) {
+      BKE_object_sculpt_data_create(object);
+      DEG_id_tag_update(&object->id, ID_RECALC_GEOMETRY);
+      BKE_scene_graph_evaluated_ensure(depsgraph, bmain);
+      BKE_sculptsession_update_for_edit(depsgraph, object, true);
+    }
+  }
+  else {
+    BKE_sculptsession_free(object);
+  }
 }
 
 }  // namespace blender
@@ -2018,6 +2230,15 @@ static void rna_def_mixar_theme_colors(StructRNA *srna, const MixarRnaColor *col
   for (int i = 0; i < count; i++) {
     PropertyRNA *prop = RNA_def_property(srna, colors[i].id, PROP_FLOAT, PROP_COLOR_GAMMA);
     RNA_def_property_float_sdna(prop, nullptr, colors[i].id);
+    /* Keep legacy XML readable, but omit retired controls from new presets. */
+    if (STREQ(colors[i].id, "mixar_cinema_pill_fill") ||
+        STREQ(colors[i].id, "mixar_profile_fill") ||
+        STREQ(colors[i].id, "mixar_cinema_gate_fill") ||
+        STREQ(colors[i].id, "mixar_pane_pill_dim") ||
+        STREQ(colors[i].id, "mixar_pane_pill_on"))
+    {
+      RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+    }
     RNA_def_property_array(prop, 4);
     RNA_def_property_float_array_default(prop, colors[i].value);
     RNA_def_property_ui_text(prop, colors[i].name, colors[i].desc);
@@ -2026,85 +2247,98 @@ static void rna_def_mixar_theme_colors(StructRNA *srna, const MixarRnaColor *col
 }
 
 static const MixarRnaColor mixar_theme_ui_colors[] = {
-    {"mixar_canvas", "Canvas", "Shared canvas and page background", {18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_panel", "Panel", "Raised panel and wash top", {45.0f / 255.0f, 45.0f / 255.0f, 45.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_input", "Input", "Prompt and text-field bed", {18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_control", "Control", "Parameter chip and control track", {49.0f / 255.0f, 49.0f / 255.0f, 49.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_selected", "Selected", "Selected chip, thumb and hover wash", {72.0f / 255.0f, 72.0f / 255.0f, 72.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_text", "Text", "Primary label", {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_text_strong", "Text Strong", "Titles and active labels", {255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_text_secondary", "Text Secondary", "Inactive and caption text", {117.0f / 255.0f, 117.0f / 255.0f, 117.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_border", "Border", "Neutral control outline", {65.0f / 255.0f, 65.0f / 255.0f, 65.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_focus", "Focus", "Shared accent, focus ring and hover", {0.0f / 255.0f, 192.0f / 255.0f, 199.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_primary", "Primary", "Generate and export action", {26.0f / 255.0f, 64.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_danger", "Danger", "Destructive and error accent", {224.0f / 255.0f, 72.0f / 255.0f, 72.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_warning", "Warning", "Warning accent", {224.0f / 255.0f, 160.0f / 255.0f, 48.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_action", "Action", "Secondary action chip", {29.0f / 255.0f, 29.0f / 255.0f, 29.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_glyph", "Glyph", "Header glyph", {228.0f / 255.0f, 228.0f / 255.0f, 228.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_chip", "Chip", "Chip track", {29.0f / 255.0f, 29.0f / 255.0f, 29.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_chip_active", "Chip Active", "Selected segment thumb", {50.0f / 255.0f, 50.0f / 255.0f, 50.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_gray_800", "Gray 800", "Input and dropdown fill", {31.0f / 255.0f, 31.0f / 255.0f, 31.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_gray_700", "Gray 700", "Toggle off track", {42.0f / 255.0f, 42.0f / 255.0f, 42.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_border_strong", "Border Strong", "Widget and card outline", {46.0f / 255.0f, 46.0f / 255.0f, 46.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_bg", "Background", "Raised card bed", {20.0f / 255.0f, 20.0f / 255.0f, 20.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_fg_1", "Foreground 1", "Primary widget text", {230.0f / 255.0f, 230.0f / 255.0f, 230.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_fg_2", "Foreground 2", "Secondary widget text", {200.0f / 255.0f, 200.0f / 255.0f, 200.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_fg_3", "Foreground 3", "Section label", {140.0f / 255.0f, 140.0f / 255.0f, 140.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_fg_4", "Foreground 4", "Muted glyph", {90.0f / 255.0f, 90.0f / 255.0f, 90.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_pane_wash", "Pane Wash", "Pane wash bottom", {19.0f / 255.0f, 20.0f / 255.0f, 19.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_pane_pill_dim", "Pane Pill Dim", "Recessed value pill", {60.0f / 255.0f, 60.0f / 255.0f, 60.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_pane_pill_on", "Pane Pill On", "On-state pill", {71.0f / 255.0f, 71.0f / 255.0f, 71.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_brand", "Brand", "Toast primary action", {52.0f / 255.0f, 199.0f / 255.0f, 110.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_brand_text", "Brand Text", "Text on the brand action", {13.0f / 255.0f, 19.0f / 255.0f, 15.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_queue", "Queue", "Queue pill and speed-off", {66.0f / 255.0f, 66.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_queue_count", "Queue Count", "Queue count chip", {108.0f / 255.0f, 108.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_slider_track", "Slider Track", "Zen/Engine slider track", {29.0f / 255.0f, 29.0f / 255.0f, 29.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_slider_thumb", "Slider Thumb", "Zen/Engine slider thumb", {57.0f / 255.0f, 57.0f / 255.0f, 57.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_slider_thumb_hover", "Slider Thumb Hover", "Zen/Engine thumb hover", {70.0f / 255.0f, 70.0f / 255.0f, 70.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_slider_label", "Slider Label", "Zen/Engine slider label", {255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_fill", "Cinema Pill Fill", "Cinema mode pill at rest", {14.0f / 255.0f, 14.0f / 255.0f, 14.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_border", "Cinema Pill Border", "Cinema mode pill hairline", {63.0f / 255.0f, 63.0f / 255.0f, 63.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_on_a", "Cinema Pill On A", "Cinema mode pill gradient start", {32.0f / 255.0f, 88.0f / 255.0f, 54.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_on_b", "Cinema Pill On B", "Cinema mode pill gradient end", {58.0f / 255.0f, 132.0f / 255.0f, 87.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_border_on", "Cinema Pill Border On", "Cinema mode pill active hairline", {87.0f / 255.0f, 176.0f / 255.0f, 124.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_label", "Cinema Pill Label", "Cinema mode pill label at rest", {80.0f / 255.0f, 80.0f / 255.0f, 80.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_pill_label_on", "Cinema Pill Label On", "Cinema mode pill label when active", {255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_viewport_fill", "Viewport Pill Fill", "Shading pill fill", {5.0f / 255.0f, 5.0f / 255.0f, 5.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_viewport_border", "Viewport Pill Border", "Shading pill hairline", {103.0f / 255.0f, 103.0f / 255.0f, 103.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_viewport_label", "Viewport Pill Label", "Shading pill label at rest", {115.0f / 255.0f, 115.0f / 255.0f, 115.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_viewport_label_on", "Viewport Pill Label On", "Shading pill label when active", {222.0f / 255.0f, 222.0f / 255.0f, 222.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_profile_fill", "Profile Fill", "Account chip fill", {27.0f / 255.0f, 27.0f / 255.0f, 27.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_profile_label", "Profile Label", "Account chip label", {236.0f / 255.0f, 236.0f / 255.0f, 236.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_profile_avatar", "Profile Avatar", "Account avatar disc", {60.0f / 255.0f, 60.0f / 255.0f, 60.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_profile_glyph", "Profile Glyph", "Account avatar glyph", {210.0f / 255.0f, 210.0f / 255.0f, 210.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_top", "Cinema Row Top", "Cinema row gradient top", {88.0f / 255.0f, 88.0f / 255.0f, 88.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_bottom", "Cinema Row Bottom", "Cinema row gradient bottom", {36.0f / 255.0f, 36.0f / 255.0f, 36.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_hover", "Cinema Row Hover", "Cinema slider hover track", {46.0f / 255.0f, 46.0f / 255.0f, 46.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_track", "Cinema Row Track", "Cinema slider resting track", {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_text_on", "Cinema Row Text On", "Cinema value text", {255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_text_off", "Cinema Row Text Off", "Cinema row text at rest", {180.0f / 255.0f, 180.0f / 255.0f, 180.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_text_disabled", "Cinema Row Text Disabled", "Disabled cinema row text", {99.0f / 255.0f, 99.0f / 255.0f, 99.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_row_caption", "Cinema Row Caption", "Cinema caption text", {102.0f / 255.0f, 102.0f / 255.0f, 102.0f / 255.0f, 217.0f / 255.0f}},
-    {"mixar_cinema_row_slider_on", "Cinema Row Slider On", "Cinema slider fill", {42.0f / 255.0f, 121.0f / 255.0f, 73.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_card_top", "Cinema Card Top", "Cinema card gradient top", {34.0f / 255.0f, 35.0f / 255.0f, 35.0f / 255.0f, 245.0f / 255.0f}},
-    {"mixar_cinema_card_bottom", "Cinema Card Bottom", "Cinema card gradient bottom", {11.0f / 255.0f, 11.0f / 255.0f, 11.0f / 255.0f, 245.0f / 255.0f}},
-    {"mixar_cinema_label", "Cinema Label", "Cinema field label", {128.0f / 255.0f, 128.0f / 255.0f, 128.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_dimmer", "Cinema Dimmer", "Cinema dimmer", {55.0f / 255.0f, 55.0f / 255.0f, 55.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_keycap", "Cinema Keycap", "Cinema keycap", {100.0f / 255.0f, 100.0f / 255.0f, 100.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_phone", "Cinema Phone", "Cinema phone chip", {56.0f / 255.0f, 56.0f / 255.0f, 56.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_chip", "Cinema Chip", "Cinema chip", {80.0f / 255.0f, 80.0f / 255.0f, 80.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_brand_top", "Cinema Brand Top", "Cinema brand gradient top", {11.0f / 255.0f, 49.0f / 255.0f, 26.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_brand_bottom", "Cinema Brand Bottom", "Cinema brand gradient bottom", {15.0f / 255.0f, 15.0f / 255.0f, 15.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_cinema_gate_fill", "Cinema Gate Fill", "Cinema gate wash", {217.0f / 255.0f, 217.0f / 255.0f, 217.0f / 255.0f, 18.0f / 255.0f}},
-    {"mixar_widget_border", "Widget Border", "Card outline", {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_ink", "Ink", "Text on a bright action", {10.0f / 255.0f, 10.0f / 255.0f, 10.0f / 255.0f, 255.0f / 255.0f}},
-    {"mixar_sunken", "Sunken", "Quota and sunken track", {15.0f / 255.0f, 15.0f / 255.0f, 15.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_sketch_ink", N_("Sketch Ink"), N_("Default ink for Scribble and new Moodboard strokes"), {105.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 1.0f}},
+    {"mixar_glass_wash", N_("Island Glass Wash"), N_("Island Glass Wash color"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 51.0f / 255.0f}},
+    {"mixar_toolbar_selected", N_("Toolbar Selected"), N_("Toolbar Selected color"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_toolbar_muted", N_("Toolbar Disabled Text"), N_("Toolbar Disabled Text color"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_toolbar_text", N_("Toolbar Text"), N_("Toolbar Text color"), {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_toolbar_primary_border", N_("Toolbar Action Border"), N_("Toolbar Action Border color"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_toolbar_primary", N_("Toolbar Action"), N_("Toolbar Action color"), {38.0f / 255.0f, 69.0f / 255.0f, 21.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_toolbar_border", N_("Toolbar Border"), N_("Toolbar Border color"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_toolbar_background", N_("Toolbar Background"), N_("Toolbar Background color"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_gradient_end", N_("Generate Gradient End"), N_("Generate action gradient stop"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_gradient_mid_b", N_("Generate Gradient Middle 2"), N_("Generate action gradient stop"), {44.0f / 255.0f, 83.0f / 255.0f, 40.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_gradient_mid_a", N_("Generate Gradient Middle 1"), N_("Generate action gradient stop"), {41.0f / 255.0f, 76.0f / 255.0f, 32.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_gradient_start", N_("Generate Gradient Start"), N_("Generate action gradient stop"), {38.0f / 255.0f, 69.0f / 255.0f, 21.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_canvas", N_("Canvas"), N_("Shared canvas and page background"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_panel", N_("Panel"), N_("Raised panel and wash top"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_input", N_("Input"), N_("Prompt and text-field bed"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_control", N_("Control"), N_("Parameter chip and control track"), {51.0f / 255.0f, 54.0f / 255.0f, 53.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_selected", N_("Selected"), N_("Selected chip, thumb and hover wash"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_text", N_("Text"), N_("Primary label"), {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_text_strong", N_("Text Strong"), N_("Titles and active labels"), {244.0f / 255.0f, 245.0f / 255.0f, 243.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_text_secondary", N_("Text Secondary"), N_("Inactive and caption text"), {168.0f / 255.0f, 173.0f / 255.0f, 168.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_border", N_("Border"), N_("Neutral control outline"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_focus", N_("Focus"), N_("Shared accent, focus ring and hover"), {127.0f / 255.0f, 155.0f / 255.0f, 120.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_primary", N_("Primary"), N_("Generate and export action"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_danger", N_("Danger"), N_("Destructive and error accent"), {224.0f / 255.0f, 72.0f / 255.0f, 72.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_warning", N_("Warning"), N_("Warning accent"), {224.0f / 255.0f, 160.0f / 255.0f, 48.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_action", N_("Action"), N_("Secondary action chip"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_glyph", N_("Glyph"), N_("Header glyph"), {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_chip", N_("Chip"), N_("Chip track"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_chip_active", N_("Chip Active"), N_("Selected segment thumb"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_gray_800", N_("Gray 800"), N_("Input and dropdown fill"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_gray_700", N_("Gray 700"), N_("Toggle off track"), {51.0f / 255.0f, 54.0f / 255.0f, 53.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_border_strong", N_("Border Strong"), N_("Widget and card outline"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_bg", N_("Background"), N_("Raised card bed"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_fg_1", N_("Foreground 1"), N_("Primary widget text"), {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_fg_2", N_("Foreground 2"), N_("Secondary widget text"), {199.0f / 255.0f, 204.0f / 255.0f, 199.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_fg_3", N_("Foreground 3"), N_("Section label"), {168.0f / 255.0f, 173.0f / 255.0f, 168.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_fg_4", N_("Foreground 4"), N_("Muted glyph"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_pane_wash", N_("Pane Wash"), N_("Pane wash bottom"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_pane_pill_dim", N_("Pane Pill Dim"), N_("Recessed value pill"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_pane_pill_on", N_("Pane Pill On"), N_("On-state pill"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_brand", N_("Brand"), N_("Toast primary action"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_brand_text", N_("Brand Text"), N_("Text on the brand action"), {244.0f / 255.0f, 245.0f / 255.0f, 243.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_queue", N_("Queue"), N_("Queue pill and speed-off"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_queue_count", N_("Queue Count"), N_("Queue count chip"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_slider_track", N_("Slider Track"), N_("Zen/Engine slider track"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_slider_thumb", N_("Slider Thumb"), N_("Zen/Engine slider thumb"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_slider_thumb_hover", N_("Slider Thumb Hover"), N_("Zen/Engine thumb hover"), {60.0f / 255.0f, 107.0f / 255.0f, 60.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_slider_label", N_("Slider Label"), N_("Zen/Engine slider label"), {244.0f / 255.0f, 245.0f / 255.0f, 243.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_fill", N_("Cinema Pill Fill"), N_("Cinema mode pill at rest"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_border", N_("Cinema Pill Border"), N_("Cinema mode pill hairline"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_on_a", N_("Cinema Pill On A"), N_("Cinema mode pill gradient start"), {32.0f / 255.0f, 88.0f / 255.0f, 54.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_on_b", N_("Cinema Pill On B"), N_("Cinema mode pill gradient end"), {58.0f / 255.0f, 132.0f / 255.0f, 87.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_border_on", N_("Cinema Pill Border On"), N_("Cinema mode pill active hairline"), {127.0f / 255.0f, 155.0f / 255.0f, 120.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_label", N_("Cinema Pill Label"), N_("Cinema mode pill label at rest"), {80.0f / 255.0f, 80.0f / 255.0f, 80.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_pill_label_on", N_("Cinema Pill Label On"), N_("Cinema mode pill label when active"), {255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_viewport_fill", N_("Viewport Pill Fill"), N_("Shading pill fill"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_viewport_border", N_("Viewport Pill Border"), N_("Shading pill hairline"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_viewport_label", N_("Viewport Pill Label"), N_("Shading pill label at rest"), {168.0f / 255.0f, 173.0f / 255.0f, 168.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_viewport_label_on", N_("Viewport Pill Label On"), N_("Shading pill label when active"), {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_profile_fill", N_("Profile Fill"), N_("Account chip fill"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_profile_label", N_("Profile Label"), N_("Account chip label"), {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_profile_avatar", N_("Profile Avatar"), N_("Account avatar disc"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_profile_glyph", N_("Profile Glyph"), N_("Account avatar glyph"), {199.0f / 255.0f, 204.0f / 255.0f, 199.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_top", N_("Cinema Row Top"), N_("Cinema row gradient top"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_bottom", N_("Cinema Row Bottom"), N_("Cinema row gradient bottom"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_hover", N_("Cinema Row Hover"), N_("Cinema slider hover track"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_track", N_("Cinema Row Track"), N_("Cinema slider resting track"), {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_text_on", N_("Cinema Row Text On"), N_("Cinema value text"), {244.0f / 255.0f, 245.0f / 255.0f, 243.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_text_off", N_("Cinema Row Text Off"), N_("Cinema row text at rest"), {199.0f / 255.0f, 204.0f / 255.0f, 199.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_text_disabled", N_("Cinema Row Text Disabled"), N_("Disabled cinema row text"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_row_caption", N_("Cinema Row Caption"), N_("Cinema caption text"), {168.0f / 255.0f, 173.0f / 255.0f, 168.0f / 255.0f, 217.0f / 255.0f}},
+    {"mixar_cinema_row_slider_on", N_("Cinema Row Slider On"), N_("Cinema slider fill"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_card_top", N_("Cinema Card Top"), N_("Cinema card gradient top"), {48.0f / 255.0f, 51.0f / 255.0f, 48.0f / 255.0f, 245.0f / 255.0f}},
+    {"mixar_cinema_card_bottom", N_("Cinema Card Bottom"), N_("Cinema card gradient bottom"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 245.0f / 255.0f}},
+    {"mixar_cinema_label", N_("Cinema Label"), N_("Cinema field label"), {168.0f / 255.0f, 173.0f / 255.0f, 168.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_dimmer", N_("Cinema Dimmer"), N_("Cinema dimmer"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_keycap", N_("Cinema Keycap"), N_("Cinema keycap"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_phone", N_("Cinema Phone"), N_("Cinema phone chip"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_chip", N_("Cinema Chip"), N_("Cinema chip"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_brand_top", N_("Cinema Brand Top"), N_("Cinema brand gradient top"), {15.0f / 255.0f, 15.0f / 255.0f, 15.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_brand_bottom", N_("Cinema Brand Bottom"), N_("Cinema brand gradient bottom"), {11.0f / 255.0f, 49.0f / 255.0f, 26.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_cinema_gate_fill", N_("Cinema Gate Fill"), N_("Cinema gate wash"), {217.0f / 255.0f, 217.0f / 255.0f, 217.0f / 255.0f, 18.0f / 255.0f}},
+    {"mixar_widget_border", N_("Widget Border"), N_("Card outline"), {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_ink", N_("Ink"), N_("Text on a bright action"), {244.0f / 255.0f, 245.0f / 255.0f, 243.0f / 255.0f, 255.0f / 255.0f}},
+    {"mixar_sunken", N_("Sunken"), N_("Quota and sunken track"), {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f}},
 };
 
 static const MixarRnaColor mixar_theme_agent_colors[] = {
-    {"agent_border", "Island Border", "Agent island border", {0.0f / 255.0f, 255.0f / 255.0f, 140.0f / 255.0f, 255.0f / 255.0f}},
-    {"agent_tab_active", "Island Tab Active", "Agent island active tab", {24.0f / 255.0f, 62.0f / 255.0f, 37.0f / 255.0f, 255.0f / 255.0f}},
-    {"agent_accent", "Island Accent", "Agent island accent", {43.0f / 255.0f, 124.0f / 255.0f, 75.0f / 255.0f, 255.0f / 255.0f}},
+    {"agent_border", N_("Island Border"), N_("Agent island border"), {109.0f / 255.0f, 111.0f / 255.0f, 108.0f / 255.0f, 255.0f / 255.0f}},
+    {"agent_tab_active", N_("Island Tab Active"), N_("Agent island active tab"), {38.0f / 255.0f, 69.0f / 255.0f, 21.0f / 255.0f, 255.0f / 255.0f}},
+    {"agent_accent", N_("Island Accent"), N_("Agent island accent"), {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f}},
 };
 
 static void rna_def_userdef_theme_ui(BlenderRNA *brna)
@@ -2617,7 +2851,7 @@ static void rna_def_userdef_theme_common_anim(BlenderRNA *brna)
 
   prop = RNA_def_property(srna, "playhead", PROP_FLOAT, PROP_COLOR_GAMMA);
   RNA_def_property_float_sdna(prop, nullptr, "playhead");
-  RNA_def_property_array(prop, 3);
+  RNA_def_property_array(prop, 4);
   RNA_def_property_ui_text(prop, "Playhead", "");
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
@@ -2856,10 +3090,11 @@ static void rna_def_userdef_theme_space_common(StructRNA *srna)
 {
   PropertyRNA *prop;
 
-  prop = RNA_def_property(srna, "title", PROP_FLOAT, PROP_COLOR_GAMMA);
-  RNA_def_property_array(prop, 3);
-  RNA_def_property_ui_text(prop, "Title", "");
-  RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
+  /* header */
+  prop = RNA_def_property(srna, "header", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_array(prop, 4);
+  RNA_def_property_ui_text(prop, "Header", "");
+  RNA_def_property_update(prop, 0, "rna_userdef_gpu_update");
 
   prop = RNA_def_property(srna, "text", PROP_FLOAT, PROP_COLOR_GAMMA);
   RNA_def_property_array(prop, 3);
@@ -2869,22 +3104,6 @@ static void rna_def_userdef_theme_space_common(StructRNA *srna)
   prop = RNA_def_property(srna, "text_hi", PROP_FLOAT, PROP_COLOR_GAMMA);
   RNA_def_property_array(prop, 3);
   RNA_def_property_ui_text(prop, "Text Highlight", "");
-  RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
-
-  /* header */
-  prop = RNA_def_property(srna, "header", PROP_FLOAT, PROP_COLOR_GAMMA);
-  RNA_def_property_array(prop, 4);
-  RNA_def_property_ui_text(prop, "Header", "");
-  RNA_def_property_update(prop, 0, "rna_userdef_gpu_update");
-
-  prop = RNA_def_property(srna, "header_text", PROP_FLOAT, PROP_COLOR_GAMMA);
-  RNA_def_property_array(prop, 3);
-  RNA_def_property_ui_text(prop, "Header Text", "");
-  RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
-
-  prop = RNA_def_property(srna, "header_text_hi", PROP_FLOAT, PROP_COLOR_GAMMA);
-  RNA_def_property_array(prop, 3);
-  RNA_def_property_ui_text(prop, "Header Text Highlight", "");
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 }
 
@@ -3077,7 +3296,7 @@ static void rna_def_userdef_theme_space_view3d(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Major Grid Lines", "");
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
-  prop = RNA_def_property(srna, "grid_axis_brightness", PROP_FLOAT, PROP_NONE);
+  prop = RNA_def_property(srna, "grid_axis_brightness", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "grid_axis_brightness");
   RNA_def_property_float_default(prop, 0.46);
   RNA_def_property_ui_text(prop, "Grid Axis Brightness", "Brightness of the grid axis lines");
@@ -3385,12 +3604,6 @@ static void rna_def_userdef_theme_space_file(BlenderRNA *brna)
   RNA_def_struct_ui_text(srna, "Theme File Browser", "Theme settings for the File Browser");
 
   rna_def_userdef_theme_spaces_main(srna);
-
-  prop = RNA_def_property(srna, "selected_file", PROP_FLOAT, PROP_COLOR_GAMMA);
-  RNA_def_property_float_sdna(prop, nullptr, "hilite");
-  RNA_def_property_array(prop, 3);
-  RNA_def_property_ui_text(prop, "Selected File", "");
-  RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "row_alternate", PROP_FLOAT, PROP_COLOR_GAMMA);
   RNA_def_property_array(prop, 4);
@@ -4549,6 +4762,7 @@ static void rna_def_userdef_theme_space_mixie_chat(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "chat_agent_bubble", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "chat_agent_bubble");
   RNA_def_property_array(prop, 4);
   RNA_def_property_ui_text(prop, "Agent Bubble", "Background color for agent message bubbles");
@@ -4579,12 +4793,14 @@ static void rna_def_userdef_theme_space_mixie_chat(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "chat_mode_button", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "chat_mode_button");
   RNA_def_property_array(prop, 4);
   RNA_def_property_ui_text(prop, "Mode Button", "Background color for mode selection buttons");
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "chat_mode_button_active", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "chat_mode_button_active");
   RNA_def_property_array(prop, 4);
   RNA_def_property_ui_text(
@@ -4623,6 +4839,7 @@ static void rna_def_userdef_theme_space_mixie_chat(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "chat_prompt_button", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "chat_prompt_button");
   RNA_def_property_array(prop, 4);
   RNA_def_property_ui_text(prop, "Prompt Button", "Background color for prompt suggestion buttons");
@@ -4646,9 +4863,12 @@ static void rna_def_userdef_theme_space_mixie_chat(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Thumbnail Border", "Border color for image thumbnails");
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
-  static const float default_send_icon_gradient_start[4] = {0.0f, 192.0f / 255.0f, 199.0f / 255.0f, 1.0f};
-  static const float default_send_icon_gradient_end[4] = {5.0f / 255.0f, 146.0f / 255.0f, 170.0f / 255.0f, 15.0f / 255.0f};
-  static const float default_send_arrow_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  static const float default_send_icon_gradient_start[4] = {
+      47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 1.0f};
+  static const float default_send_icon_gradient_end[4] = {
+      38.0f / 255.0f, 69.0f / 255.0f, 21.0f / 255.0f, 1.0f};
+  static const float default_send_arrow_color[4] = {
+      244.0f / 255.0f, 245.0f / 255.0f, 243.0f / 255.0f, 1.0f};
 
   prop = RNA_def_property(srna, "chat_send_icon_gradient_start", PROP_FLOAT, PROP_COLOR_GAMMA);
   RNA_def_property_array(prop, 4);
@@ -4703,6 +4923,7 @@ static void rna_def_userdef_theme_space_mixie_chat(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "chat_bubble_spacing", PROP_FLOAT, PROP_PIXEL);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "chat_bubble_spacing");
   RNA_def_property_range(prop, 0.0f, 64.0f);
   RNA_def_property_float_default(prop, 14.0f);
@@ -4734,6 +4955,7 @@ static void rna_def_userdef_theme_space_mixie_chat(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "chat_label_height", PROP_FLOAT, PROP_PIXEL);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "chat_label_height");
   RNA_def_property_range(prop, 12.0f, 64.0f);
   RNA_def_property_float_default(prop, 24.0f);
@@ -4949,17 +5171,18 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   rna_def_userdef_theme_spaces_main(srna);
 
   /* Default colors - RGBA float arrays */
-  static const float default_input_bg[4] = {31.0f / 255.0f, 31.0f / 255.0f, 31.0f / 255.0f, 230.0f / 255.0f};
+  static const float default_input_bg[4] = {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 255.0f / 255.0f};
   static const float default_input_text[4] = {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 1.0f};
-  static const float default_input_border[4] = {46.0f / 255.0f, 46.0f / 255.0f, 46.0f / 255.0f, 1.0f};
-  static const float default_button_bg[4] = {42.0f / 255.0f, 42.0f / 255.0f, 42.0f / 255.0f, 1.0f};
+  static const float default_input_border[4] = {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 255.0f / 255.0f};
+  static const float default_button_bg[4] = {48.0f / 255.0f, 51.0f / 255.0f, 48.0f / 255.0f, 255.0f / 255.0f};
   static const float default_button_text[4] = {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 1.0f};
-  static const float default_button_hover[4] = {0.0f, 192.0f / 255.0f, 199.0f / 255.0f, 1.0f};
-  static const float default_panel_bg[4] = {18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 230.0f / 255.0f};
+  static const float default_button_hover[4] = {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f};
+  static const float default_panel_bg[4] = {38.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 255.0f / 255.0f};
   static const float default_label_text[4] = {226.0f / 255.0f, 226.0f / 255.0f, 226.0f / 255.0f, 1.0f};
 
   /* Text Input Colors */
   prop = RNA_def_property(srna, "moodboard_input_background", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_input_bg");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_input_bg);
@@ -4967,6 +5190,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "moodboard_input_text", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_input_text");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_input_text);
@@ -4974,6 +5198,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "moodboard_input_border", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_input_border");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_input_border);
@@ -4982,6 +5207,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
 
   /* Button Colors */
   prop = RNA_def_property(srna, "moodboard_button_background", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_button_bg");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_button_bg);
@@ -4989,6 +5215,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "moodboard_button_text", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_button_text");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_button_text);
@@ -4996,6 +5223,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "moodboard_button_hover", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_button_hover");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_button_hover);
@@ -5004,6 +5232,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
 
   /* Panel Colors */
   prop = RNA_def_property(srna, "moodboard_panel_background", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_panel_bg");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_panel_bg);
@@ -5011,6 +5240,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "moodboard_label_text", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_label_text");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_label_text);
@@ -5018,12 +5248,12 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   /* Sidebar Tab Bar Colors */
-  static const float default_tab_accent[4] = {0.0f, 192.0f / 255.0f, 199.0f / 255.0f, 1.0f};
-  static const float default_tab_strip_bg[4] = {18.0f / 255.0f, 18.0f / 255.0f, 18.0f / 255.0f, 242.0f / 255.0f};
-  static const float default_tab_inactive[4] = {29.0f / 255.0f, 29.0f / 255.0f, 29.0f / 255.0f, 153.0f / 255.0f};
+  static const float default_tab_accent[4] = {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f};
+  static const float default_tab_strip_bg[4] = {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 242.0f / 255.0f};
+  static const float default_tab_inactive[4] = {63.0f / 255.0f, 67.0f / 255.0f, 66.0f / 255.0f, 153.0f / 255.0f};
   static const float default_tab_text_active[4] = {1.0f, 1.0f, 1.0f, 1.0f};       /* White */
-  static const float default_tab_text_inactive[4] = {117.0f / 255.0f, 117.0f / 255.0f, 117.0f / 255.0f, 1.0f};
-  static const float default_tab_glow[4] = {0.0f, 192.0f / 255.0f, 199.0f / 255.0f, 38.0f / 255.0f};
+  static const float default_tab_text_inactive[4] = {168.0f / 255.0f, 173.0f / 255.0f, 168.0f / 255.0f, 255.0f / 255.0f};
+  static const float default_tab_glow[4] = {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 38.0f / 255.0f};
   static const float default_tab_highlight[4] = {1.0f, 1.0f, 1.0f, 46.0f / 255.0f};
   static const float default_tab_indicator[4] = {1.0f, 1.0f, 1.0f, 102.0f / 255.0f};
 
@@ -5084,10 +5314,11 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   /* Action Button & Toggle Colors */
-  static const float default_action_button[4] = {26.0f / 255.0f, 64.0f / 255.0f, 38.0f / 255.0f, 1.0f};
-  static const float default_toggle_active[4] = {0.0f, 192.0f / 255.0f, 199.0f / 255.0f, 1.0f};
+  static const float default_action_button[4] = {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f};
+  static const float default_toggle_active[4] = {47.0f / 255.0f, 89.0f / 255.0f, 47.0f / 255.0f, 255.0f / 255.0f};
 
   prop = RNA_def_property(srna, "mixar_action_button", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "mixar_action_button");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_action_button);
@@ -5095,6 +5326,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "mixar_toggle_active", PROP_FLOAT, PROP_COLOR_GAMMA);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "mixar_toggle_active");
   RNA_def_property_array(prop, 4);
   RNA_def_property_float_array_default(prop, default_toggle_active);
@@ -5103,6 +5335,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
 
   /* Sizing properties */
   prop = RNA_def_property(srna, "moodboard_input_border_width", PROP_FLOAT, PROP_PIXEL);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_input_border_width");
   RNA_def_property_range(prop, 0.0f, 5.0f);
   RNA_def_property_float_default(prop, 1.0f);
@@ -5110,6 +5343,7 @@ static void rna_def_userdef_theme_space_mixie(BlenderRNA *brna)
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
   prop = RNA_def_property(srna, "moodboard_corner_radius", PROP_FLOAT, PROP_PIXEL);
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
   RNA_def_property_float_sdna(prop, nullptr, "moodboard_corner_radius");
   RNA_def_property_range(prop, 0.0f, 20.0f);
   RNA_def_property_float_default(prop, 8.0f);
@@ -5396,6 +5630,7 @@ static void rna_def_userdef_studiolights(BlenderRNA *brna)
       "Path to the file that will contain the lighting info (without extension)");
   RNA_def_parameter_flags(parm, PropertyFlag(0), PARM_REQUIRED);
   parm = RNA_def_pointer(func, "studio_light", "StudioLight", "", "Newly created StudioLight");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "remove", "rna_StudioLights_remove");
@@ -6549,6 +6784,7 @@ static void rna_def_userdef_edit(BlenderRNA *brna)
   prop = RNA_def_property(srna, "keyframe_new_handle_type", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, rna_enum_keyframe_handle_type_items);
   RNA_def_property_enum_sdna(prop, nullptr, "keyhandles_new");
+  RNA_def_property_enum_default(prop, HD_AUTO_ANIM);
   RNA_def_property_ui_text(prop, "New Handles Type", "Handle type for handles of new keyframes");
 
   /* frame numbers */
@@ -6625,6 +6861,25 @@ static void rna_def_userdef_edit(BlenderRNA *brna)
       prop,
       "Connect Movie Strips by Default",
       "Connect newly added movie strips by default if they have multiple channels");
+
+  prop = RNA_def_property(srna, "clamp_strips_by_default", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "sequencer_editor_flag", USER_SEQ_ED_CLAMP_STRIPS_BY_DEFAULT);
+  RNA_def_property_ui_text(
+      prop,
+      "Clamp Strips by Default",
+      "When slipping or adjusting handles, clamp movement to the underlying content bounds by "
+      "default to avoid producing extra hold frames or silence");
+
+  prop = RNA_def_property(srna, "default_strip_length", PROP_FLOAT, PROP_TIME_ABSOLUTE);
+  RNA_def_property_float_sdna(prop, nullptr, "sequencer_default_strip_length");
+  RNA_def_property_range(prop, 0.0f, 36000.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 360.0f, 10.0f, 3);
+  RNA_def_property_ui_text(
+      prop,
+      "Default Strip Length",
+      "Duration of newly added strips that have no inherent length, such as color, text and "
+      "image strips");
 
   /* duplication linking */
   prop = RNA_def_property(srna, "use_duplicate_mesh", PROP_BOOLEAN, PROP_NONE);
@@ -6913,16 +7168,17 @@ static void rna_def_userdef_system(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Memory Cache Limit", "Memory cache limit (in megabytes)");
   RNA_def_property_update(prop, 0, "rna_Userdef_memcache_update");
 
-  /* Geometry Nodes. */
+  /* Nodes. */
 
-  prop = RNA_def_property(srna, "geometry_nodes_stack_limit", PROP_INT, PROP_NONE);
+  prop = RNA_def_property(srna, "nodes_stack_limit", PROP_INT, PROP_NONE);
   RNA_def_property_range(prop, 1, INT32_MAX);
-  RNA_def_property_ui_text(prop,
-                           "Geometry Nodes Stack Limit",
-                           "Approximate maximum size of the call stack used by Geometry Nodes. "
-                           "For example, this corresponds to the number of allowed nested node "
-                           "groups. Setting this too high can result in crashes caused by "
-                           "running out of stack memory.");
+  RNA_def_property_ui_text(
+      prop,
+      "Nodes Stack Limit",
+      "Approximate maximum size of the call stack used by node group evaluation. "
+      "For example, this corresponds to the number of allowed nested node "
+      "groups. Setting this too high can result in crashes caused by "
+      "running out of stack memory.");
   RNA_def_property_update(prop, 0, "rna_userdef_update");
 
   /* Sequencer proxy setup */
@@ -6931,6 +7187,24 @@ static void rna_def_userdef_system(BlenderRNA *brna)
   RNA_def_property_enum_items(prop, seq_proxy_setup_options);
   RNA_def_property_enum_sdna(prop, nullptr, "sequencer_proxy_setup");
   RNA_def_property_ui_text(prop, "Proxy Setup", "When and how proxies are created");
+
+  /* Video hardware acceleration */
+  prop = RNA_def_property(srna, "use_hardware_video_decoding", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gpu_flag", USER_GPU_FLAG_VIDEO_DECODING);
+  RNA_def_property_ui_text(prop,
+                           "Hardware Video Decoding",
+                           "Use the GPU to decode videos when supported. Videos that are already "
+                           "open are not affected");
+
+  prop = RNA_def_property(srna, "video_decoding_device", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "video_decoding_device");
+  RNA_def_property_enum_items(prop, rna_enum_preference_video_decoding_device_items);
+  RNA_def_property_enum_funcs(
+      prop, nullptr, nullptr, "rna_preference_video_decoding_device_itemf");
+  RNA_def_property_ui_text(prop,
+                           "Video Decoding Device",
+                           "Force a specific hardware device to decode videos with. Videos that "
+                           "are already open are not affected");
 
   prop = RNA_def_property(srna, "scrollback", PROP_INT, PROP_UNSIGNED);
   RNA_def_property_int_sdna(prop, nullptr, "scrollback");
@@ -6954,6 +7228,14 @@ static void rna_def_userdef_system(BlenderRNA *brna)
       prop,
       "Edit Mode Smooth Wires",
       "Enable edit mode edge smoothing, reducing aliasing (requires restart)");
+  RNA_def_property_update(prop, 0, "rna_userdef_gpu_update");
+
+  prop = RNA_def_property(srna, "use_rt_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gpu_flag", USER_GPU_FLAG_WORKBENCH_RT_SHADOWS);
+  RNA_def_property_ui_text(
+      prop,
+      "Raytraced Shadows",
+      "Enable raytraced shadows. Requires Vulkan and a GPU with hardware raytracing support");
   RNA_def_property_update(prop, 0, "rna_userdef_gpu_update");
 
   prop = RNA_def_property(srna, "use_region_overlap", PROP_BOOLEAN, PROP_NONE);
@@ -7689,28 +7971,20 @@ static void rna_def_userdef_filepaths_asset_library(BlenderRNA *brna)
 {
   StructRNA *srna;
   PropertyRNA *prop;
+  FunctionRNA *func;
 
   srna = RNA_def_struct(brna, "UserAssetLibrary", nullptr);
   RNA_def_struct_sdna(srna, "bUserAssetLibrary");
   RNA_def_struct_ui_text(
       srna, "Asset Library", "Settings to define a reusable library for Asset Browsers to use");
+  RNA_def_struct_refine_func(srna, "rna_UserAssetLibrary_refine");
 
   prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
   RNA_def_property_ui_text(
       prop, "Name", "Identifier (not necessarily unique) for the asset library");
   RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_userdef_asset_library_name_set");
   RNA_def_struct_name_property(srna, prop);
-  RNA_def_property_update(prop, 0, "rna_userdef_update");
-
-  prop = RNA_def_property(srna, "path", PROP_STRING, PROP_DIRPATH);
-  RNA_def_property_string_sdna(prop, nullptr, "dirpath");
-  RNA_def_property_ui_text(
-      prop, "Path", "Path to a directory with .blend files to use as an asset library");
-  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_EDITOR_FILEBROWSER);
-  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_userdef_asset_library_path_set");
-  RNA_def_property_editable_func(prop, "rna_userdef_asset_library_path_editable");
-  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
-  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_refresh");
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_update");
 
   prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", ASSET_LIBRARY_DISABLED);
@@ -7742,11 +8016,115 @@ static void rna_def_userdef_filepaths_asset_library(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", ASSET_LIBRARY_RELATIVE_PATH);
   RNA_def_property_ui_text(
       prop, "Relative Path", "Use relative path when linking assets from this asset library");
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_update");
 
   prop = RNA_def_property(srna, "use_remote_url", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", ASSET_LIBRARY_USE_REMOTE_URL);
   RNA_def_property_ui_text(prop, "Use Remote", "Synchronize the asset library with a remote URL");
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+
+  prop = RNA_def_property(srna, "use_auth_token", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", ASSET_LIBRARY_USE_AUTH_TOKEN);
+  RNA_def_property_ui_text(
+      prop, "Requires Access Token", "Asset library requires an authentication token");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_library_use_auth_token_update");
+
+  prop = RNA_def_property(srna, "auth_token", PROP_STRING, PROP_PASSWORD);
+  RNA_def_property_ui_text(
+      prop,
+      "Access Token",
+      "Personal authentication token, may be required by some asset libraries");
+  RNA_def_property_string_funcs(prop,
+                                "rna_userdef_asset_library_auth_token_get",
+                                "rna_userdef_asset_library_auth_token_length",
+                                "rna_userdef_asset_library_auth_token_set");
+
+  prop = RNA_def_property(srna, "is_project_defined", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", ASSET_LIBRARY_PROJECT_DEFINED);
+  RNA_def_property_ui_text(
+      prop, "Project Defined", "Signifies if the asset library is defined by a project");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+
+  prop = RNA_def_property(srna, "extension_id", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "extension_id");
+  RNA_def_property_ui_text(
+      prop,
+      "Extension ID",
+      "Identifier of the extension defining this asset library (repository module and package "
+      "ID), empty for user defined libraries");
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_update");
+
+  prop = RNA_def_property(srna, "uuid", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_userdef_asset_library_uuid_get",
+                                "rna_userdef_asset_library_uuid_length",
+                                nullptr);
+  RNA_def_property_ui_text(prop, "UUID", "The unique identifier for the asset library");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+
+  prop = RNA_def_property(srna, "invalid_uuid", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "invalid_uuid");
+  RNA_def_property_ui_text(
+      prop,
+      "Invalid UUID",
+      "If the UUID is invalid for the asset, the invalid string will be available here.");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+
+  func = RNA_def_function(srna, "is_available", "rna_userdef_asset_library_is_available");
+  RNA_def_function_ui_description(func,
+                                  "Check if this asset library can be used, this matches "
+                                  "\"enabled\" except asset libraries defined by extensions also "
+                                  "require their repository to be enabled");
+  RNA_def_function_return(func, RNA_def_boolean(func, "result", false, "", ""));
+}
+
+static void rna_def_userdef_preferences_asset_library(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "PreferencesAssetLibrary", "UserAssetLibrary");
+  RNA_def_struct_sdna(srna, "bUserAssetLibrary");
+  RNA_def_struct_ui_text(srna,
+                         "Preferences Asset Library",
+                         "An asset library defined in the Preferences, available whatever project "
+                         "or blend file is open");
+
+  prop = RNA_def_property(srna, "path", PROP_STRING, PROP_DIRPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "dirpath");
+  RNA_def_property_ui_text(
+      prop, "Path", "Path to a directory with .blend files to use as an asset library");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_EDITOR_FILEBROWSER);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_userdef_asset_library_path_set");
+  RNA_def_property_editable_func(prop, "rna_userdef_asset_library_path_editable");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_refresh");
+}
+
+static void rna_def_project_asset_library(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  /* Separate subclass than PreferencesAssetLibrary, to set PROP_VARIABLES_PROJECT on the path. */
+  srna = RNA_def_struct(brna, "ProjectAssetLibrary", "UserAssetLibrary");
+  RNA_def_struct_sdna(srna, "bUserAssetLibrary");
+  RNA_def_struct_ui_text(srna,
+                         "Project Asset Library",
+                         "Settings to define a reusable library for Asset Browsers to use");
+
+  prop = RNA_def_property(srna, "path", PROP_STRING, PROP_DIRPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "dirpath");
+  RNA_def_property_flag(prop, PROP_PATH_SUPPORTS_TEMPLATES);
+  RNA_def_property_path_template_type(prop, PROP_VARIABLES_PROJECT);
+  RNA_def_property_ui_text(
+      prop, "Path", "Path to a directory with .blend files to use as an asset library");
+  RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_EDITOR_FILEBROWSER);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_userdef_asset_library_path_set");
+  RNA_def_property_editable_func(prop, "rna_userdef_asset_library_path_editable");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_refresh");
 }
 
 static void rna_def_userdef_filepaths_extension_repo(BlenderRNA *brna)
@@ -7827,7 +8205,10 @@ static void rna_def_userdef_filepaths_extension_repo(BlenderRNA *brna)
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "flag", USER_EXTENSION_REPO_FLAG_DISABLED);
   RNA_def_property_ui_text(prop, "Enabled", "Enable the repository");
   RNA_def_property_boolean_funcs(prop, nullptr, "rna_userdef_extension_repo_enabled_set");
-  RNA_def_property_update(prop, 0, "rna_userdef_update");
+  /* The asset libraries this repository defines become usable or unusable, see
+   * #BKE_preferences_asset_library_is_available. */
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_userdef_asset_libraries_refresh");
 
   prop = RNA_def_property(srna, "use_sync_on_startup", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", USER_EXTENSION_REPO_FLAG_SYNC_ON_STARTUP);
@@ -7835,10 +8216,26 @@ static void rna_def_userdef_filepaths_extension_repo(BlenderRNA *brna)
       prop, "Check for Updates on Startup", "Allow Blender to check for updates upon launch");
   RNA_def_property_update(prop, 0, "rna_userdef_update");
 
+  prop = RNA_def_property(srna, "show_expanded", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "flag", USER_EXTENSION_REPO_FLAG_ASSET_LIBRARIES_COLLAPSED);
+  RNA_def_property_ui_text(
+      prop, "Expanded", "Show the asset libraries of this repository in the preferences");
+  RNA_def_property_update(prop, 0, "rna_userdef_update");
+
   prop = RNA_def_property(srna, "use_access_token", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", USER_EXTENSION_REPO_FLAG_USE_ACCESS_TOKEN);
   RNA_def_property_ui_text(prop, "Requires Access Token", "Repository requires an access token");
   RNA_def_property_update(prop, 0, "rna_userdef_extension_sync_update");
+
+  prop = RNA_def_property(srna, "use_access_token_for_asset_libraries", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "flag", USER_EXTENSION_REPO_FLAG_USE_ACCESS_TOKEN_ASSET_LIBRARIES);
+  RNA_def_property_ui_text(prop,
+                           "Access Token for Asset Libraries",
+                           "Asset libraries installed from this repository use its access token "
+                           "(cached from the repository listing when syncing)");
+  RNA_def_property_update(prop, 0, "rna_userdef_update");
 
   prop = RNA_def_property(srna, "use_custom_directory", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(
@@ -7912,6 +8309,7 @@ static void rna_def_userdef_script_directory_collection(BlenderRNA *brna, Proper
   RNA_def_function_ui_description(func, "Add a new Python script directory");
   /* return type */
   parm = RNA_def_pointer(func, "script_directory", "ScriptDirectory", "", "");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "remove", "rna_userdef_script_directory_remove");
@@ -7927,16 +8325,42 @@ static void rna_def_userdef_asset_library_collection(BlenderRNA *brna, PropertyR
   StructRNA *srna;
   FunctionRNA *func;
   PropertyRNA *parm;
+  PropertyRNA *prop;
 
   RNA_def_property_srna(cprop, "AssetLibraryCollection");
   srna = RNA_def_struct(brna, "AssetLibraryCollection", nullptr);
   RNA_def_struct_ui_text(srna, "User Asset Libraries", "Collection of user asset libraries");
 
+  prop = RNA_def_property(srna, "active", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "UserAssetLibrary");
+  RNA_def_property_pointer_funcs(prop,
+                                 "rna_AssetLibraryCollection_active_get",
+                                 "rna_AssetLibraryCollection_active_set",
+                                 nullptr,
+                                 nullptr);
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Active Asset Library", "The asset library being edited in the Preferences UI");
+  RNA_def_property_update(prop, 0, "rna_userdef_ui_update");
+
   func = RNA_def_function(srna, "new", "rna_userdef_asset_library_new");
-  RNA_def_function_flag(func, FUNC_NO_SELF | FUNC_USE_CONTEXT);
+  RNA_def_function_flag(func, FUNC_NO_SELF | FUNC_USE_CONTEXT | FUNC_USE_REPORTS);
   RNA_def_function_ui_description(func, "Add a new Asset Library");
   RNA_def_string(func, "name", nullptr, sizeof(bUserAssetLibrary::name), "Name", "");
   RNA_def_string(func, "directory", nullptr, sizeof(bUserAssetLibrary::dirpath), "Directory", "");
+  RNA_def_string(func,
+                 "remote_url",
+                 nullptr,
+                 sizeof(bUserAssetLibrary::remote_url),
+                 "Remote URL",
+                 "When set, add a remote asset library instead of a local directory");
+  RNA_def_string(
+      func,
+      "extension_id",
+      nullptr,
+      sizeof(bUserAssetLibrary::extension_id),
+      "Extension ID",
+      "When set, the library is defined by this extension (repository module and package ID)");
   /* return type */
   parm = RNA_def_pointer(func, "library", "UserAssetLibrary", "", "Newly added asset library");
   RNA_def_function_return(func, parm);
@@ -7983,6 +8407,7 @@ static void rna_def_userdef_extension_repos_collection(BlenderRNA *brna, Propert
 
   /* return type */
   parm = RNA_def_pointer(func, "repo", "UserExtensionRepo", "", "Newly added repository");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "remove", "rna_userdef_extension_repo_remove");
@@ -8244,6 +8669,8 @@ static void rna_def_userdef_filepaths(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "File Preview Type", "What type of blend preview to create");
 
   rna_def_userdef_filepaths_asset_library(brna);
+  rna_def_userdef_preferences_asset_library(brna);
+  rna_def_project_asset_library(brna);
 
   prop = RNA_def_property(srna, "asset_libraries", PROP_COLLECTION, PROP_NONE);
   RNA_def_property_struct_type(prop, "UserAssetLibrary");
@@ -8381,9 +8808,11 @@ static void rna_def_userdef_experimental(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "EEVEE Debug", "Enable EEVEE debugging options for developers");
   RNA_def_property_update(prop, 0, "rna_userdef_update");
 
-  prop = RNA_def_property(srna, "use_sculpt_texture_paint", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_boolean_sdna(prop, nullptr, "use_sculpt_texture_paint", 1);
-  RNA_def_property_ui_text(prop, "Sculpt Texture Paint", "Use texture painting in Sculpt Mode");
+  prop = RNA_def_property(srna, "use_3d_texture_paint", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_3d_texture_paint", 1);
+  RNA_def_property_ui_text(prop, "3D Texture Paint", "Use experimental 3D texture painting");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_experimental_use_3d_texture_paint_update");
 
   prop = RNA_def_property(srna, "use_extended_asset_browser", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_ui_text(prop,
@@ -8446,11 +8875,6 @@ static void rna_def_userdef_experimental(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop, "Remote Asset Libraries", "Enable asset libraries served over HTTP/HTTPS");
 
-  prop = RNA_def_property(srna, "use_collection_importer", PROP_BOOLEAN, PROP_NONE);
-  RNA_def_property_ui_text(
-      prop, "Collection Import", "Enables a file importer to be configured on a Collection");
-  RNA_def_property_update(prop, 0, "rna_userdef_ui_update");
-
   prop = RNA_def_property(srna, "use_extensions_debug", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_ui_text(
       prop,
@@ -8471,6 +8895,12 @@ static void rna_def_userdef_experimental(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop, "Paint Debug", "Enable paint & sculpt debugging options for developers");
   RNA_def_property_update(prop, 0, "rna_userdef_update");
+
+  prop = RNA_def_property(srna, "use_video_decoding_debug", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_video_decoding_debug", 1);
+  RNA_def_property_ui_text(
+      prop, "Video Decoding Debug", "Enable video decoding debugging options for developers");
+  RNA_def_property_update(prop, 0, "rna_userdef_update");
 }
 
 static void rna_def_userdef_addon_collection(BlenderRNA *brna, PropertyRNA *cprop)
@@ -8488,6 +8918,7 @@ static void rna_def_userdef_addon_collection(BlenderRNA *brna, PropertyRNA *cpro
   RNA_def_function_ui_description(func, "Add a new add-on");
   /* return type */
   parm = RNA_def_pointer(func, "addon", "Addon", "", "Add-on data");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "remove", "rna_userdef_addon_remove");
@@ -8513,6 +8944,7 @@ static void rna_def_userdef_autoexec_path_collection(BlenderRNA *brna, PropertyR
   RNA_def_function_ui_description(func, "Add a new path");
   /* return type */
   parm = RNA_def_pointer(func, "pathcmp", "PathCompare", "", "");
+  RNA_def_parameter_flags(parm, PROP_NEVER_NULL, ParameterFlag(0));
   RNA_def_function_return(func, parm);
 
   func = RNA_def_function(srna, "remove", "rna_userdef_pathcompare_remove");
@@ -8684,6 +9116,22 @@ void RNA_def_userdef(BlenderRNA *brna)
                            "Save on Exit",
                            "Save preferences on exit when modified "
                            "(unless factory settings have been loaded)");
+
+  prop = RNA_def_property(srna, "use_project_auto_save", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pref_flag", USER_PREF_FLAG_PROJECT_SAVE);
+  RNA_def_property_ui_text(
+      prop,
+      "Auto-save Project",
+      "Save projects automatically on exit and when saving or switching blend files");
+  RNA_def_property_update(prop, 0, "rna_userdef_update");
+
+  prop = RNA_def_property(srna, "use_project_remember", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "pref_flag", USER_PREF_FLAG_PROJECT_REMEMBER);
+  RNA_def_property_ui_text(
+      prop,
+      "Remember Last Project",
+      "On startup, automatically re-open the project that was last open when Blender was closed");
+  RNA_def_property_update(prop, 0, "rna_userdef_update");
 
   prop = RNA_def_property(srna, "is_dirty", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "runtime.is_dirty", 0);

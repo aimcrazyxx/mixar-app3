@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import uuid
 
+from mixar.modules.common.i18n import rpt_
 from ..constants import GRAPH_NODE_ID_MAXLEN
 from .media_utils import is_still_item
 from .moodboard_utils import get_moodboard_image_display_size
+from .video_duration_seed import seed_video_duration
 from .node_schema import (
     output_type_for_action,
     refresh_node_height,
@@ -103,12 +105,13 @@ def _selected_media(scene, action_type: str):
         item for item in scene.mixie_moodboard_images
         if item.selected and getattr(item, "image", None) is not None
     ]
-    if action_type in {'IMAGE_GEN', 'MODEL_3D', 'WORLD_LABS', 'CHARACTER_PARTS'}:
+    if action_type in {'IMAGE_GEN', 'MODEL_3D', 'WORLD_LABS', 'CHARACTER_PARTS', 'IMAGE_UPSCALE'}:
         selected = [item for item in selected if is_still_item(item)]
     if action_type == 'VIDEO_UPSCALE':
         # One movie in: the node has a single video socket.
         selected = [item for item in selected if not is_still_item(item)]
-    if action_type in {'MODEL_3D', 'VIDEO_UPSCALE', 'WORLD_LABS', 'CHARACTER_PARTS'}:
+    if action_type in {'MODEL_3D', 'VIDEO_UPSCALE', 'WORLD_LABS', 'CHARACTER_PARTS',
+                       'IMAGE_UPSCALE'}:
         return selected[:1]
     return selected
 
@@ -245,25 +248,30 @@ def connect_nodes(scene, from_node_id: str, to_node_id: str, to_socket: str):
     target = action_node_by_id(scene, to_node_id)
     socket = _input_socket(target, to_socket) if target else None
     if not source_type:
-        raise ValueError("The source node is no longer available")
+        raise ValueError(rpt_("The source node is no longer available"))
     if target is None or socket is None:
-        raise ValueError("The target input is no longer available")
+        raise ValueError(rpt_("The target input is no longer available"))
     if from_node_id == to_node_id or _path_exists(scene, to_node_id, from_node_id):
-        raise ValueError("Connections cannot create a cycle")
+        raise ValueError(rpt_("Connections cannot create a cycle"))
     source_action = getattr(action_node_by_id(scene, from_node_id), 'action_type', '')
     if target.action_type == source_action == 'ASSEMBLE':
-        raise ValueError("An Assemble card cannot feed another Assemble card")
+        raise ValueError(rpt_("An Assemble card cannot feed another Assemble card"))
+    if target.action_type == 'ANIMATE':
+        from .animate_node import require_rig_source
+
+        require_rig_source(scene, from_node_id)
     accepted = {item for item in socket.accepted_types.split(",") if item}
     if source_type not in accepted:
-        raise ValueError(f"This input does not accept {source_type.lower()} nodes")
+        raise ValueError(rpt_("This input does not accept {kind} nodes").format(
+            kind=source_type.lower()))
     incoming = [
         link for link in scene.mixie_moodboard_links
         if link.to_node_id == to_node_id
     ]
     if any(link.to_socket == to_socket for link in incoming):
-        raise ValueError("That input socket is already connected")
+        raise ValueError(rpt_("That input socket is already connected"))
     if any(link.from_node_id == from_node_id for link in incoming):
-        raise ValueError("That node is already connected to this input")
+        raise ValueError(rpt_("That node is already connected to this input"))
     counts = {}
     for link in incoming:
         kind = node_output_type(scene, link.from_node_id)
@@ -271,10 +279,11 @@ def connect_nodes(scene, from_node_id: str, to_node_id: str, to_socket: str):
     counts[source_type] = counts.get(source_type, 0) + 1
     limits = _contract_limits(target)
     if int(limits.get(source_type, 0) or 0) < counts[source_type]:
-        raise ValueError(f"This model accepts fewer {source_type.lower()} inputs")
+        raise ValueError(rpt_("This model accepts fewer {kind} inputs").format(
+            kind=source_type.lower()))
     total_limit = int(limits.get("TOTAL", 0) or 0)
     if total_limit and sum(counts.values()) > total_limit:
-        raise ValueError("This model's total input limit has been reached")
+        raise ValueError(rpt_("This model's total input limit has been reached"))
     socket_index = next(
         index for index, item in enumerate(target.input_sockets)
         if item.socket_id == to_socket
@@ -288,6 +297,10 @@ def connect_nodes(scene, from_node_id: str, to_node_id: str, to_socket: str):
         input_order=socket_index,
     )
     refresh_node_socket_visibility(scene, target)
+    if source_type == 'VIDEO':
+        # Only a video changes what "as long as the input" means; a still
+        # reference must leave the duration the user sees untouched.
+        seed_video_duration(target, input_media_items(scene, target))
     return link
 
 
@@ -296,7 +309,7 @@ def connect_to_next_input(scene, from_node_id: str, to_node_id: str):
     target = action_node_by_id(scene, to_node_id)
     source_type = node_output_type(scene, from_node_id)
     if not source_type:
-        raise ValueError("The source node is no longer available")
+        raise ValueError(rpt_("The source node is no longer available"))
     occupied = {
         link.to_socket for link in scene.mixie_moodboard_links
         if link.to_node_id == to_node_id
@@ -305,7 +318,8 @@ def connect_to_next_input(scene, from_node_id: str, to_node_id: str):
         accepted = socket.accepted_types.split(",")
         if socket.socket_id not in occupied and source_type in accepted:
             return connect_nodes(scene, from_node_id, to_node_id, socket.socket_id)
-    raise ValueError(f"No available input accepts this {source_type.lower()} node")
+    raise ValueError(rpt_("No available input accepts this {kind} node").format(
+        kind=source_type.lower()))
 
 
 def reconcile_node_links(scene, node) -> None:
@@ -398,6 +412,7 @@ _ACCEPTED_SOURCE_TYPES = {
     'MODEL_3D': {'IMAGE'},
     'VIDEO_GEN': {'IMAGE', 'VIDEO'},
     'VIDEO_UPSCALE': {'VIDEO'},
+    'IMAGE_UPSCALE': {'IMAGE'},
     'WORLD_LABS': {'IMAGE'},
     'CHARACTER_PARTS': {'IMAGE'},
     'PBR_GEN': {'MESH'},
@@ -405,9 +420,15 @@ _ACCEPTED_SOURCE_TYPES = {
     'MESH_SEGMENT': {'MESH'},
     'AUTO_RIG': {'MESH'},
     'ASSEMBLE': {'MESH'},
+    # A MESH that carries a rig: an Auto Rig / Animate card, or a rigged
+    # import. ``connect_nodes`` enforces the rig part.
+    'ANIMATE': {'MESH'},
+    'UV_UNWRAP': {'MESH'},
 }
 
-MESH_FEATURE_ACTIONS = frozenset({'PBR_GEN', 'RETOPOLOGY', 'MESH_SEGMENT', 'AUTO_RIG', 'ASSEMBLE'})
+MESH_FEATURE_ACTIONS = frozenset(
+    {'PBR_GEN', 'RETOPOLOGY', 'MESH_SEGMENT', 'AUTO_RIG', 'ASSEMBLE', 'ANIMATE',
+     'UV_UNWRAP'})
 
 
 def _graph_node_by_id(scene, node_id: str):
@@ -449,25 +470,27 @@ def create_connected_action(
         source = _graph_node_by_id(scene, source_node_id)
         source_type = node_output_type(scene, source_node_id)
         if not source_type:
-            raise ValueError("The source node is no longer available")
+            raise ValueError(rpt_("The source node is no longer available"))
         if source is not None and source_type in accepted:
             sources = [source]
     if not sources and not mesh_feature:
         sources = _selected_media(scene, action_type)
     if not sources and not allow_empty:
         if mesh_feature:
-            raise ValueError("Connect this from a 3D mesh node")
+            raise ValueError(rpt_("Connect this from a 3D mesh node"))
         if action_type == 'VIDEO_UPSCALE':
-            raise ValueError("Upscale Video needs one selected video")
+            raise ValueError(rpt_("Upscale Video needs one selected video"))
+        if action_type == 'IMAGE_UPSCALE':
+            raise ValueError(rpt_("Upscale Image needs one selected image"))
         if action_type == 'CHARACTER_PARTS':
-            raise ValueError("Character Parts needs one selected image with component masks")
+            raise ValueError(rpt_("Character Parts needs one selected image with component masks"))
         if action_type == 'WORLD_LABS':
-            raise ValueError("Generate Splat needs one selected image")
+            raise ValueError(rpt_("Generate Splat needs one selected image"))
         if action_type != 'IMAGE_GEN':
             raise ValueError(
-                "Generate to 3D needs one selected image"
+                rpt_("Generate to 3D needs one selected image")
                 if action_type == 'MODEL_3D'
-                else "Create Video needs at least one selected image or video"
+                else rpt_("Create Video needs at least one selected image or video")
             )
 
     source_ids = [item.node_id for item in sources]  # the add may reallocate their collection
@@ -513,6 +536,11 @@ def create_connected_action(
 
 
 def input_media_items(scene, action_node) -> list:
+    return [item for _link, item in input_media_links(scene, action_node)]
+
+
+def input_media_links(scene, action_node) -> list:
+    """``(link, media_item)`` pairs for the node's connections, in input order."""
     links = sorted(
         (
             link for link in scene.mixie_moodboard_links
@@ -524,7 +552,7 @@ def input_media_items(scene, action_node) -> list:
     for link in links:
         item = media_item_by_id(scene, link.from_node_id)
         if item is not None:
-            resolved.append(item)
+            resolved.append((link, item))
             continue
         source_action = action_node_by_id(scene, link.from_node_id)
         if source_action is None:
@@ -536,7 +564,7 @@ def input_media_items(scene, action_node) -> list:
         # (Generate to 3D) rejected a perfectly valid single connection.
         media = _action_node_output_media(scene, source_action)
         if media is not None:
-            resolved.append(media)
+            resolved.append((link, media))
     return resolved
 
 

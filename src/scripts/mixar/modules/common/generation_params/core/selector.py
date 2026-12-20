@@ -15,7 +15,8 @@ A "mode" is one service of a catalog capability surfaced in a moodboard tab
   valid service key (falling back to the capability's first service).
 - ``draw_capability_selector()`` — renders the Mode dropdown (hidden when
   the capability has a single service), the Model dropdown (optionally
-  with a refresh button) and the selected model's schema params. Returns
+  with a refresh button), the selected model's catalog description (when it
+  has one) and its schema params. Returns
   False when the catalog isn't loaded so callers can fall back to their
   legacy hardcoded UI.
 
@@ -26,7 +27,9 @@ bootstrap module) to respect the 500-line file budget there.
 
 from typing import List, Optional, Tuple
 
-from .draw import draw_service_params
+from mixar.modules.common.i18n import n_
+
+from .draw import draw_model_description, draw_service_params
 
 # Enum identifiers that are placeholder states, never real catalog keys.
 PLACEHOLDER_IDS = ("LOADING", "ERROR", "NONE", "")
@@ -71,7 +74,7 @@ def get_service_enum_items(
             return _LOADING_ITEMS
         error = get_cache_error()
         if error:
-            return _memoize("service_err", error, lambda: [("ERROR", "Error", error)])
+            return _memoize("service_err", error, lambda: [("ERROR", n_("Error"), error)])
         return _LOADING_ITEMS
 
     def _build():
@@ -239,7 +242,7 @@ def draw_capability_selector(
     surface: str = "moodboard",
     model_refresh_op: Optional[str] = None,
 ) -> bool:
-    """Render Mode dropdown → Model dropdown → schema params into *layout*.
+    """Render Mode dropdown → Model dropdown (+ description) → schema params.
 
     *data* is the tab PropertyGroup owning the mode/model EnumProperties.
     The Mode dropdown is hidden when the capability has exactly one
@@ -262,19 +265,20 @@ def draw_capability_selector(
         return False
 
     if len(services) > 1:
-        _dropdown(layout, data, mode_prop, "Mode")
+        _dropdown(layout, data, mode_prop, n_("Mode"))
 
     if model_refresh_op:
         row = layout.row(align=True)
-        _dropdown(row, data, model_prop, "Model")
+        _dropdown(row, data, model_prop, n_("Model"))
         row.operator(model_refresh_op, text="", icon='FILE_REFRESH')
     else:
-        _dropdown(layout, data, model_prop, "Model")
+        _dropdown(layout, data, model_prop, n_("Model"))
 
     service_key = resolve_service_key(
         capability_key, getattr(data, mode_prop, ""), surface=surface
     )
     model_slug = getattr(data, model_prop, "")
     if service_key and model_slug and model_slug not in PLACEHOLDER_IDS:
+        draw_model_description(layout, service_key, model_slug)
         draw_service_params(layout, service_key, model_slug)
     return True

@@ -37,6 +37,8 @@ BEAUTY_EEVEE_SAMPLES = 32
 #: camera renders in nothing else (`core/panoramic.py`) — so the pass caps the
 #: sample count rather than inheriting a final-render one.
 BEAUTY_CYCLES_SAMPLES = 64
+#: Engines that draw Blender's built-in Gaussian splats.
+_SPLAT_ENGINES = ('BLENDER_EEVEE', 'CYCLES', 'BLENDER_WORKBENCH')
 
 
 def beauty_engine(scene_engine: str) -> str:
@@ -185,6 +187,7 @@ def restore_render_settings(
     _safe_set(scene, "camera", scene_values["camera"])
     _safe_set(scene, "frame_start", scene_values["frame_start"])
     _safe_set(scene, "frame_end", scene_values["frame_end"])
+    _safe_set(scene, "frame_start", scene_values["frame_start"])
     _safe_set(scene, "frame_step", scene_values["frame_step"])
     scene.frame_set(scene_values["frame_current"])
     if not temp_group_name:
@@ -241,6 +244,17 @@ def _depth_compositor(scene, view_layer, depth_min: float, depth_max: float) -> 
         f"Mixar Director Depth {uuid.uuid4().hex[:8]}",
         "CompositorNodeTree",
     )
+    try:
+        _configure_depth_tree(tree, view_layer, depth_min, depth_max)
+        scene.use_nodes = True
+        scene.compositing_node_group = tree
+    except Exception:
+        bpy.data.node_groups.remove(tree)
+        raise
+    return tree.name
+
+
+def _configure_depth_tree(tree, view_layer, depth_min: float, depth_max: float) -> None:
     tree.interface.new_socket(
         name="Image",
         in_out='OUTPUT',
@@ -258,9 +272,6 @@ def _depth_compositor(scene, view_layer, depth_min: float, depth_max: float) -> 
     output.is_active_output = True
     tree.links.new(render_layers.outputs['Depth'], mapping.inputs[0])
     tree.links.new(mapping.outputs[0], output.inputs['Image'])
-    scene.use_nodes = True
-    scene.compositing_node_group = tree
-    return tree.name
 
 
 def _configure_common(scene, target, frame_start: int, frame_end: int, path: str) -> None:
@@ -302,8 +313,8 @@ def _configure_common(scene, target, frame_start: int, frame_end: int, path: str
 
 
 def _scene_has_splats(scene) -> bool:
-    """True when any mesh carries the KIRI splat geometry-nodes modifier."""
-    from mixar.modules.moodboard.core.splat_render_camera import scene_has_splats
+    """True when the scene holds a Gaussian splat that renders."""
+    from mixar.modules.moodboard.core.splat_native import scene_has_splats
 
     return scene_has_splats(scene)
 
@@ -317,11 +328,10 @@ def _configure_beauty(scene, scene_engine: str) -> None:
     guide video does not need a final render's worth of.
     """
     engine = beauty_engine(scene_engine)
-    if engine != 'CYCLES' and _scene_has_splats(scene):
-        # Gaussians are the splat material's attribute-driven node tree, which
-        # only a real engine evaluates; the splat_render_camera handlers push
-        # per-frame camera matrices into the GN during the render and those
-        # scenes run with Lock Interface.
+    if engine not in _SPLAT_ENGINES and _scene_has_splats(scene):
+        # Built-in splats are drawn by Blender's own engines; any other engine
+        # the scene is parked on is not known to, so the Color pass would lose
+        # the splat world.
         engine = BEAUTY_FALLBACK_ENGINE
     scene.render.engine = engine
     if engine == 'CYCLES':

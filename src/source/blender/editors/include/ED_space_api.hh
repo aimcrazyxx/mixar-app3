@@ -18,11 +18,17 @@ struct wmEvent;
 struct wmWindow;
 struct wmWindowManager;
 
-/* Observe an outside press without consuming the destination window event. */
-void ED_agent_bubble_handle_event(bContext *C, const wmEvent *event);
+/* Consume native edge gestures; outside dismissal leaves the destination event intact. */
+bool ED_agent_bubble_handle_event(bContext *C, const wmEvent *event);
 
 /* Exact native-window identity; the open island's small status pill is excluded. */
 bool ED_agent_bubble_is_resting_pill(const bContext *C);
+
+/* The island's active tab (wm.mixar_bubble_tab) shows the chat — Agent or
+ * Add-on. `unknown` is the answer while the property is not registered or
+ * unreadable (the card is Agent until Python registers it; each caller
+ * chooses whether that fails open or closed). */
+bool ED_agent_bubble_tab_shows_chat(const bContext *C, bool unknown);
 
 /* Resolve the live native host; reparenting need not change wmWindow::parent. */
 wmWindow *ED_agent_bubble_host_window_get(wmWindowManager *wm);
@@ -54,6 +60,7 @@ void ED_spacetype_text();
 void ED_spacetype_console();
 void ED_spacetype_userpref();
 void ED_spacetype_clip();
+void ED_spacetype_project();
 void ED_spacetype_statusbar();
 void ED_spacetype_topbar();
 void ED_spacetype_mixie();  /* Mixie space for Mixar */
@@ -75,6 +82,10 @@ void ED_spacetype_agent_bubble();  /* Floating Agent Bubble overlay editor for M
  * reset for stale flags left behind with no live window to close. Safe to
  * call even when no bubble window was ever opened. */
 void ED_agent_bubble_windows_closed();
+
+/* The expanded native island is logically hidden during its minimise fade.
+ * Retain its last framebuffer without rebuilding RNA UI; never matches the pill. */
+bool ED_agent_bubble_is_minimised_window(const wmWindow *window);
 
 /* Mixar: Cinema Mode's chat bar IS the resting Agent pill, seated under the
  * camera gate. The View3D overlay hands over the seat (its bottom y in the

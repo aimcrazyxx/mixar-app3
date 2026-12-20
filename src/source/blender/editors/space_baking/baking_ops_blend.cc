@@ -21,6 +21,7 @@
 #include "BKE_image.hh"
 
 #include "IMB_imbuf.hh"
+#include "IMB_partial_update.hh"
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
@@ -134,7 +135,7 @@ static wmOperatorStatus blend_images_exec(bContext *C, wmOperator *op)
                            (blend_pixels[idx + 3] - base_pixels[idx + 3]) * opacity;
   }
 
-  BKE_image_mark_dirty(base_image, base_ibuf);
+  IMB_mark_dirty(base_ibuf);
   BKE_image_release_ibuf(base_image, base_ibuf, base_lock);
   BKE_image_release_ibuf(blend_image, blend_ibuf, blend_lock);
 
@@ -209,7 +210,7 @@ static wmOperatorStatus dither_image_exec(bContext *C, wmOperator *op)
   }
 #endif
 
-  BKE_image_mark_dirty(image, ibuf);
+  IMB_mark_dirty(ibuf);
   BKE_image_release_ibuf(image, ibuf, lock);
 
   WM_event_add_notifier(C, NC_IMAGE | NA_EDITED, image);
@@ -258,9 +259,9 @@ void BAKING_OT_blend_images(wmOperatorType *ot)
   ot->flag = 0;
 
   blender::ed::baking::define_image_name_property(
-      ot->srna, "base_image", "Base Image", "Base image (modified in place)");
+      ot->srna, "base_image", N_("Base Image"), N_("Base image (modified in place)"));
   blender::ed::baking::define_image_name_property(
-      ot->srna, "blend_image", "Blend Image", "Image to blend on top");
+      ot->srna, "blend_image", N_("Blend Image"), N_("Image to blend on top"));
   RNA_def_int(ot->srna, "width", 1024, 1, 32768, "Width", "", 1, 32768);
   RNA_def_int(ot->srna, "height", 1024, 1, 32768, "Height", "", 1, 32768);
   RNA_def_float(ot->srna, "opacity", 1.0f, 0.0f, 1.0f, "Opacity", "", 0.0f, 1.0f);
@@ -278,7 +279,7 @@ void BAKING_OT_dither_image(wmOperatorType *ot)
 
   ot->flag = 0;
 
-  blender::ed::baking::define_image_name_property(ot->srna, "image", "Image");
+  blender::ed::baking::define_image_name_property(ot->srna, "image", N_("Image"));
   RNA_def_int(ot->srna, "width", 1024, 1, 32768, "Width", "", 1, 32768);
   RNA_def_int(ot->srna, "height", 1024, 1, 32768, "Height", "", 1, 32768);
   RNA_def_float(ot->srna,

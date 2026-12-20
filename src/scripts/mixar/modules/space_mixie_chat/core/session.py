@@ -49,8 +49,9 @@ class SessionManager:
     _instance: Optional["SessionManager"] = None
     # Thread-safe tracking of active scenes for background thread checks.
     # Updated only on main thread via set_state()/set_run(). Read from any
-    # thread.
-    _active_scenes: set = set()
+    # thread. Maps scene name -> chat session id, so a script for ONE tab is
+    # admitted by ITS session while other tabs are idle (parallel scenes).
+    _active_scenes: dict = {}
     _active_scenes_lock = threading.Lock()
     # Turn states during which the backend may address scripts to the scene.
     _ACTIVE_TURN_STATES = frozenset(
@@ -86,16 +87,7 @@ class SessionManager:
 
     @staticmethod
     def set_state(scene, state: SessionState) -> None:
-        """Set session state on a scene. Must be called from the main thread.
-
-        Also syncs:
-        - scene.mixie_chat_is_busy (for C++ UI)
-        - _active_scenes set (for thread-safe background checks)
-
-        Args:
-            scene: bpy.types.Scene instance
-            state: New SessionState
-        """
+        """Set state and sync native UI/active-session flags on the main thread."""
         if not scene or not hasattr(scene, 'mixie_chat_state'):
             logger.warning("Cannot set state: scene missing mixie_chat_state property")
             return
@@ -110,6 +102,8 @@ class SessionManager:
         if old_str == new_str:
             return
 
+        from mixar.modules.mcp_bridge.core.lease import state_changed
+        state_changed(scene, state)
         scene.mixie_chat_state = new_str
 
         # Sync derived is_busy flag for C++ rendering code
@@ -144,14 +138,23 @@ class SessionManager:
         if is_active and not was_active and not SessionManager.run_open(scene):
             try:
                 from mixar.modules.agent_panel.core.cards import clear_cards
-                clear_cards()
+                clear_cards(scene=scene)
             except Exception:  # noqa: BLE001 — the panel never blocks a turn
                 pass
 
         SessionManager._sync_active_scene(scene, is_active)
+        if old_str == SessionState.BUSY.value.upper():
+            SessionManager._turn_eased(scene)
 
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(f"STATE CHANGE [{scene.name}]: {old_str} -> {new_str}")
+
+    @staticmethod
+    def _turn_eased(scene) -> None:
+        """The turn stopped streaming or its run closed: the BYOK card posts a
+        held interjection refusal and drops a stale "Couldn't resend yet"."""
+        from .byok_card import turn_settled
+        turn_settled(scene)
 
     @staticmethod
     def _sync_active_scene(scene, turn_active: bool) -> None:
@@ -163,11 +166,16 @@ class SessionManager:
         "Agent session not active".
         """
         active = turn_active or SessionManager.run_open(scene)
+        session_id = getattr(scene, 'mixie_session_id', "") or ""
+        key = session_id or scene.name
         with SessionManager._active_scenes_lock:
+            # Keyed by scene name, but a tab can be renamed mid-turn: drop every
+            # entry that maps to this session, whatever name it was filed under.
+            for name, mapped in list(SessionManager._active_scenes.items()):
+                if name == scene.name or mapped == key:
+                    SessionManager._active_scenes.pop(name, None)
             if active:
-                SessionManager._active_scenes.add(scene.name)
-            else:
-                SessionManager._active_scenes.discard(scene.name)
+                SessionManager._active_scenes[scene.name] = key
 
     # ========================================================================
     # Run state (a backend run spans turns)
@@ -181,12 +189,14 @@ class SessionManager:
         return scene is not None and getattr(scene, 'mixie_run_open', False) is True
 
     @staticmethod
-    def set_run(scene, run_id: str, open: bool) -> None:
+    def set_run(scene, run_id: str, open: bool, *, notify: bool = False) -> None:
         """Single writer of the run state. Must be called from the main thread.
 
         ``open=True`` records ``run_id`` and keeps the scene active for worker
         scripts even when its turn is IDLE; ``open=False`` closes it (the id
         is dropped — a closed run is never addressed again).
+        ``notify=True`` (the run finished) plays the completion sound; Stop,
+        cancel, New Chat and every other close stay silent.
         """
         if not scene or not hasattr(scene, 'mixie_run_open'):
             return
@@ -209,9 +219,13 @@ class SessionManager:
             # the settle while the run is open).
             try:
                 from mixar.modules.agent_panel.core.cards import settle_running
-                settle_running()
+                settle_running(scene=scene)
             except Exception:  # noqa: BLE001 — the panel never blocks the run
                 pass
+            if notify:
+                from .completion_sound import play_completion_sound
+                play_completion_sound()
+            SessionManager._turn_eased(scene)
         if changed and logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 f"RUN [{scene.name}]: {'open' if open else 'closed'} {run_id[:8]}"
@@ -240,19 +254,10 @@ class SessionManager:
 
     @property
     def instance_id(self) -> str:
-        """Get the Blender instance ID (generated lazily on first access)."""
+        """Get the process identity, restoring its RNA mirror after file loads."""
         import bpy
-        wm = bpy.context.window_manager
-        if not wm:
-            logger.debug("No WindowManager context available")
-            return ""
-        if not hasattr(wm, 'mixie_instance_id'):
-            logger.warning("mixie_instance_id property not registered yet")
-            return ""
-        if not wm.mixie_instance_id:
-            wm.mixie_instance_id = str(uuid.uuid4())
-            logger.debug(f"Generated instance_id: {wm.mixie_instance_id[:8]}...")
-        return wm.mixie_instance_id
+        from mixar.modules.common.utils.process_identity import instance_id
+        return instance_id(bpy.context.window_manager)
 
     # ========================================================================
     # Session Lifecycle (scene-explicit)
@@ -364,18 +369,56 @@ class SessionManager:
     # ========================================================================
 
     @classmethod
-    def has_active_session(cls) -> bool:
-        """Check if any scene has an active agent session. Thread-safe.
+    def has_active_session(cls, session_id: str = "") -> bool:
+        """Is THIS chat session (or, with no id, any session) active? Thread-safe.
 
         Safe to call from any thread (WebSocket, socket background).
         Used by connection_manager.on_script_execute to gate tool execution.
 
+        Args:
+            session_id: the request's chat session. Empty, ``agent:<conn>`` or
+                ``agentlane:<token>`` (a worker lane; its parent is resolved on
+                the main thread by the executor) fall back to "any session".
+
         Returns:
-            True if at least one scene is BUSY/MODIFYING/AWAITING_INPUT or
+            True if the session's scene is BUSY/MODIFYING/AWAITING_INPUT or
             owns an open run (its workers build while the orchestrator idles)
         """
         with cls._active_scenes_lock:
-            return len(cls._active_scenes) > 0
+            if not session_id or session_id.startswith(("agent:", "agentlane:")):
+                return len(cls._active_scenes) > 0
+            return session_id in cls._active_scenes.values()
+
+    @classmethod
+    def prune_missing_scenes(cls, scene_names=None) -> list:
+        """Drop ``_active_scenes`` entries whose scene no longer exists.
+
+        Entries are otherwise removed only by ``set_state`` / ``set_run`` on a
+        live scene. A scene deleted while BUSY through any other path (the
+        Outliner, ``bpy.data.scenes.remove`` in a script, an undo past its
+        creation) never reaches IDLE, and a stale entry would report "an
+        agent is still running" forever — blocking checkpoint restore and
+        re-raising the undo banner. Main thread only (reads ``bpy.data``
+        unless ``scene_names`` is given). Returns the pruned names.
+        """
+        if scene_names is None:
+            try:
+                import bpy
+                scene_names = {s.name for s in bpy.data.scenes}
+            except Exception:  # noqa: BLE001
+                return []
+        names = set(scene_names)
+        with cls._active_scenes_lock:
+            gone = [name for name in cls._active_scenes if name not in names]
+            for name in gone:
+                cls._active_scenes.pop(name, None)
+        return gone
+
+    @classmethod
+    def active_session_ids(cls) -> list:
+        """Session ids with a live turn or open run. Thread-safe."""
+        with cls._active_scenes_lock:
+            return [sid for sid in cls._active_scenes.values() if sid]
 
     # States a transport (WebSocket) drop may downgrade to OFFLINE. The active
     # turn states — BUSY / MODIFYING / AWAITING_INPUT — are deliberately

@@ -20,13 +20,18 @@
 #include <climits>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "MEM_guardedalloc.h"
 
-#include "BLI_listbase.h"
-#include "BLI_string_utf8.h"
-#include "BLI_utildefines.h"
+#include "BLI_listbase.hh"
+#include "BLI_string_utf8.hh"
+#include "BLI_utildefines.hh"
+
+#include "BLT_translation.hh"
 
 #include "BKE_context.hh"
 #include "BKE_global.hh"
@@ -42,7 +47,11 @@
 #include "WM_keymap.hh"
 #include "WM_types.hh"
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
+
+#include "agent_ui_model_card.hh"
+#include "agent_ui_engine.hh"
+#include "agent_ui_provider.hh"
 
 #include "UI_interface.hh"
 #include "UI_resources.hh"
@@ -61,8 +70,8 @@
 #include "GPU_immediate_util.hh"
 #include "GPU_matrix.hh"
 #include "UI_view2d.hh"
-#include "BLI_string.h"
-#include "BLI_time.h"
+#include "BLI_string.hh"
+#include "BLI_time.hh"
 
 #include "BLF_api.hh"
 
@@ -165,6 +174,20 @@ namespace blender {
  * island's rounded corners are not clipped square by a tighter frame. */
 #define AGENT_BUBBLE_CORNER_RADIUS 14.0f
 
+#ifdef __linux__
+extern "C" void Mixar_WindowSetCustomDecoration(void *window_handle, int width, int height, float radius);
+extern "C" bool Mixar_WindowBeginNativeDrag(void *window_handle);
+extern "C" bool Mixar_WindowUpdateNativeDrag(void *window_handle);
+extern "C" bool Mixar_WindowEndNativeDrag(void *window_handle);
+extern "C" bool Mixar_WindowSetNativeSize(void *window_handle, int width, int height);
+extern "C" bool Mixar_WindowBeginNativeResize(void *window_handle, int edges);
+extern "C" bool Mixar_WindowGetContentSize(void *window_handle, int *width, int *height);
+extern "C" void Mixar_WindowGetContentPixelSize(void *window_handle, int *width, int *height);
+extern "C" void Mixar_WindowForceSize(void *window_handle, int width, int height);
+extern "C" void Mixar_WindowSetMinContentSize(void *window_handle, int width, int height);
+extern "C" void Mixar_WindowMakeKey(void *window_handle);
+#endif
+
 /* Mixar overlay functions — see GHOST_SystemCocoa.mm (macOS) and
  * GHOST_SystemWin32.cc (Windows). Declared here as extern "C" so we
  * don't need a fresh GHOST header just for these (the editor build
@@ -232,6 +255,7 @@ extern "C" void Mixar_WindowAnimateAlphaTo(
     void *window_handle, float target_alpha, float duration);
 extern "C" void Mixar_WindowSetAlpha(void *window_handle, float alpha);
 extern "C" void Mixar_WindowMakeKey(void *window_handle);
+extern "C" void Mixar_AppActivate(void *window_handle);
 extern "C" void Mixar_WindowMarkAsFloatingDock(void *window_handle);
 extern "C" void Mixar_DispatchMainAfter(float delay_seconds,
                                         void (*callback)(void *),
@@ -264,7 +288,10 @@ void agent_bubble_replace_frost_wash(const rctf *rect, const float rgba[4])
 static void agent_bubble_island_panel_color(float r_rgba[4])
 {
   if (agent_bubble_island_bed_is_transparent()) {
-    const float wash[4] = AGENT_COL_GLASS_WASH;
+    float wash[4] = AGENT_COL_GLASS_WASH;
+#if defined(WIN32) || defined(__linux__)
+    agent_bubble_composited_island_wash(wash);
+#endif
     r_rgba[0] = wash[0] * wash[3];
     r_rgba[1] = wash[1] * wash[3];
     r_rgba[2] = wash[2] * wash[3];
@@ -275,7 +302,12 @@ static void agent_bubble_island_panel_color(float r_rgba[4])
   r_rgba[0] = surface[0];
   r_rgba[1] = surface[1];
   r_rgba[2] = surface[2];
+#ifdef WIN32
+  /* Opaque fallback, including Windows High Contrast. Canvas alpha would expose the host. */
+  r_rgba[3] = 1.0f;
+#else
   r_rgba[3] = surface[3];
+#endif
 }
 
 /* Agent transcript callbacks live in bf_editor_space_mixie_chat with the
@@ -354,7 +386,7 @@ static void *g_bubble_ghostwin = nullptr;
 static void *g_pill_ghostwin = nullptr;
 /* One-shot: has this bubble already been grown to make room for a
  * conversation? Reset when the bubble window closes. */
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
 static void agent_bubble_request_resize(const bContext *C, int target_height, int height_floor);
 #endif
 static bool g_bubble_grown_for_chat = false;
@@ -363,6 +395,21 @@ static bool g_bubble_minimised = false;
 static uintptr_t g_bubble_motion_generation = 0;
 static bool g_bubble_minimise_pending = false;
 static bool g_bubble_expanded = false;
+#ifdef __linux__
+/* Wayland resize/configure delivery is asynchronous. Coalesce rapid mode
+ * changes and keep the last requested geometry until it settles. */
+static int g_linux_transition_width = 0, g_linux_transition_height = 0;
+static int g_linux_transition_stable_ticks = 0;
+static void linux_bubble_sync_transition(bContext *C);
+static void linux_bubble_track_geometry(int width, int height)
+{
+  g_linux_transition_width = (WM_capabilities_flag() & WM_CAPABILITY_WINDOW_POSITION) ? 0 : width;
+  g_linux_transition_height = height;
+  g_linux_transition_stable_ticks = 0;
+}
+
+#endif
+
 static bool g_bubble_had_pending_attachments = false;
 static int g_bubble_last_min_height = 0;
 
@@ -493,14 +540,15 @@ static void agent_bubble_island_controls_header(const bContext *C,
     const char *value;
     const char *tip;
   } tab_buttons[] = {
-      {AGENT_TAB_AGENT, "AGENT", "Agent chat"},
-      {AGENT_TAB_3D, "THREE_D", "3D generation"},
-      {AGENT_TAB_IMAGE, "IMAGE", "Image generation"},
-      {AGENT_TAB_VIDEO, "VIDEO", "Video generation"},
-      {AGENT_TAB_SPLAT, "SPLAT", "Gaussian Splat world generation"},
+      {AGENT_TAB_AGENT, "AGENT", N_("Agent chat")},
+      {AGENT_TAB_3D, "THREE_D", N_("3D generation")},
+      {AGENT_TAB_IMAGE, "IMAGE", N_("Image generation")},
+      {AGENT_TAB_VIDEO, "VIDEO", N_("Video generation")},
+      {AGENT_TAB_SPLAT, "SPLAT", N_("Gaussian Splat world generation")},
+      {AGENT_TAB_ADDON, "ADDON", N_("Build a Blender add-on with the agent")},
       {AGENT_TAB_GENERATIONS, "GENERATIONS",
-       "Your generations and connected asset libraries"},
-      {AGENT_TAB_QUEUE, "QUEUE", "Generation queue"},
+       N_("Your generations and connected asset libraries")},
+      {AGENT_TAB_QUEUE, "QUEUE", N_("Generation queue")},
   };
   for (const auto &tb : tab_buttons) {
     if (layout->pad) {
@@ -515,10 +563,10 @@ static void agent_bubble_island_controls_header(const bContext *C,
      * falls through to the window drag. Keep a real button that refuses. */
     if ((state->scribble_armed || state->voice_listening) && state->active_tab != tb.tab) {
       const char *locked_tip = (state->scribble_armed && state->voice_listening) ?
-                                   "Finish sketching or dictating before switching tabs" :
+                                   TIP_("Finish sketching or dictating before switching tabs") :
                                state->scribble_armed ?
-                                   "Finish sketching before switching tabs" :
-                                   "Finish dictating before switching tabs";
+                                   TIP_("Finish sketching before switching tabs") :
+                                   TIP_("Finish dictating before switching tabs");
       uiDefButO(block, ui::ButtonType::But, "mixar.bubble_tab_locked",
                 blender::wm::OpCallContext::InvokeDefault, "",
                 bx, by, bw, bh, locked_tip);
@@ -526,7 +574,7 @@ static void agent_bubble_island_controls_header(const bContext *C,
     }
     ui::Button *but = uiDefButO(block, ui::ButtonType::But, "wm.context_set_enum",
                            blender::wm::OpCallContext::InvokeDefault, "",
-                           bx, by, bw, bh, tb.tip);
+                           bx, by, bw, bh, TIP_(tb.tip));
     if (but) {
       PointerRNA *op_ptr = ui::button_operator_ptr_ensure(but);
       RNA_string_set(op_ptr, "data_path", "window_manager.mixar_bubble_tab");
@@ -534,33 +582,38 @@ static void agent_bubble_island_controls_header(const bContext *C,
     }
   }
 
-  if (state->active_tab == AGENT_TAB_AGENT) {
+  if (agent_ui_tab_shows_chat(AgentTabId(state->active_tab))) {
     if (state->handwriting_available) {
       agent_bubble_rect_to_region(region, layout->hdr_handwriting, &bx, &by, &bw, &bh);
       uiDefButO(block, ui::ButtonType::But, "mixie_chat.ink_toggle",
                 blender::wm::OpCallContext::InvokeDefault,
                 "", bx, by, bw, bh,
-                state->ink_visible ? "Return to typing; keep viewport annotations" :
-                                     "Open handwriting to turn written words into prompt text");
+                state->ink_visible ?
+                    TIP_("Return to typing; keep viewport annotations") :
+                    TIP_("Open handwriting to turn written words into prompt text"));
     }
     agent_bubble_rect_to_region(region, layout->hdr_history, &bx, &by, &bw, &bh);
     uiDefButO(block, ui::ButtonType::But, "mixie_chat.show_history",
               blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-              "Chat history");
+              TIP_("Chat history"));
     agent_bubble_rect_to_region(region, layout->hdr_new_chat, &bx, &by, &bw, &bh);
     uiDefButO(block, ui::ButtonType::But, "mixie_chat.new_session",
               blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-              "New chat");
+              TIP_("New chat"));
     /* Turn checkpoints: the Python menu lists the snapshots taken before
      * each turn of this chat; a row restores scene and chat to that point. */
     agent_bubble_rect_to_region(region, layout->hdr_checkpoints, &bx, &by, &bw, &bh);
     uiDefButO(block, ui::ButtonType::But, "mixie_chat.show_checkpoints",
               blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-              "Checkpoints — go back to an earlier turn of this chat");
+              TIP_("Checkpoints — go back to an earlier turn of this chat"));
     agent_bubble_rect_to_region(region, layout->hdr_rules, &bx, &by, &bw, &bh);
     uiDefButO(block, ui::ButtonType::But, "mixie_chat.add_rules",
               blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-                  "Rules — edit project and global rules for the agent");
+                  TIP_("Rules — edit project and global rules for the agent"));
+    agent_bubble_rect_to_region(region, layout->hdr_scenes, &bx, &by, &bw, &bh);
+    uiDefButO(block, ui::ButtonType::But, "mixie_chat.show_scene_tabs",
+              blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
+              TIP_("Scene tabs — this chat's scene; jump to another tab or open a new one"));
   }
   ui::block_end(C, block);
   ui::block_draw(C, block);
@@ -621,21 +674,29 @@ static void agent_bubble_island_controls_bottom(const bContext *C,
                                  &scene_ptr, "mixie_chat_input", -1, 0.0f, 0.0f,
                                  nullptr);
     if (input_but) {
+      /* Keep the inset composer charcoal even while native text editing selects it. */
+      ui::button_color_set(input_but, ui::theme::theme_get()->space_mixie_chat.chat_input_bg);
       /* Placeholder on the BUTTON: painting it separately put the ghost text at
        * the artboard's x while Blender drew the caret at the field's own text
        * origin — two places for one thing. */
       ui::button_placeholder_set(input_but, state->placeholder);
-      ui::button_flag2_enable(input_but, ui::BUT2_ACTIVATE_ON_INIT_NO_SELECT);
+      ui::button_flag_enable(input_but, ui::BUT_ACTIVATE_ON_INIT_NO_SELECT);
       ui::button_flag_enable(input_but, ui::BUT_TEXTEDIT_UPDATE);
+      /* Draft editing has its own native text undo. Committing even an
+       * untouched auto-focused field must not push document undo: opening
+       * Checkpoints would otherwise look like a scene edit after restore. */
+      ui::button_flag_disable(input_but, ui::BUT_UNDO);
     }
   }
 
   agent_bubble_rect_to_region(region, layout->chip_upload, &bx, &by, &bw, &bh);
-  /* Same operator the old chat footer's attach button used —
-   * `mixie_chat.add_image` opens nothing on its own. */
-  uiDefButO(block, ui::ButtonType::But, "mixie_chat.add_image_from_file",
+  /* A small menu (context_folder/ui/menus/attach_menu.py): any files through
+   * `mixie_chat.add_image_from_file` (images become pills, models import,
+   * everything else becomes a context-file chip), or a folder the agent uses
+   * as context. Dropping a file on the island still attaches it. */
+  uiDefButO(block, ui::ButtonType::But, "mixie_chat.attach",
             blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-            "Attach a reference image");
+            TIP_("Attach files or a folder the agent can use as context"));
 
   /* --- Scribble chips, right of Upload ---
    * The same operators the chat header binds (space_mixie_chat/ui/header.py):
@@ -647,16 +708,16 @@ static void agent_bubble_island_controls_bottom(const bContext *C,
     uiDefButO(block, ui::ButtonType::But, "mixar.scribble_toggle",
               blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
               state->scribble_armed ?
-                  "Finish drawing and show the sketch preview in chat (Esc). Add instructions, then Send" :
-                  "Draw what to build or circle what to change. Click Done to preview, then Send");
+                  TIP_("Finish drawing and show the sketch preview in chat (Esc). Add instructions, then Send") :
+                  TIP_("Draw what to build or circle what to change. Click Done to preview, then Send"));
 
     if (state->scribble_armed || state->mark_count > 0) {
       agent_bubble_rect_to_region(region, layout->chip_reading, &bx, &by, &bw, &bh);
       ui::Button *reading_but = uiDefButO(
           block, ui::ButtonType::But, "wm.context_menu_enum",
           blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-          "Draw to build creates the shape you sketch. Point to edit shows where "
-          "to apply your chat instructions. Tab switches while drawing");
+          TIP_("Draw to build creates the shape you sketch. Point to edit shows where "
+               "to apply your chat instructions. Tab switches while drawing"));
       if (reading_but) {
         PointerRNA *op_ptr = ui::button_operator_ptr_ensure(reading_but);
         RNA_string_set(op_ptr, "data_path", "window_manager.mixar_mark_intent");
@@ -666,7 +727,7 @@ static void agent_bubble_island_controls_bottom(const bContext *C,
         agent_bubble_rect_to_region(region, layout->chip_clear, &bx, &by, &bw, &bh);
         uiDefButO(block, ui::ButtonType::But, "mixar.scribble_mark_clear",
                   blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
-                  "Discard the unsent drawing and its preview");
+                  TIP_("Discard the unsent drawing and its preview"));
       }
     }
   }
@@ -679,10 +740,10 @@ static void agent_bubble_island_controls_bottom(const bContext *C,
     uiDefButO(block, ui::ButtonType::But, "mixie_chat.voice_toggle",
               blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
               state->voice_capturing ?
-                  "Stop dictating and insert the words (or release Option/Alt). Shift-click cancels" :
+                  TIP_("Stop dictating and insert the words (or release Option/Alt). Shift-click cancels") :
               state->voice_listening ?
-                  "Click to cancel voice input" :
-                  "Hold left Option (Mac) or left Alt (Windows) in a text field to dictate, release to finish. Click to start or stop; Shift-click cancels");
+                  TIP_("Click to cancel voice input") :
+                  TIP_("Hold left Option (Mac) or left Alt (Windows) in a text field to dictate, release to finish. Click to start or stop; Shift-click cancels"));
   }
 
   /* --- Auto, right of Voice ---
@@ -693,39 +754,18 @@ static void agent_bubble_island_controls_bottom(const bContext *C,
   uiDefButO(block, ui::ButtonType::But, "mixie_chat.toggle_auto_mode",
             blender::wm::OpCallContext::InvokeDefault, "", bx, by, bw, bh,
             state->auto_mode ?
-                "Auto mode is on: the agent decides open choices itself and never asks. "
-                "Click to let it ask again" :
-                "Auto mode: the agent decides open choices itself instead of asking you, "
-                "and lists its decisions in the summary");
+                TIP_("Auto mode is on: the agent decides open choices itself and never asks. "
+                     "Click to let it ask again") :
+                TIP_("Auto mode: the agent decides open choices itself instead of asking you, "
+                     "and lists its decisions in the summary"));
 
-  /* --- Model, right of Auto ---
-   * Pops the Python menu that owns the whole picker (catalog projection,
-   * preference state, the PUT); C++ only draws the chip and reads the
-   * WindowManager mirror. A pulldown is anchored to this chip. A free popup
-   * opened downward from the cursor on this bottom row, and its last item
-   * covered Upload Reference. The chip is absent until the Python half
-   * registers the mirror, and an empty rect means the width budget dropped it. */
-  if (state->model_available && BLI_rctf_size_x(&layout->chip_model) > 0.0f) {
-    agent_bubble_rect_to_region(region, layout->chip_model, &bx, &by, &bw, &bh);
-    uiDefMenuBut(
-        block,
-        [](bContext *C, ui::Layout *menu_layout, void * /*arg*/) {
-          MenuType *mt = WM_menutype_find("MIXIE_CHAT_MT_agent_model", false);
-          if (mt != nullptr) {
-            ui::menutype_draw(C, mt, menu_layout);
-          }
-        },
-        nullptr,
-        "",
-        bx,
-        by,
-        bw,
-        bh,
-        state->model_byok_active ?
-            "Your own API key is in use, and it decides the model. Open this menu "
-            "and pick \"Change or remove my API key\" to choose a hosted model again" :
-            "Choose which model the agent runs on");
-  }
+  /* --- The model chip, right of Auto: one button opening the model card ---
+   * (agent_ui_provider.cc). Absent until the Python half registers the
+   * mirror; an empty rect means the budget dropped it. */
+  agent_bubble_provider_buttons(C, block, region, *layout, *state);
+  /* The engine chip, right of the model chip: one button opening the engine
+   * card (agent_ui_engine.cc). */
+  agent_bubble_engine_buttons(C, block, region, *layout, *state);
 
   if (!agent_bubble_references_visible(C)) {
     agent_bubble_send_button(C, region, block, *layout, *state);
@@ -809,11 +849,27 @@ bool ED_agent_bubble_is_attachment_destination(const wmWindow *window)
          window->runtime->ghostwin == (g_bubble_minimised ? g_pill_ghostwin : g_bubble_ghostwin);
 }
 
-bool ED_agent_bubble_is_resting_pill(const bContext *C)
+bool agent_bubble_is_resting_pill_window(const wmWindow *win)
 {
-  const wmWindow *win = CTX_wm_window(C);
   return g_bubble_minimised && win && g_pill_ghostwin &&
          win->runtime->ghostwin == g_pill_ghostwin;
+}
+
+bool ED_agent_bubble_is_resting_pill(const bContext *C)
+{
+  return agent_bubble_is_resting_pill_window(CTX_wm_window(C));
+}
+
+bool ED_agent_bubble_is_minimised_window(const wmWindow *window)
+{
+#if defined(__APPLE__) || defined(_WIN32)
+  return g_bubble_minimised && window && window->runtime->ghostwin &&
+         window->runtime->ghostwin == g_bubble_ghostwin &&
+         window->runtime->ghostwin != g_pill_ghostwin;
+#else
+  (void)window;
+  return false;
+#endif
 }
 
 void agent_bubble_return_key_to_host()
@@ -872,7 +928,10 @@ static void agent_bubble_fill_region_backdrop(const ARegion *region)
   r.ymax = float(BLI_rcti_size_y(&region->winrct) + 1);
   if (agent_bubble_island_bed_is_transparent()) {
     /* A replacement bed, unlike alpha blending, must premultiply itself. */
-    const float wash[4] = AGENT_COL_GLASS_WASH;
+    float wash[4] = AGENT_COL_GLASS_WASH;
+#if defined(WIN32) || defined(__linux__)
+    agent_bubble_composited_island_wash(wash);
+#endif
     agent_bubble_replace_frost_wash(&r, wash);
     return;
   }
@@ -896,7 +955,7 @@ static void agent_bubble_clear_chat_layout_cache(const bContext *C)
   if (!area || area->spacetype != SPACE_AGENT_BUBBLE) {
     return;
   }
-  if (SpaceMixieChat *smixie = static_cast<SpaceMixieChat *>(area->spacedata.first)) {
+  if (SpaceMixieChat *smixie = area->spacedata.first_as<SpaceMixieChat>()) {
     mixie_chat_clear_layout_cache(smixie);
   }
 }
@@ -1012,7 +1071,7 @@ static void agent_bubble_rect_to_region(const ARegion *region,
 /* Defined further down, next to the other window-sizing helpers; the island's
  * layout pass needs it before that point. */
 static void bubble_force_size_and_refresh(bContext *C, void *ghostwin, int width, int height);
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
 static void bubble_sync_wm_window_size(bContext *C,
                                        void *ghostwin,
                                        int fallback_width,
@@ -1064,7 +1123,7 @@ static void agent_bubble_island_region_layout(const bContext *C, ARegion * /*reg
                             mixie_chat_history_read_visible(CTX_wm_manager(C));
   if ((has_conversation || overlay_open) && !g_bubble_grown_for_chat && !g_bubble_pad_active) {
     g_bubble_grown_for_chat = true;
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
     const int floor = AGENT_BUBBLE_DEFAULT_HEIGHT + AGENT_BUBBLE_TRANSCRIPT_HEIGHT;
     if (win->sizey < floor) {
       agent_bubble_request_resize(C, floor, floor);
@@ -1096,11 +1155,12 @@ static void agent_bubble_island_region_draw(const bContext *C, ARegion *region)
     return;
   }
 
-  /* Queue tab: the card shows the unified job queue instead of the chat. */
+  /* Pane tabs: the card shows the queue / a generation pane instead of the
+   * chat (Agent and Add-on both take the chat path below). */
   {
     AgentIslandState tab_probe;
     agent_ui_state_gather(C, &tab_probe);
-    if (tab_probe.active_tab != AGENT_TAB_AGENT) {
+    if (!agent_ui_tab_shows_chat(AgentTabId(tab_probe.active_tab))) {
       /* The transcript is not drawn below, so its per-message rects would
        * otherwise stay live over the pane that replaced it — the chat's hit
        * tests are a CACHE, not a re-derivation, and every one of them walks
@@ -1216,6 +1276,10 @@ static void agent_bubble_island_region_draw(const bContext *C, ARegion *region)
   if (draw_chat || mixie_chat_rules_read_visible(CTX_wm_manager(C)) ||
       mixie_chat_history_read_visible(CTX_wm_manager(C)))
   {
+#if defined(WIN32) || defined(__linux__)
+    const float transcript_wash[4] = AGENT_COL_GLASS_WASH;
+    agent_bubble_composited_transcript_color(panel_bg, transcript_wash);
+#endif
     mixie_chat_set_bg_override(panel_bg);
     mixie_chat_main_region_draw(C, region);
     mixie_chat_clear_bg_override();
@@ -1302,8 +1366,10 @@ static void agent_bubble_island_region_draw(const bContext *C, ARegion *region)
                                      nullptr);
         if (input_but) {
           ui::button_placeholder_set(input_but, empty_probe.placeholder);
-          ui::button_flag2_enable(input_but, ui::BUT2_ACTIVATE_ON_INIT_NO_SELECT);
+          ui::button_flag_enable(input_but, ui::BUT_ACTIVATE_ON_INIT_NO_SELECT);
           ui::button_flag_enable(input_but, ui::BUT_TEXTEDIT_UPDATE);
+          /* Drafts use native text undo, never the document's undo stack. */
+          ui::button_flag_disable(input_but, ui::BUT_UNDO);
           /* Emboss is required for clicks, but its default inner is opaque
            * #121212. When frost is showing, recolour the chrome as a wash
            * (but->col[3] == 0 means "no override", so this cannot be 0). */
@@ -1404,7 +1470,7 @@ static void agent_bubble_sync_chrome_sizes(const bContext *C)
   /* Non-Agent tabs draw their entire pane inside the WINDOW region — panes
    * like the 3D tab pin rows to the panel FOOT, which the Agent tab's TOOLS
    * band would clip — so TOOLS keeps only the card-foot sliver there. */
-  const bool agent_tab_active = (tab_probe.active_tab == AGENT_TAB_AGENT);
+  const bool agent_tab_active = agent_ui_tab_shows_chat(AgentTabId(tab_probe.active_tab));
   const bool wants_input_strip = has_conversation || tab_probe.ink_visible;
   if (wants_input_strip) {
     const int native_w = WM_window_native_pixel_x(win);
@@ -1455,6 +1521,10 @@ static void agent_bubble_composer_region_layout(const bContext *C, ARegion * /*r
 
 static void agent_bubble_composer_region_draw(const bContext *C, ARegion *region)
 {
+  /* The model chip re-records its rect below only when this draw paints it;
+   * every other draw (pill, another tab, a failed begin) leaves the anchor
+   * invalid, so an open model card closes on its next tick. */
+  agent_model_card_anchor(CTX_wm_window(C), rctf{}, 0.0f, false);
   if (agent_bubble_window_is_pill(C)) {
     return;
   }
@@ -1466,7 +1536,7 @@ static void agent_bubble_composer_region_draw(const bContext *C, ARegion *region
   }
   agent_ui_draw_island(region, &layout, &state);
   agent_bubble_island_end();
-  if (state.active_tab == AGENT_TAB_AGENT) {
+  if (agent_ui_tab_shows_chat(AgentTabId(state.active_tab))) {
     agent_bubble_island_controls_bottom(C, region, &layout, &state);
 
     if (state.ink_visible) {
@@ -1504,7 +1574,7 @@ static int agent_bubble_height_floor_for_attachments(const int attachment_count)
          ((attachment_count > 0) ? AGENT_BUBBLE_ATTACHMENT_HEIGHT_DELTA : 0);
 }
 
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
 static AgentBubbleSize bubble_fit_to_host(int width, int height)
 {
   AgentBubbleSize host{};
@@ -1621,7 +1691,7 @@ static void bubble_write_window_size(bContext *C,
     if (screen == nullptr) {
       return;
     }
-    ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+    ScrArea *area = screen->areabase.first_as<ScrArea>();
     if (area == nullptr) {
       return;
     }
@@ -1733,7 +1803,7 @@ static void agent_bubble_request_resize(const bContext *C, int target_height, in
 static void agent_bubble_footer_region_listener(const wmRegionListenerParams *params)
 {
   agent_bubble_glass_region_listener(params);
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
   if (g_bubble_pending_resize_height <= 0) {
     return;
   }
@@ -1772,7 +1842,12 @@ static int agent_bubble_pending_attachment_count(const bContext *C)
   if (attachments_prop == nullptr) {
     return 0;
   }
-  return RNA_property_collection_length(&scene_ptr, attachments_prop);
+  /* Attached context folders and files show as chips in the same reference column. */
+  PropertyRNA *folders_prop = RNA_struct_find_property(&scene_ptr, "mixie_context_folders");
+  PropertyRNA *files_prop = RNA_struct_find_property(&scene_ptr, "mixie_context_files");
+  return RNA_property_collection_length(&scene_ptr, attachments_prop) +
+         (folders_prop ? RNA_property_collection_length(&scene_ptr, folders_prop) : 0) +
+         (files_prop ? RNA_property_collection_length(&scene_ptr, files_prop) : 0);
 }
 
 static int agent_bubble_collapsed_height_for_current_attachments(const bContext *C)
@@ -1861,7 +1936,7 @@ static void pill_set_size(bContext *C, int width, int height, float radius)
     if (screen == nullptr) {
       break;
     }
-    ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+    ScrArea *area = screen->areabase.first_as<ScrArea>();
     if (area == nullptr) {
       break;
     }
@@ -2258,10 +2333,14 @@ static void agent_bubble_pad_apply(bContext *C)
   /* Flag first: the per-frame constraint sync stands down on it. */
   g_bubble_pad_active = true;
 
-  /* The pad has no tab strip, so the card must be showing the chat. */
+  /* The pad has no tab strip, so the card must be showing the chat. A chat
+   * tab already showing it (Agent, Add-on) is kept — forcing Agent here would
+   * leave the Add-on tab's scene mode without its tab. */
   if (wmWindowManager *wm = CTX_wm_manager(C)) {
     PointerRNA wm_ptr = RNA_id_pointer_create(&wm->id);
-    if (RNA_struct_find_property(&wm_ptr, "mixar_bubble_tab")) {
+    if (RNA_struct_find_property(&wm_ptr, "mixar_bubble_tab") &&
+        !ED_agent_bubble_tab_shows_chat(C, true))
+    {
       RNA_enum_set_identifier(C, &wm_ptr, "mixar_bubble_tab", "AGENT");
     }
   }
@@ -2345,7 +2424,7 @@ static bool agent_bubble_repair_existing_windows(bContext *C)
       continue;
     }
 
-    ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+    ScrArea *area = screen->areabase.first_as<ScrArea>();
     if (area == nullptr || area->spacetype != SPACE_AGENT_BUBBLE) {
       continue;
     }
@@ -2502,6 +2581,9 @@ void ED_agent_bubble_windows_closed()
   g_bubble_minimise_pending = false;
   g_bubble_grown_for_chat = false;
   g_bubble_ghostwin = nullptr;
+#ifdef __linux__
+  g_linux_transition_width = 0;
+#endif
   g_pill_ghostwin = nullptr;
   g_bubble_minimised = false;
   g_bubble_expanded = false;
@@ -2536,8 +2618,12 @@ void ED_agent_bubble_window_freed(const void *ghostwin)
   if (ghostwin == g_bubble_ghostwin) {
     ++g_bubble_motion_generation;
     g_bubble_minimise_pending = false;
+    g_bubble_grown_for_chat = false;
     g_bubble_seat_valid = false;
     g_bubble_ghostwin = nullptr;
+#ifdef __linux__
+    g_linux_transition_width = 0;
+#endif
     g_bubble_minimised = false;
     g_bubble_expanded = false;
     g_bubble_pad_active = false;
@@ -2600,7 +2686,7 @@ static int agent_bubble_close_all_windows(bContext *C)
     }
     else {
       /* Fallback: pick the first remaining window. */
-      wmWindow *first = static_cast<wmWindow *>(wm->windows.first);
+      wmWindow *first = wm->windows.first_as<wmWindow>();
       if (first != nullptr && first->runtime->ghostwin != nullptr) {
         Mixar_WindowMakeKey(first->runtime->ghostwin);
       }
@@ -2795,7 +2881,7 @@ void agent_bubble_header_region_draw(const bContext *C, ARegion *region)
       agent_bubble_island_end();
       agent_bubble_island_controls_header(C, region, &layout, &state);
 
-      if (state.active_tab == AGENT_TAB_AGENT && state.ink_visible) {
+      if (agent_ui_tab_shows_chat(AgentTabId(state.active_tab)) && state.ink_visible) {
         mixie_chat_draw_ink_strokes_for_region(C, region);
       }
     }
@@ -2839,7 +2925,10 @@ void agent_bubble_header_region_draw(const bContext *C, ARegion *region)
   region_rect.ymin = 0.0f;
   region_rect.ymax = float(region->winy);
   /* Replace the complete region with the premultiplied native-frost wash. */
-  const float wash[4] = AGENT_COL_GLASS_WASH;
+  float wash[4] = AGENT_COL_GLASS_WASH;
+#if defined(WIN32) || defined(__linux__)
+  agent_bubble_composited_island_wash(wash);
+#endif
   const float bed[4] = {0.02f, 0.02f, 0.02f, 1.0f};
   if (agent_bubble_pill_bed_is_transparent()) {
     agent_bubble_replace_frost_wash(&region_rect, wash);
@@ -2868,11 +2957,6 @@ void agent_bubble_header_region_draw(const bContext *C, ARegion *region)
   else {
     agent_ui_cat_scheduler_forget(region);
   }
-
-  return;
-  /* Header TH_BACK resolves to ts->header from the Agent Bubble theme,
-   * so no manual override is needed here. */
-  ED_region_header(C, region);
 }
 
 /* Overlay pass — runs on EVERY window composite, drawing straight into the
@@ -2958,6 +3042,20 @@ static wmOperatorStatus agent_bubble_show_window_exec(bContext *C, wmOperator *o
     }
   }
 
+#ifdef __linux__
+  if (g_bubble_ghostwin) {
+    if (g_bubble_minimised && !start_minimised) {
+      return WM_operator_name_call(C, "MIXAR_OT_bubble_restore",
+                                   wm::OpCallContext::ExecDefault, nullptr, nullptr);
+    }
+    if (!start_minimised) {
+      Mixar_WindowMakeKey(g_bubble_ghostwin);
+      agent_bubble_composer_focus_request(C, g_bubble_ghostwin);
+    }
+    return OPERATOR_FINISHED;
+  }
+#endif
+
 #if defined(__APPLE__) || defined(_WIN32)
   if (!start_minimised && agent_bubble_repair_existing_windows(C)) {
     return OPERATOR_FINISHED;
@@ -3014,7 +3112,7 @@ static wmOperatorStatus agent_bubble_show_window_exec(bContext *C, wmOperator *o
   rect.ymax = agent_bubble_collapsed_height_for_current_attachments(C);
 
   wmWindow *win = WM_window_open(C,
-                                 "Agent Bubble",
+                                 IFACE_("Agent Bubble"),
                                  &rect,
                                  SPACE_AGENT_BUBBLE,
                                  /*toplevel=*/false,
@@ -3027,6 +3125,25 @@ static wmOperatorStatus agent_bubble_show_window_exec(bContext *C, wmOperator *o
     BKE_report(op->reports, RPT_ERROR, "Failed to open Agent Bubble window");
     return OPERATOR_CANCELLED;
   }
+
+#ifdef __linux__
+  g_bubble_ghostwin = win->runtime->ghostwin;
+  g_bubble_minimised = false;
+  g_bubble_grown_for_chat = false;
+  /* Below this floor the island can no longer draw usable controls. Enforce
+   * its usable size in the window manager itself, before interactive resizing. */
+  Mixar_WindowSetCustomDecoration(
+      win->runtime->ghostwin, AGENT_BUBBLE_MIN_WIDTH, AGENT_BUBBLE_DEFAULT_HEIGHT,
+      AGENT_BUBBLE_CORNER_RADIUS);
+  agent_bubble_glass_reset(win->runtime->ghostwin);
+  agent_bubble_glass_request(C, win->runtime->ghostwin, false);
+  WM_event_add_notifier(C, NC_SCREEN | NA_EDITED, nullptr);
+  if (start_minimised) {
+    return WM_operator_name_call(C, "MIXAR_OT_bubble_minimise",
+                                 wm::OpCallContext::ExecDefault, nullptr, nullptr);
+  }
+  agent_bubble_composer_focus_request(C, g_bubble_ghostwin);
+#endif
 
 #if defined(__APPLE__) || defined(_WIN32)
   if (win->runtime->ghostwin != nullptr) {
@@ -3172,7 +3289,7 @@ static wmOperatorStatus agent_bubble_show_window_exec(bContext *C, wmOperator *o
       pill_rect.ymax = AGENT_BUBBLE_PILL_HEIGHT;
 
       wmWindow *pill_win = WM_window_open(C,
-                                          "Agent Bubble Status",
+                                          IFACE_("Agent Bubble Status"),
                                           &pill_rect,
                                           SPACE_AGENT_BUBBLE,
                                           /*toplevel=*/false,
@@ -3190,7 +3307,7 @@ static wmOperatorStatus agent_bubble_show_window_exec(bContext *C, wmOperator *o
         bScreen *pill_screen = WM_window_get_active_screen(pill_win);
         if (pill_screen != nullptr) {
           ScrArea *pill_area = static_cast<ScrArea *>(
-              pill_screen->areabase.first);
+              pill_screen->areabase.first());
           if (pill_area != nullptr) {
             /* DELETE (don't just hide) the WINDOW + TOOLS regions on
              * the pill area.
@@ -3209,7 +3326,7 @@ static wmOperatorStatus agent_bubble_show_window_exec(bContext *C, wmOperator *o
              * sizey assignment below) covers the entire pill with a
              * single consistent background. */
             SpaceType *st = BKE_spacetype_from_id(SPACE_AGENT_BUBBLE);
-            ARegion *region = static_cast<ARegion *>(pill_area->regionbase.first);
+            ARegion *region = pill_area->regionbase.first_as<ARegion>();
             while (region != nullptr) {
               ARegion *next = region->next;
               if (region->regiontype == RGN_TYPE_WINDOW ||
@@ -3434,6 +3551,47 @@ void MIXAR_OT_agent_bubble_purge_windows(wmOperatorType *ot)
               INT_MAX);
 }
 
+/* Bring Mixar in front of every other application. The sign-in flow calls
+ * it (Python idname: mixar.activate_app) once a browser SSO login has
+ * SUCCEEDED, so the user lands back in the app they were signing into;
+ * it is never called on a failed or cancelled login. macOS activates the
+ * app, Windows foregrounds the main window, elsewhere it is a no-op
+ * (OPERATOR_CANCELLED, which the Python wrapper reads as "not done").
+ * Window order and the bubble's own activation rules are untouched. */
+static wmOperatorStatus mixar_activate_app_exec(bContext *C, wmOperator * /*op*/)
+{
+#if defined(__APPLE__) || defined(_WIN32)
+  wmWindowManager *wm = CTX_wm_manager(C);
+  wmWindow *win = CTX_wm_window(C);
+  if (win == nullptr && wm != nullptr) {
+    win = wm->windows.first_as<wmWindow>();
+  }
+  /* Walk up to the top-level window: a timer may run with a bubble or
+   * dialog window in context, and the foreground target is the main one. */
+  while (win != nullptr && win->parent != nullptr) {
+    win = win->parent;
+  }
+  void *ghostwin = nullptr;
+  if (win != nullptr && win->runtime != nullptr) {
+    ghostwin = win->runtime->ghostwin;
+  }
+  Mixar_AppActivate(ghostwin);
+  return OPERATOR_FINISHED;
+#else
+  UNUSED_VARS(C);
+  return OPERATOR_CANCELLED;
+#endif
+}
+
+void MIXAR_OT_activate_app(wmOperatorType *ot)
+{
+  ot->name = "Activate Mixar";
+  ot->idname = "MIXAR_OT_activate_app";
+  ot->description = "Bring Mixar in front of other applications";
+
+  ot->exec = mixar_activate_app_exec;
+}
+
 /** \} */
 
 /* -------------------------------------------------------------------- */
@@ -3465,15 +3623,50 @@ static wmOperatorStatus mixar_bubble_set_size_exec(bContext *C, wmOperator *op)
 #  ifdef __APPLE__
   Mixar_WindowOrderFront(win->runtime->ghostwin);
 #  endif
+#elif defined(__linux__)
+  if (g_bubble_minimised) {
+    return OPERATOR_CANCELLED;
+  }
+  const int target_width = std::max(width, AGENT_BUBBLE_MIN_WIDTH);
+  const int target_height = std::max(height, AGENT_BUBBLE_DEFAULT_HEIGHT);
+  if (!Mixar_WindowSetNativeSize(win->runtime->ghostwin, target_width, target_height)) {
+    return OPERATOR_CANCELLED;
+  }
+  linux_bubble_track_geometry(target_width, target_height);
 #else
-  /* Non-macOS: best-effort no-op for now. Windows / Linux GHOST
-   * doesn't have the same chrome-stripping pipeline as Cocoa, so
-   * resize would need its own platform implementation. */
   (void)width;
   (void)height;
 #endif
 
   return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus mixar_bubble_window_begin_resize_exec(bContext *C, wmOperator *op)
+{
+#ifdef __linux__
+  wmWindow *win = CTX_wm_window(C);
+  g_linux_transition_width = 0;
+  if (win && !g_bubble_minimised &&
+      win->runtime->ghostwin == g_bubble_ghostwin &&
+      Mixar_WindowBeginNativeResize(g_bubble_ghostwin, RNA_int_get(op->ptr, "edges")))
+  {
+    return OPERATOR_FINISHED;
+  }
+#endif
+  return OPERATOR_CANCELLED;
+}
+
+static void MIXAR_OT_bubble_window_begin_resize(wmOperatorType *ot)
+{
+  ot->name = "Resize Agent Window";
+  ot->idname = "MIXAR_OT_bubble_window_begin_resize";
+  ot->description = "Drag to resize the agent conversation";
+  ot->invoke = [](bContext *C, wmOperator *op, const wmEvent *) {
+    return mixar_bubble_window_begin_resize_exec(C, op);
+  };
+  ot->exec = mixar_bubble_window_begin_resize_exec;
+  ot->flag = OPTYPE_INTERNAL;
+  RNA_def_int(ot->srna, "edges", 10, 1, 10, "Edges", "Native resize edges", 1, 10);
 }
 
 void MIXAR_OT_bubble_set_size(wmOperatorType *ot)
@@ -3530,7 +3723,7 @@ static void agent_bubble_force_redraw(bContext *C)
       break;
     }
     ED_screen_refresh(C, wm, w);
-    ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
+    ScrArea *area = screen->areabase.first_as<ScrArea>();
     if (area != nullptr) {
       ED_area_tag_redraw(area);
     }
@@ -3580,11 +3773,10 @@ void MIXAR_OT_bubble_sync_attachment_size(wmOperatorType *ot)
 /** \name Begin Window-Drag Operator
  *
  * Python-callable wrapper around Mixar_WindowBeginDrag. The Python
- * drag modal calls this once on mouse-down — AppKit's
- * performWindowDragWithEvent: takes over from there and tracks the
- * drag natively until the user releases the mouse. Eliminates the
- * per-frame Python / bpy.ops overhead that made the previous
- * delta-based implementation laggy.
+ * drag modal calls this once on mouse-down; on macOS a native event
+ * monitor then moves the window on every left-drag event until the
+ * release (see GHOST_SystemCocoa.mm), with no per-frame Python or
+ * bpy.ops call.
  * \{ */
 
 /** Either half of Scribble is up: the viewport freeze (`wm.mixar_mark_armed`)
@@ -3609,6 +3801,31 @@ static bool agent_bubble_scribble_active(const bContext *C)
   return false;
 }
 
+static const ARegion *agent_bubble_header_for_drag(const bContext *C)
+{
+  const ARegion *region = CTX_wm_region(C);
+  if (region != nullptr && region->regiontype == RGN_TYPE_HEADER) {
+    return region;
+  }
+  /* Window-level LEFTMOUSE can arrive with a stale context region when
+   * the press is an XTest/XI2 synthetic event. Hit-test HEADER by the
+   * eventstate coordinate — the island header starts at the client top. */
+  ScrArea *area = CTX_wm_area(C);
+  wmWindow *win = CTX_wm_window(C);
+  if (area == nullptr || win == nullptr || win->runtime == nullptr ||
+      win->runtime->eventstate == nullptr)
+  {
+    return nullptr;
+  }
+  const int *xy = win->runtime->eventstate->xy;
+  for (ARegion &other : area->regionbase) {
+    if (other.regiontype == RGN_TYPE_HEADER && BLI_rcti_isect_pt_v(&other.winrct, xy)) {
+      return &other;
+    }
+  }
+  return nullptr;
+}
+
 static wmOperatorStatus mixar_bubble_window_begin_drag_exec(bContext *C, wmOperator * /*op*/)
 {
   wmWindow *win = CTX_wm_window(C);
@@ -3619,8 +3836,8 @@ static wmOperatorStatus mixar_bubble_window_begin_drag_exec(bContext *C, wmOpera
   /* Content owns text selection, scrolling and asset gestures. A press
    * passed through by a region handler must never turn into a window move.
    * The resting pill also uses HEADER, so its click/drag gesture is retained. */
-  const ARegion *region = CTX_wm_region(C);
-  if (region == nullptr || region->regiontype != RGN_TYPE_HEADER) {
+  const ARegion *region = agent_bubble_header_for_drag(C);
+  if (region == nullptr) {
     return OPERATOR_CANCELLED;
   }
 
@@ -3629,10 +3846,9 @@ static wmOperatorStatus mixar_bubble_window_begin_drag_exec(bContext *C, wmOpera
    * draggable button with WM_UI_HANDLER_CONTINUE (`ui_do_but_EXIT`) so a
    * region keymap can still select, which is the only reason that press ever
    * reaches the WINDOW-level LEFTMOUSE binding this operator hangs off. Taking
-   * it here hands the gesture to AppKit's native window drag, which swallows
-   * every following mouse-move, so the tile's asset drag never begins and the
-   * window moves instead. */
-  if (UI_mixar_region_active_but_is_draggable(CTX_wm_region(C))) {
+   * it here hands the gesture to the native window drag, so the tile's asset
+   * drag never begins and the window moves instead. */
+  if (UI_mixar_region_active_but_is_draggable(const_cast<ARegion *>(region))) {
     return OPERATOR_CANCELLED;
   }
 
@@ -3640,19 +3856,33 @@ static wmOperatorStatus mixar_bubble_window_begin_drag_exec(bContext *C, wmOpera
    * LEFTMOUSE that the ink handler did not BREAK — overlay not latched
    * yet, a HEADER press outside the docked-chat button band, select_text
    * PASS_THROUGH on empty canvas — reaches this WINDOW-level binding and
-   * AppKit's performWindowDragWithEvent: swallows the moves handwriting
+   * the native window drag would move the pad with the moves handwriting
    * needs. Stand down for the whole Scribble mode, same poll the pad uses. */
   if (mixie_chat_ink_read_visible(CTX_wm_manager(C))) {
     return OPERATOR_CANCELLED;
   }
 
+#ifdef __linux__
+  if (std::getenv("MIXAR_BUBBLE_DRAG_TRACE") && std::getenv("MIXAR_BUBBLE_DRAG_TRACE")[0] != '0') {
+    const wmEvent *event = win->runtime->eventstate;
+    fprintf(stderr,
+            "[mixar-bubble-drag] header hit winrct=%d,%d %dx%d event_xy=%d,%d\n",
+            region->winrct.xmin,
+            region->winrct.ymin,
+            BLI_rcti_size_x(&region->winrct) + 1,
+            BLI_rcti_size_y(&region->winrct) + 1,
+            event ? event->xy[0] : -1,
+            event ? event->xy[1] : -1);
+  }
+#endif
+
 #if defined(__APPLE__) || defined(_WIN32)
   if (win->runtime->ghostwin == g_pill_ghostwin) {
     /* Only the MINIMISED resting pill is movable. The small status pill
-     * above the open island is re-seated on the island's every move and
-     * resize (Mixar_WindowSetParent's observers), so a drag there would
-     * fight the anchor; refusing hands the gesture back to the Python op,
-     * which then treats it as neither a click nor a drag. */
+     * above the open island belongs to the island's top-left corner
+     * (Mixar_WindowSetParent's observers put it back there), so a drag
+     * there would fight the anchor; refusing hands the gesture back to the
+     * Python op, which then treats it as neither a click nor a drag. */
     if (!g_bubble_minimised) {
       return OPERATOR_CANCELLED;
     }
@@ -3672,6 +3902,10 @@ static wmOperatorStatus mixar_bubble_window_begin_drag_exec(bContext *C, wmOpera
     }
   }
   Mixar_WindowBeginDrag(win->runtime->ghostwin);
+#elif defined(__linux__)
+  if (!Mixar_WindowBeginNativeDrag(win->runtime->ghostwin)) {
+    return OPERATOR_CANCELLED;
+  }
 #endif
 
   return OPERATOR_FINISHED;
@@ -3694,6 +3928,10 @@ static wmOperatorStatus mixar_bubble_window_update_drag_exec(bContext *C,
   }
 #ifdef _WIN32
   Mixar_WindowUpdateDrag(win->runtime->ghostwin);
+#elif defined(__linux__)
+  if (!Mixar_WindowUpdateNativeDrag(win->runtime->ghostwin)) {
+    return OPERATOR_CANCELLED;
+  }
 #endif
   return OPERATOR_FINISHED;
 }
@@ -3718,6 +3956,8 @@ static wmOperatorStatus mixar_bubble_window_end_drag_exec(bContext *C,
   if (win->runtime->ghostwin == g_pill_ghostwin && g_bubble_minimised) {
     pill_remember_user_seat();
   }
+#elif defined(__linux__)
+  Mixar_WindowEndNativeDrag(win->runtime->ghostwin);
 #endif
   return OPERATOR_FINISHED;
 }
@@ -3778,7 +4018,7 @@ static void minimise_anim_finish(void *user_data)
   if (g_pill_ghostwin != nullptr && g_host_ghostwin != nullptr) {
     /* Sketch minimises the island: arrive at the Sketch size, not a step later. */
     g_pill_rest_sketch = G_MAIN && pill_sketch_wanted(
-                                       static_cast<wmWindowManager *>(G_MAIN->wm.first));
+                                       G_MAIN->wm.first_as<wmWindowManager>());
 #ifdef _WIN32
     Mixar_WindowSetCornerRadius(g_pill_ghostwin, pill_rest_radius());
     if (g_pill_user_placed) {
@@ -3810,6 +4050,12 @@ static void minimise_anim_finish(void *user_data)
 #endif
   }
   if (g_bubble_ghostwin != nullptr) {
+#ifdef __APPLE__
+    /* Detached only now that the fade is over (see mixar_bubble_minimise_exec). */
+    if (g_host_ghostwin != nullptr) {
+      Mixar_WindowDetachFromParent(g_bubble_ghostwin, g_host_ghostwin);
+    }
+#endif
     Mixar_WindowOrderOut(g_bubble_ghostwin);
     Mixar_WindowSetAlpha(g_bubble_ghostwin, 1.0f);
   }
@@ -3823,9 +4069,19 @@ static void minimise_anim_finish(void *user_data)
  * movement never dismisses the island; WM delivers actual button presses.
  * \{ */
 
-void ED_agent_bubble_handle_event(bContext *C, const wmEvent *event)
+bool ED_agent_bubble_handle_event(bContext *C, const wmEvent *event)
 {
-#if defined(__APPLE__) || defined(_WIN32)
+#ifdef __linux__
+  const AgentBubbleWindowEvent handled = agent_bubble_linux_handle_event(
+      C, event, g_bubble_ghostwin, g_bubble_minimised);
+  if (handled != AgentBubbleWindowEvent::PassThrough) {
+    if (handled == AgentBubbleWindowEvent::Resizing) {
+      g_linux_transition_width = 0;
+    }
+    return true;
+  }
+#endif
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
   if (!g_bubble_minimised && g_bubble_ghostwin &&
       agent_bubble_should_dismiss(C, event, g_bubble_ghostwin, g_pill_ghostwin) &&
       !agent_bubble_scribble_active(C))
@@ -3834,6 +4090,7 @@ void ED_agent_bubble_handle_event(bContext *C, const wmEvent *event)
                           blender::wm::OpCallContext::ExecDefault, nullptr, nullptr);
   }
 #endif
+  return false;
 }
 
 static wmOperatorStatus mixar_bubble_hover_tick_exec(bContext *C, wmOperator * /*op*/)
@@ -3891,6 +4148,10 @@ static wmOperatorStatus mixar_bubble_hover_tick_exec(bContext *C, wmOperator * /
   agent_ui_cat_scheduler_sync(CTX_wm_manager(C), g_pill_ghostwin, g_bubble_minimised);
 
   return OPERATOR_FINISHED;
+#elif defined(__linux__)
+  linux_bubble_sync_transition(C);
+  agent_bubble_composer_focus_tick(C, g_bubble_ghostwin, g_bubble_minimised);
+  return OPERATOR_FINISHED;
 #else
   return OPERATOR_CANCELLED;
 #endif
@@ -3899,16 +4160,19 @@ static wmOperatorStatus mixar_bubble_hover_tick_exec(bContext *C, wmOperator * /
 /**
  * Nothing to maintain until the island has a window of its own.
  *
- * The Python pump (hover_ops.py) gates its tick on `op.poll()`, and without a
- * poll callback that is unconditionally true — a full `bpy.ops` invocation ten
- * times a second for the whole session, bubble or no bubble. On a platform
+ * The Python pump (hover_ops.py) dispatches through
+ * `WindowManager.mixar_bubble_hover_tick()`, whose `WM_operator_name_call`
+ * runs this poll before exec; without it every tick would execute, ten times
+ * a second for the whole session, bubble or no bubble. On a platform
  * outside the `Mixar_Window*` allowlist (see agent_bubble/constants.py) the
- * exec body below is a bare OPERATOR_CANCELLED, so the poll is simply false.
+ * exec body above is a bare OPERATOR_CANCELLED, so the poll is simply false.
  */
 static bool mixar_bubble_hover_tick_poll(bContext * /*C*/)
 {
 #if defined(__APPLE__) || defined(_WIN32)
   return g_bubble_ghostwin != nullptr || g_pill_ghostwin != nullptr;
+#elif defined(__linux__)
+  return g_bubble_ghostwin && g_linux_transition_width > 0;
 #else
   return false;
 #endif
@@ -3926,8 +4190,144 @@ void MIXAR_OT_bubble_hover_tick(wmOperatorType *ot)
 
 /** \} */
 
+#ifdef __linux__
+/* Use one surface for the conversation and resting capsule. This works on
+ * Wayland too, where clients cannot position or hide/reparent toplevels.
+ * Keep the regions (and their chat runtime) alive while the HEADER paints
+ * the same resting-pill renderer used on the other desktop platforms. */
+struct LinuxBubbleRegionState {
+  int type;
+  decltype(ARegion::flag) flag;
+  int sizey;
+};
+static std::vector<LinuxBubbleRegionState> g_linux_bubble_regions;
+static int g_linux_bubble_width = AGENT_BUBBLE_DEFAULT_WIDTH;
+static int g_linux_bubble_height = AGENT_BUBBLE_DEFAULT_HEIGHT;
+
+static void linux_bubble_sync_transition(bContext *C)
+{
+  if (!g_bubble_ghostwin || !g_linux_transition_width) {
+    return;
+  }
+  int width = 0, height = 0;
+  Mixar_WindowGetContentSize(g_bubble_ghostwin, &width, &height);
+  const int rounding = std::max(1, int(std::ceil(UI_SCALE_FAC)));
+  if (std::abs(width - g_linux_transition_width) > rounding ||
+      std::abs(height - g_linux_transition_height) > rounding)
+  {
+    g_linux_transition_stable_ticks = 0;
+    Mixar_WindowSetNativeSize(g_bubble_ghostwin, g_linux_transition_width,
+                             g_linux_transition_height);
+    WM_event_add_notifier(C, NC_SCREEN | NA_EDITED, nullptr);
+  }
+  else if (++g_linux_transition_stable_ticks >= 3) {
+    g_linux_transition_width = 0;
+  }
+}
+
+static wmOperatorStatus linux_bubble_set_minimised(bContext *C, bool minimised)
+{
+  if (!g_bubble_ghostwin || g_bubble_minimised == minimised) {
+    return minimised ? OPERATOR_CANCELLED : OPERATOR_FINISHED;
+  }
+  wmWindow *win = nullptr;
+  for (wmWindow &candidate : CTX_wm_manager(C)->windows) {
+    if (candidate.runtime->ghostwin == g_bubble_ghostwin) {
+      win = &candidate;
+      break;
+    }
+  }
+  if (!win) {
+    return OPERATOR_CANCELLED;
+  }
+  bScreen *screen = WM_window_get_active_screen(win);
+  ScrArea *area = screen ? screen->areabase.first_as<ScrArea>() : nullptr;
+  if (!area) {
+    return OPERATOR_CANCELLED;
+  }
+  if (minimised) {
+    if (g_linux_transition_width > 0) {
+      g_linux_bubble_width = g_linux_transition_width;
+      g_linux_bubble_height = g_linux_transition_height;
+    }
+    else {
+      Mixar_WindowGetContentSize(g_bubble_ghostwin, &g_linux_bubble_width, &g_linux_bubble_height);
+    }
+    g_linux_bubble_regions.clear();
+    g_pill_rest_sketch = pill_sketch_wanted(CTX_wm_manager(C));
+    bContext *bubble_context = CTX_copy(C);
+    CTX_wm_window_set(bubble_context, win);
+    CTX_wm_area_set(bubble_context, area);
+    for (ARegion &region : area->regionbase) {
+      g_linux_bubble_regions.push_back({region.regiontype, region.flag, region.sizey});
+      CTX_wm_region_set(bubble_context, &region);
+      if (region.regiontype == RGN_TYPE_HEADER) {
+        ui::UI_region_free_active_but_all(bubble_context, &region);
+        region.flag &= ~(RGN_FLAG_HIDDEN | RGN_FLAG_DYNAMIC_SIZE);
+        region.sizey = int(std::ceil(pill_rest_height() / UI_SCALE_FAC));
+      }
+      else {
+        region.flag |= RGN_FLAG_HIDDEN;
+        /* A hidden region must release its window-modal text editor before
+         * this same window becomes the pill. The composer already updates
+         * its RNA draft while typing; the normal region teardown retains it. */
+        ED_region_visibility_change_update_ex(bubble_context, area, &region, true, false);
+      }
+    }
+    CTX_free(bubble_context);
+    g_bubble_minimised = true;
+    g_pill_ghostwin = g_bubble_ghostwin;
+    Mixar_WindowSetCustomDecoration(g_bubble_ghostwin, 40, 20, pill_rest_radius());
+    g_linux_transition_width = pill_rest_width();
+    g_linux_transition_height = pill_rest_height();
+    Mixar_WindowSetNativeSize(g_bubble_ghostwin, g_linux_transition_width, g_linux_transition_height);
+  }
+  else {
+    for (ARegion &region : area->regionbase) {
+      for (const LinuxBubbleRegionState &saved : g_linux_bubble_regions) {
+        if (saved.type == region.regiontype) {
+          region.flag = saved.flag;
+          region.sizey = saved.sizey;
+          break;
+        }
+      }
+    }
+    g_bubble_minimised = false;
+    g_pill_ghostwin = nullptr;
+    g_bubble_grown_for_chat = false;
+    Mixar_WindowSetCustomDecoration(g_bubble_ghostwin, AGENT_BUBBLE_MIN_WIDTH,
+                                   AGENT_BUBBLE_DEFAULT_HEIGHT, AGENT_BUBBLE_CORNER_RADIUS);
+    g_linux_transition_width = std::max(g_linux_bubble_width, AGENT_BUBBLE_MIN_WIDTH);
+    g_linux_transition_height = std::max(g_linux_bubble_height,
+                                       agent_bubble_collapsed_height_for_current_attachments(C));
+    Mixar_WindowSetNativeSize(g_bubble_ghostwin, g_linux_transition_width, g_linux_transition_height);
+  }
+  linux_bubble_track_geometry(g_linux_transition_width, g_linux_transition_height);
+  g_bubble_last_min_height = 0;
+  agent_bubble_glass_reset(g_bubble_ghostwin);
+  agent_bubble_glass_request(C, g_bubble_ghostwin, minimised);
+  /* Give viewport shortcuts back on collapse; restore keeps typing with chat. */
+  Mixar_WindowMakeKey(minimised ? g_host_ghostwin : g_bubble_ghostwin);
+  screen->do_refresh = true;
+  ED_area_tag_redraw(area);
+  WM_event_add_notifier(C, NC_SCREEN | NA_EDITED, nullptr);
+  if (minimised) {
+    agent_bubble_composer_focus_tick(C, g_bubble_ghostwin, true);
+  }
+  else {
+    /* As on macOS, restoring the window also restores its text editor.
+     * If the resized field is not built yet, its draw consumes the request. */
+    agent_bubble_composer_focus_request(C, g_bubble_ghostwin);
+  }
+  return OPERATOR_FINISHED;
+}
+#endif
+
 static wmOperatorStatus mixar_bubble_minimise_exec(bContext *C, wmOperator * /*op*/)
 {
+#ifdef __linux__
+  return linux_bubble_set_minimised(C, true);
+#else
 #if defined(__APPLE__) || defined(_WIN32)
   if (g_bubble_ghostwin == nullptr || g_bubble_minimised) {
     return OPERATOR_CANCELLED;
@@ -3943,6 +4343,9 @@ static wmOperatorStatus mixar_bubble_minimise_exec(bContext *C, wmOperator * /*o
     g_pill_user_placed = false;
   }
   g_bubble_minimised = true;
+  /* Stop island drawing before releasing RNA blocks: native resize callbacks
+   * and the macOS fade can redraw before the window is actually hidden. */
+  agent_bubble_composer_deactivate(C, g_bubble_ghostwin);
   g_bubble_minimise_pending = true;
   const uintptr_t generation = ++g_bubble_motion_generation;
   /* A padded island that minimises leaves the pad: the restore path sizes
@@ -3968,12 +4371,12 @@ static wmOperatorStatus mixar_bubble_minimise_exec(bContext *C, wmOperator * /*o
    * small size; the finish callback resizes + seats it while invisible. */
   /* macOS: detach pill from bubble first (AppKit cascades hide to
    * child windows — the pill must be detached before the bubble
-   * hides or it will vanish too). */
+   * hides or it will vanish too). The bubble itself stays a child of the
+   * host until minimise_anim_finish: detached now, nothing keeps it above
+   * the host, the host (just clicked) covers it at once and the sink-and-fade
+   * plays unseen — the island blinked out for ~0.3 s before the pill showed. */
   if (g_pill_ghostwin != nullptr) {
     Mixar_WindowDetachFromParent(g_pill_ghostwin, g_bubble_ghostwin);
-  }
-  if (g_host_ghostwin != nullptr) {
-    Mixar_WindowDetachFromParent(g_bubble_ghostwin, g_host_ghostwin);
   }
 #endif
 
@@ -4008,6 +4411,7 @@ static wmOperatorStatus mixar_bubble_minimise_exec(bContext *C, wmOperator * /*o
 #else
   return OPERATOR_CANCELLED;
 #endif
+#endif
 }
 
 void MIXAR_OT_bubble_minimise(wmOperatorType *ot)
@@ -4028,6 +4432,9 @@ void MIXAR_OT_bubble_minimise(wmOperatorType *ot)
 
 static wmOperatorStatus mixar_bubble_restore_exec(bContext *C, wmOperator * /*op*/)
 {
+#ifdef __linux__
+  return linux_bubble_set_minimised(C, false);
+#else
 #if defined(__APPLE__) || defined(_WIN32)
   if (g_bubble_ghostwin == nullptr || !g_bubble_minimised) {
     return OPERATOR_FINISHED;
@@ -4128,6 +4535,7 @@ static wmOperatorStatus mixar_bubble_restore_exec(bContext *C, wmOperator * /*op
 #else
   return OPERATOR_CANCELLED;
 #endif
+#endif
 }
 
 void MIXAR_OT_bubble_restore(wmOperatorType *ot)
@@ -4143,6 +4551,23 @@ void MIXAR_OT_bubble_restore(wmOperatorType *ot)
 
 static wmOperatorStatus mixar_bubble_toggle_expand_exec(bContext *C, wmOperator * /*op*/)
 {
+#ifdef __linux__
+  if (!g_bubble_ghostwin || g_bubble_minimised) {
+    return OPERATOR_CANCELLED;
+  }
+  int width = AGENT_BUBBLE_DEFAULT_WIDTH, height = 0;
+  Mixar_WindowGetContentSize(g_bubble_ghostwin, &width, &height);
+  const int floor = agent_bubble_collapsed_height_for_current_attachments(C);
+  if (g_linux_transition_width > 0) {
+    width = g_linux_transition_width;
+  }
+  const AgentBubbleSize fitted = bubble_fit_to_host(
+      width, g_bubble_expanded ? floor : std::max(floor, AGENT_BUBBLE_EXPANDED_HEIGHT));
+  bubble_force_size_and_refresh(C, g_bubble_ghostwin, fitted.width, fitted.height);
+  linux_bubble_track_geometry(fitted.width, fitted.height);
+  g_bubble_expanded = !g_bubble_expanded;
+  return OPERATOR_FINISHED;
+#else
 #if defined(__APPLE__) || defined(_WIN32)
   if (g_bubble_ghostwin == nullptr) {
     return OPERATOR_CANCELLED;
@@ -4191,6 +4616,7 @@ static wmOperatorStatus mixar_bubble_toggle_expand_exec(bContext *C, wmOperator 
   return OPERATOR_FINISHED;
 #else
   return OPERATOR_CANCELLED;
+#endif
 #endif
 }
 
@@ -4283,7 +4709,9 @@ static void agent_bubble_operatortypes()
   mixie_chat_operatortypes();
   WM_operatortype_append(MIXAR_OT_agent_bubble_show_window);
   WM_operatortype_append(MIXAR_OT_agent_bubble_purge_windows);
+  WM_operatortype_append(MIXAR_OT_activate_app);
   WM_operatortype_append(MIXAR_OT_bubble_set_size);
+  WM_operatortype_append(MIXAR_OT_bubble_window_begin_resize);
   WM_operatortype_append(MIXAR_OT_bubble_sync_attachment_size);
   WM_operatortype_append(MIXAR_OT_bubble_window_begin_drag);
   WM_operatortype_append(MIXAR_OT_bubble_window_update_drag);
@@ -4298,6 +4726,7 @@ static void agent_bubble_operatortypes()
   WM_operatortype_append(MIXAR_OT_queue_navigate);
   WM_operatortype_append(MIXAR_OT_generations_navigate);
   WM_operatortype_append(MIXAR_OT_reference_scroll);
+  agent_model_card_register();
   WM_operatortype_append(MIXAR_OT_preview_sketch);
 }
 
@@ -4405,7 +4834,7 @@ void ED_spacetype_agent_bubble()
    * Why this is safe (we previously had a crash from this exact
    * wiring): SpaceAgentBubble is now layout-identical to
    * SpaceMixieChat (see DNA_space_types.h), so the
-   * `reinterpret_cast<SpaceMixieChat *>(area->spacedata.first)`
+   * `reinterpret_cast<SpaceMixieChat *>(area->spacedata.first())`
    * inside mixie chat's callbacks reads valid memory and the
    * per-space MixieChatRuntime is allocated fresh on first
    * `mixie_chat_ensure_runtime` call.

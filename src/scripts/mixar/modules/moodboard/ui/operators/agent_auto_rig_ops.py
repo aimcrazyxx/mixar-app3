@@ -4,12 +4,18 @@
 
 """Agent Auto Rig Operator.
 
-Agent-driven entry point for Tripo auto-rigging. Unlike the interactive
+Agent-driven entry point for auto-rigging. Unlike the interactive
 ``mixie.animate_generate`` (which reads the sidebar tab + viewport
 selection), this operator takes an explicit ``object_name`` plus rig
 params and dispatches ONE ``tripo_rig`` job through the same
 ``enqueue_rig_jobs`` helper the UI uses — so export / size-cap / queue /
 import (with ``guess_original_bind_pose=False``) are all shared.
+
+``model`` picks the rig engine by catalog slug on the ``tripo_rig``
+service (empty or unknown = the catalog default, Tripo). ``rig_type`` /
+``spec`` / ``height_meters`` are sent only when the chosen model's catalog
+schema declares them (``core/auto_rig_params.build_rig_params``; height only
+when > 0); with no catalog, rig_type/spec keep the legacy Tripo behaviour.
 
 Contract with the agent's ``enqueue_generation`` tool: on success return
 ``{'FINISHED'}``; on any refusal set
@@ -18,19 +24,12 @@ and return ``{'CANCELLED'}`` (the agent script reads that prop).
 """
 
 import bpy
-from bpy.props import StringProperty
+from bpy.props import FloatProperty, StringProperty
 from bpy.types import Operator
 
 from mixar.config.logging_config import get_logger
 
 logger = get_logger(__name__)
-
-_RIG_TYPES = {
-    "auto", "biped", "quadruped", "hexapod", "octopod",
-    "avian", "serpentine", "aquatic",
-}
-_SPECS = {"tripo", "mixamo"}
-
 
 def _fail(context, reason: str):
     """Record the reason for the agent and cancel."""
@@ -42,11 +41,11 @@ def _fail(context, reason: str):
 
 
 class MIXIE_OT_agent_auto_rig(Operator):
-    """Auto-rig a named mesh object via Tripo (agent entry point)"""
+    """Auto-rig a named mesh object via a catalog rig engine (agent entry point)"""
 
     bl_idname = "mixie.agent_auto_rig"
     bl_label = "Agent Auto Rig"
-    bl_description = "Auto-rig the given mesh object using Tripo"
+    bl_description = "Auto-rig the given mesh object"
     bl_options = {'REGISTER'}
 
     object_name: StringProperty(
@@ -64,8 +63,22 @@ class MIXIE_OT_agent_auto_rig(Operator):
     )
     spec: StringProperty(
         name="Skeleton Spec",
-        description="Skeleton convention: 'tripo' or 'mixamo'",
+        description="Bone naming: tripo, mixamo, actorcore, unity, unreal or vrm "
+                    "(only tripo takes Tripo animation presets)",
         default="tripo",
+    )
+    model: StringProperty(
+        name="Model",
+        description="Rig engine catalog slug on the tripo_rig service; "
+                    "empty = the catalog default",
+        default="",
+    )
+    height_meters: FloatProperty(
+        name="Height (m)",
+        description="Character height in meters, for engines whose catalog "
+                    "schema declares it; 0 = engine default",
+        default=0.0,
+        min=0.0,
     )
 
     def execute(self, context):
@@ -115,33 +128,29 @@ class MIXIE_OT_agent_auto_rig(Operator):
         if not meshes:
             return _fail(context, "No mesh objects to auto-rig")
 
-        rig_type = (self.rig_type or "auto").strip().lower()
-        if rig_type not in _RIG_TYPES:
-            return _fail(
-                context,
-                f"Invalid rig_type '{self.rig_type}'. Expected one of: "
-                f"{', '.join(sorted(_RIG_TYPES))}.",
-            )
-        skel = (self.spec or "tripo").strip().lower()
-        if skel not in _SPECS:
-            return _fail(
-                context,
-                f"Invalid spec '{self.spec}'. Expected 'tripo' or 'mixamo'.",
-            )
-
-        # Resolve the catalog model slug (falls back to the constant when the
-        # catalog isn't loaded); enqueue_rig_jobs sends it as the model slug
-        # and the backend routes by its model_ref.
+        # Resolve the requested catalog model slug (an empty/unknown one falls
+        # back to the catalog default, then to the constant when the catalog
+        # isn't loaded); enqueue_rig_jobs sends it as the model slug and the
+        # backend routes by its model_ref.
         model = ANIMATE_RIG_MODEL
         try:
             from mixar.modules.common.generation_params import resolve_model_slug
             model = resolve_model_slug(
-                ANIMATE_RIG_SERVICE, "", ANIMATE_RIG_MODEL,
+                ANIMATE_RIG_SERVICE, (self.model or "").strip(), ANIMATE_RIG_MODEL,
             )
         except Exception:
             pass
 
-        params = {"rig_type": rig_type, "spec": skel}
+        # Each param is sent only when the chosen model's catalog schema
+        # declares it (enum-validated against that schema); an unknown catalog
+        # keeps the legacy Tripo rig_type/spec behaviour.
+        from mixar.modules.moodboard.core.auto_rig_params import build_rig_params
+
+        params, reason = build_rig_params(
+            model, self.rig_type, self.spec, self.height_meters,
+        )
+        if params is None:
+            return _fail(context, reason)
         try:
             enqueued = enqueue_rig_jobs(
                 context=context,

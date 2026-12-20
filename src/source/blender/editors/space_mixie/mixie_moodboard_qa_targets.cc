@@ -16,8 +16,9 @@
 #include <algorithm>
 #include <string>
 
-#include "BLI_rect.h"
+#include "BLI_rect.hh"
 
+#include "DNA_image_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
@@ -35,6 +36,7 @@
 
 #include "mixie_intern.hh"
 #include "mixie_moodboard_node_layout.hh"
+#include "mixie_moodboard_video_player.hh"
 
 /* Mixar 5.2 port: namespace wrap. */
 namespace blender {
@@ -205,15 +207,17 @@ void moodboard_qa_targets(const wmWindow *win,
     }
 
     /* Output "+" handle: same formula as moodboard_find_output_socket_under_mouse
-     * (rect.xmax + MOODBOARD_GRAPH_SOCKET_OFFSET, centre-y). */
+     * (rect.xmax + MOODBOARD_GRAPH_SOCKET_OFFSET, centre-y), and the same
+     * occlusion rule: a handle under a later picture or card is neither
+     * painted nor clickable, so a scenario must not be offered it either. */
+    const float handle_x = canvas_rect.xmax + MOODBOARD_GRAPH_SOCKET_OFFSET;
+    const float handle_y = BLI_rctf_cent_y(&canvas_rect);
+    if (!blender::ed::mixie::moodboard_graph_point_covered_above(
+            cache, node_id.c_str(), handle_x, handle_y))
     {
       View2D *hv2d = &const_cast<ARegion *>(region)->v2d;
       float hx, hy;
-      blender::ui::view2d_view_to_region_fl(hv2d,
-                                  canvas_rect.xmax + MOODBOARD_GRAPH_SOCKET_OFFSET,
-                                  BLI_rctf_cent_y(&canvas_rect),
-                                  &hx,
-                                  &hy);
+      blender::ui::view2d_view_to_region_fl(hv2d, handle_x, handle_y, &hx, &hy);
       const int radius = int(blender::ed::mixie::moodboard_socket_hit_radius_px(hv2d, true));
       MixarQATarget h;
       h.surface = "moodboard_output";
@@ -309,6 +313,71 @@ void moodboard_qa_targets(const wmWindow *win,
     }
   }
 
+  /* Movie play/pause discs, on standalone tiles and node previews alike, at
+   * the centre and radius the draw pass and both click hit-tests share. `sel`
+   * is whether the movie is playing and `value` its current frame, so a
+   * scenario can assert that playback runs to its end wherever the pointer
+   * goes. Reading the frame settles playback by the clock, as a draw would. */
+  if (PropertyRNA *images = RNA_struct_find_property(&scene_ptr, "mixie_moodboard_images")) {
+    const int media_count = RNA_property_collection_length(&scene_ptr, images);
+    for (int i = 0; i < media_count; i++) {
+      PointerRNA media;
+      if (!RNA_property_collection_lookup_int(&scene_ptr, images, i, &media)) {
+        continue;
+      }
+      Image *image = static_cast<Image *>(RNA_pointer_get(&media, "image").data);
+      if (!image || image->source != IMA_SRC_MOVIE) {
+        continue;
+      }
+      char owner[MIXIE_GRAPH_ID_BUF] = "";
+      ed::mixie::mixie_rna_string_get_clamped(&media, "embedded_node_id", owner, sizeof(owner));
+      const bool in_node = owner[0] != '\0';
+      if (!in_node) {
+        ed::mixie::mixie_rna_string_get_clamped(&media, "node_id", owner, sizeof(owner));
+      }
+      /* A node offers playback for its first embedded movie only. */
+      const rctf *card = cache.outputs.lookup_ptr(owner);
+      if (!card ||
+          (in_node && ed::mixie::moodboard_find_embedded_media_index(&scene_ptr, owner) != i))
+      {
+        continue;
+      }
+      rctf tile = *card;
+      if (in_node) {
+        ed::mixie::moodboard_graph_node_preview_bounds(*card, &tile);
+      }
+      /* One target per hover control, off the same geometry the draw pass and
+       * the hit-tests use: `moodboard_video` is Play/Pause (sel = playing,
+       * value = frame), `moodboard_video_preview` opens the player and
+       * `moodboard_video_sound` toggles sound (sel = muted, value = the
+       * audio track: playing / stopped / none). */
+      rctf controls[3];
+      ed::mixie::moodboard_video_card_button_rects(v2d, tile, controls);
+      bool playing = false;
+      const int frame = ed::mixie::moodboard_video_playback_frame(image, &playing);
+      const char *surfaces[3] = {
+          "moodboard_video_preview", "moodboard_video", "moodboard_video_sound"};
+      for (int control = 0; control < 3; control++) {
+        MixarQATarget t;
+        if (!canvas_rect_to_window(region, controls[control], &t.rect_win)) {
+          continue;
+        }
+        t.surface = surfaces[control];
+        t.text = owner;
+        t.index = i;
+        if (control == ed::mixie::MOODBOARD_VIDEO_CARD_PLAY) {
+          t.value = std::to_string(frame);
+          t.sel = playing;
+        }
+        else if (control == ed::mixie::MOODBOARD_VIDEO_CARD_SOUND) {
+          t.sel = ed::mixie::moodboard_video_is_muted(image);
+          t.value = ed::mixie::moodboard_video_audio_state(image);
+        }
+        r_targets.push_back(std::move(t));
+      }
+    }
+  }
+
   rcti content = ed::mixie::moodboard_canvas_host_rect(area, const_cast<ARegion *>(region));
   BLI_rcti_translate(&content, region->winrct.xmin, region->winrct.ymin);
   /* Exclude the sidebar from interaction targets, but retain the canvas
@@ -335,6 +404,7 @@ void mixie_moodboard_qa_targets_register()
 {
   Mixar_qa_register_target_provider(SPACE_MIXIE, moodboard_qa_targets);
   Mixar_qa_register_target_provider(SPACE_VIEW3D, moodboard_qa_targets);
+  Mixar_qa_register_target_provider(SPACE_IMAGE, ed::mixie::video_player_qa_targets);
 }
 
 }  // namespace blender

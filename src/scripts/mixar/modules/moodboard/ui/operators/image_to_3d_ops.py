@@ -13,8 +13,10 @@ import bpy
 from bpy.types import Operator
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
+from mixar.modules.common.utils.generation_dispatch import record_reason
 from mixar.modules.common.utils.image_utils import compress_for_service
-from mixar.modules.moodboard.core.media_utils import selected_reference_stills
+from mixar.modules.moodboard.core.model_gen_inputs import selected_input_images
 
 logger = get_logger(__name__)
 
@@ -109,8 +111,10 @@ class MIXIE_OT_image_to_3d_generate(Operator):
                 self.report({"ERROR"}, "Please wait for models to load or check connection")
                 return {"CANCELLED"}
 
-        # Get the input image based on context
+        # Get the input image(s) based on context. Selecting several moodboard
+        # stills queues one job per image; every other source is a single image.
         image = None
+        extra_images = []
 
         if self.from_chat:
             if hasattr(scene, 'mixie_image_to_3d_image'):
@@ -124,50 +128,36 @@ class MIXIE_OT_image_to_3d_generate(Operator):
         elif sidebar_tab:
             use_selected = getattr(sidebar_tab, 'use_selected_image', False)
             if use_selected:
-                selected = selected_reference_stills(scene)
+                selected = selected_input_images(scene)
                 if selected:
-                    image = selected[0].image
+                    image, extra_images = selected[0], selected[1:]
                 else:
+                    record_reason("missing_image")
                     self.report({"ERROR"}, "Please select an image in the moodboard")
                     return {"CANCELLED"}
             else:
                 image = getattr(sidebar_tab, 'reference_image', None)
                 if not image:
+                    record_reason("missing_image")
                     self.report({"ERROR"}, "Please add an input image")
                     return {"CANCELLED"}
         else:
             if hasattr(scene, 'mixie_image_to_3d_use_selected') and scene.mixie_image_to_3d_use_selected:
-                selected = selected_reference_stills(scene)
+                selected = selected_input_images(scene)
                 if selected:
-                    image = selected[0].image
+                    image, extra_images = selected[0], selected[1:]
                 else:
+                    record_reason("missing_image")
                     self.report({"ERROR"}, "No image selected in moodboard")
                     return {"CANCELLED"}
             elif hasattr(scene, 'mixie_image_to_3d_image'):
                 image = scene.mixie_image_to_3d_image
                 if not image:
+                    record_reason("missing_image")
                     self.report({"ERROR"}, "No input image selected")
                     return {"CANCELLED"}
             else:
                 self.report({"ERROR"}, "No input image available")
-                return {"CANCELLED"}
-
-        # Turnaround sheets: the detect-views endpoint already split this
-        # image into per-view crops and staged them in S3, so submit ONE
-        # multi-view job forwarding those keys verbatim rather than
-        # re-uploading pixels. Anything else takes the single-image path
-        # below, unchanged.
-        turnaround_payload = self._turnaround_payload(scene, image, model_name)
-        if turnaround_payload is False:
-            return {"CANCELLED"}
-
-        # Convert image to bytes
-        image_bytes = None
-        if not turnaround_payload:
-            try:
-                image_bytes = compress_for_service(image, "image_to_3d")
-            except Exception as e:
-                self.report({"ERROR"}, f"Failed to process image: {e}")
                 return {"CANCELLED"}
 
         # Get prompt (optional)
@@ -177,6 +167,45 @@ class MIXIE_OT_image_to_3d_generate(Operator):
             prompt = scene.mixie_image_to_3d_prompt.strip() or None
         else:
             prompt = None
+
+        queued = 0
+        for img in [image, *extra_images]:
+            result = self._submit_image(scene, img, model_name, prompt)
+            if result is None:
+                continue  # already reported
+            queued += 1
+        if not queued:
+            return {"CANCELLED"}
+
+        from mixar.modules.common.job_queue.ui.lists.queue_uilist import mark_enqueued
+        from mixar.modules.common.job_queue.constants import FEATURE_MODEL_3D
+        mark_enqueued(FEATURE_MODEL_3D)
+        self.report(
+            {"INFO"},
+            "Added to queue" if queued == 1 else f"Added {queued} models to queue",
+        )
+        return {"FINISHED"}
+
+    def _submit_image(self, scene, image, model_name, prompt):
+        """Enqueue one 3D job for *image*; None (after reporting) on failure."""
+        # Turnaround sheets: the detect-views endpoint already split this
+        # image into per-view crops and staged them in S3, so submit ONE
+        # multi-view job forwarding those keys verbatim rather than
+        # re-uploading pixels. Anything else takes the single-image path
+        # below, unchanged.
+        turnaround_payload = self._turnaround_payload(scene, image, model_name)
+        if turnaround_payload is False:
+            return None
+
+        # Convert image to bytes
+        image_bytes = None
+        if not turnaround_payload:
+            try:
+                image_bytes = compress_for_service(image, "image_to_3d")
+            except Exception as e:
+                record_reason("image_processing_failed")
+                self.report({"ERROR"}, rpt_("Failed to process image: {error}").format(error=e))
+                return None
 
         # Enqueue via job queue
         try:
@@ -214,22 +243,21 @@ class MIXIE_OT_image_to_3d_generate(Operator):
                 payload=payload,
                 label=job_label,
                 display_label=display_label,
-                fail_message="3D model generation failed",
+                fail_message=n_("3D model generation failed"),
                 on_imported=make_model_rename_on_imported(
                     mesh_name, model_front_zrot(model_name)),
                 scene_flag="mixie_image_to_3d_is_generating",
             )
             if not job:
+                record_reason("duplicate_job")
                 self.report({"ERROR"}, "A duplicate generation is already queued")
-                return {"CANCELLED"}
+                return None
         except Exception as e:
-            self.report({"ERROR"}, f"Failed to start generation: {e}")
-            return {"CANCELLED"}
+            record_reason("enqueue_failed")
+            self.report({"ERROR"}, rpt_("Failed to start generation: {error}").format(error=e))
+            return None
 
-        from mixar.modules.common.job_queue.ui.lists.queue_uilist import mark_enqueued
-        mark_enqueued(FEATURE_MODEL_3D)
-        self.report({"INFO"}, "Added to queue")
-        return {"FINISHED"}
+        return job
 
     def _turnaround_payload(self, scene, image, model_name):
         """Multi-view payload fragment for the set *image* is the main of.
@@ -275,11 +303,13 @@ class MIXIE_OT_image_to_3d_generate(Operator):
         img = bpy.data.images.get(self.image_name.strip())
         if not img:
             set_agent_gen_reason(context, f"Image '{self.image_name}' not found in bpy.data.images")
-            self.report({"ERROR"}, f"Image '{self.image_name}' not found in bpy.data.images")
+            self.report({"ERROR"}, rpt_("Image '{image_name}' not found in bpy.data.images").format(
+                image_name=self.image_name))
             return {"CANCELLED"}
         if not img.has_data:
             set_agent_gen_reason(context, f"Image '{self.image_name}' has no pixel data")
-            self.report({"ERROR"}, f"Image '{self.image_name}' has no pixel data")
+            self.report({"ERROR"}, rpt_("Image '{image_name}' has no pixel data").format(
+                image_name=self.image_name))
             return {"CANCELLED"}
 
         # Agent invocations are always authenticated, so the catalog is the
@@ -304,7 +334,8 @@ class MIXIE_OT_image_to_3d_generate(Operator):
         if not model_name or model_name not in valid_models:
             choices = ", ".join(f"'{m}'" for m in valid_models)
             set_agent_gen_reason(context, f"Invalid model '{model_name}'; must be one of: {choices}")
-            self.report({"ERROR"}, f"Invalid model '{model_name}'. Must be one of: {choices}")
+            self.report({"ERROR"}, rpt_("Invalid model '{model_name}'. Must be one of: {choices}").format(
+                model_name=model_name, choices=choices))
             return {"CANCELLED"}
 
         # The agent operator is the path used by backend
@@ -326,7 +357,7 @@ class MIXIE_OT_image_to_3d_generate(Operator):
                 image_bytes = compress_image_for_upload(img)
             except Exception as e:
                 set_agent_gen_reason(context, f"Failed to convert image: {e}")
-                self.report({"ERROR"}, f"Failed to convert image: {e}")
+                self.report({"ERROR"}, rpt_("Failed to convert image: {error}").format(error=e))
                 return {"CANCELLED"}
 
         # Pass through only the operator properties the agent explicitly
@@ -380,7 +411,7 @@ class MIXIE_OT_image_to_3d_generate(Operator):
             model=model_name,
             payload=payload,
             label=job_label,
-            fail_message="3D model generation failed",
+            fail_message=n_("3D model generation failed"),
             on_imported=make_model_rename_on_imported(
                 mesh_name, model_front_zrot(model_name), placement=placement),
             scene_flag="mixie_image_to_3d_is_generating",

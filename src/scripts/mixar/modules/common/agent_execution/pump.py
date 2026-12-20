@@ -19,6 +19,8 @@ from typing import Any, Callable, Optional
 from mixar.config.logging_config import get_logger
 
 from .request import ExecutionRequest
+from .script_time_limit import limit_for
+from .diagnostics import record_phase
 
 logger = get_logger(__name__)
 
@@ -98,16 +100,42 @@ def prefetch_refusal(req: ExecutionRequest, status: str) -> dict:
     return {"success": False, "error": msg, "error_type": status}
 
 
+_NON_CHAT_PREFIXES = ("agent:", "agentlane:")
+
+
+def owning_chat_session(session_id: str) -> str:
+    """Map a transport id to the chat session that owns the routed scene.
+
+    Older backends send no ``chat_session_id``: the request carries only the
+    connection id (``agent:<conn>``) or a worker lane id
+    (``agentlane:<parent>:<n>``). Turns and their undo-checkpoint cap are
+    keyed by ``scene.mixie_session_id``, and the pump runs after routing
+    pinned the window to the script's scene, so that scene's id is the
+    owner. A real chat session id passes through; outside Blender the id
+    is returned as is.
+    """
+    sid = str(session_id or "")
+    if sid and not sid.startswith(_NON_CHAT_PREFIXES):
+        return sid
+    try:
+        import bpy  # noqa: PLC0415 — importable outside Blender
+
+        owner = str(getattr(bpy.context.scene, "mixie_session_id", "") or "")
+    except Exception:  # noqa: BLE001
+        owner = ""
+    return owner or sid
+
+
 def resolve_agent_context_ids(
     agent_ctx: Optional[dict], session_id: str, request_id: str
 ) -> tuple[str, str]:
     """Provenance ids (chat session, turn), retaining compatibility with older backends."""
     if isinstance(agent_ctx, dict):
         return (
-            agent_ctx.get("chat_session_id", session_id),
+            owning_chat_session(agent_ctx.get("chat_session_id") or session_id),
             agent_ctx.get("turn_id", request_id),
         )
-    return session_id, request_id
+    return owning_chat_session(session_id), request_id
 
 
 def _attach_scene_cost(result_dict: dict) -> None:
@@ -134,6 +162,7 @@ def execute_request(
     req: ExecutionRequest,
     executor: Any,
     on_success: Optional[Callable[[], None]] = None,
+    *, inspection: bool = False,
 ) -> dict:
     """Run ``req.script`` through ``executor`` under the provenance context.
 
@@ -151,10 +180,16 @@ def execute_request(
         req.agent_ctx, req.session_id, req.request_id
     )
     started = time.monotonic()
+    req.timing["queue_wait_ms"] = round(max(0.0, started - req.queued_at) * 1000, 1)
+    record_phase(req, "started")
     try:
         clear_agent_ref()
         set_agent_execution_context(context_session_id, context_turn_id)
-        result = executor.execute(req.script)
+        result = executor.execute(
+            req.script, session_id=context_session_id, tool_name=req.tool_name,
+            time_limit_s=limit_for(req.tool_name, req.envelope),
+            **({"push_undo": False} if inspection else {}),
+        )
         result_dict = result.to_dict()
         _attach_scene_cost(result_dict)
         if result_dict.get("success") and on_success is not None:
@@ -172,6 +207,7 @@ def execute_request(
     # backend consumers compare result payloads exactly.
     req.timing["exec_ms"] = round((time.monotonic() - started) * 1000, 1)
     req.timing["queue_wait_ms"] = round((started - req.queued_at) * 1000, 1)
+    record_phase(req, "script_finished", result_dict)
     logger.debug(
         "executed %s (id %s) success=%s queue_wait=%sms exec=%sms",
         req.tool_name, req.request_id, result_dict.get("success"),
@@ -181,11 +217,25 @@ def execute_request(
 
 
 def respond(client: Any, req: ExecutionRequest, result: dict) -> bool:
-    """Reply on the SAME request id. False when nothing was sent."""
-    if req.is_notification:
+    """Queue a reply on the SAME request id; acceptance is not delivery.
+
+    Replies stay connection-scoped. A disconnected or full writer reports
+    uncertainty locally, never replays a scene-changing script on reconnect.
+    """
+    if req.is_notification or req.response_attempted:
         return False
+    req.response_attempted = True
     if client is None or not getattr(client, "is_connected", False):
         logger.warning(f"No active client, dropping response (id: {req.request_id})")
+        record_phase(req, "response_unavailable", result)
         return False
-    client.queue_response(req.request_id, result)
+    try:
+        accepted = client.queue_response(req.request_id, result)
+    except Exception:
+        logger.exception("Could not queue response (id: %s)", req.request_id)
+        accepted = False
+    if accepted is False:
+        record_phase(req, "response_rejected", result)
+        return False
+    record_phase(req, "response_queued", result)
     return True

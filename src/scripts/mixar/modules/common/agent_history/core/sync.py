@@ -5,14 +5,24 @@
 """Background archive transport. Never perform filesystem I/O on the WS/UI thread."""
 import errno
 import logging
+import re
 import threading
 import time
 
-from ..constants import BACKOFF_MAX_SECONDS, POLL_SECONDS, REPLY_WAIT_SECONDS, REQUEST_TIMEOUT
+from mixar.modules.common.i18n import n_
+
+from ..constants import BACKOFF_MAX_SECONDS, DISCOVERY_SECONDS, POLL_SECONDS, REPLY_WAIT_SECONDS, REQUEST_TIMEOUT, SYNC_NOTICE_ID
 from . import blobs, store
 
 # Retried automatically; a toast would only restate the connection indicator.
 TRANSIENT = ('archive_sync_timeout', 'archive_sync_unavailable')
+_CODE = re.compile(r'[a-z_]{1,64}')
+
+
+def _reason(exc):
+    """The store's fixed failure code; never exception text that could carry data."""
+    text = str(exc)
+    return text if _CODE.fullmatch(text) else type(exc).__name__
 
 
 class ArchiveSync:
@@ -24,6 +34,37 @@ class ArchiveSync:
         self.last_error = None
         self.thread = None
         self.discovery_offset = 0
+        self._discovery_owner = None
+        self._discovery_at = 0.0
+        self._discovered = []
+        self._refiled = set()
+
+    def _refile_claimed(self, owner, claimed):
+        """Re-file archives of guests this account claimed (``claimed_owner_ids``).
+
+        The sign-in re-files them at claim time; a 4.3.x desktop did not, so
+        its guest archives fail every later batch of that session for good.
+        Once per guest id; any owner the server did not name still fails closed.
+        """
+        if not isinstance(claimed, list):
+            return
+        fresh = [guest for guest in claimed
+                 if isinstance(guest, str) and guest != owner and guest not in self._refiled]
+        self._refiled.update(fresh)
+        for guest in fresh:
+            try:
+                store.reassign_owner(guest, owner)
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Agent archive: claimed guest re-file failed (%s)', _reason(exc))
+
+    def _known_sessions(self):
+        """Keep active tabs immediate; discover older archives at a bounded rate."""
+        now = time.monotonic()
+        if self.owner and (self.owner != self._discovery_owner or now >= self._discovery_at):
+            self._discovered = store.known_sessions(self.owner)
+            self._discovery_owner = self.owner
+            self._discovery_at = now + DISCOVERY_SECONDS
+        return sorted(set(self.scene_ids) | set(self._discovered if self.owner else []))
 
     def start(self):
         self.thread = threading.Thread(target=self._run, daemon=True, name='MixarAgentArchive')
@@ -32,26 +73,35 @@ class ArchiveSync:
     def stop(self):
         self.stop_event.set()
 
-    def _notice(self, code, level=logging.WARNING):
+    def _notice(self, code, level=logging.WARNING, reason=None):
         if code == self.last_error:
             return
         self.last_error = code
-        logging.getLogger(__name__).log(level, 'Agent archive: %s', code)
+        if reason:
+            logging.getLogger(__name__).log(level, 'Agent archive: %s (%s)', code, reason)
+        else:
+            logging.getLogger(__name__).log(level, 'Agent archive: %s', code)
         if code in TRANSIENT:
             return
         bodies = {
-            'archive_sync_rejected': 'The server rejected the history sync request. Update the app and backend, then reconnect.',
-            'archive_owner_changed': 'History sync stopped because the signed-in account changed. Reconnect to resume.',
-            'archive_gap': 'Some history is no longer available from the server. The missing range is marked in the archive.',
-            'archive_blocked': 'The server history buffer is full. Saved records are being acknowledged so sync can continue.',
-            'archive_disk_full': 'History could not be saved because the disk is full. Free disk space; saving will retry automatically.',
-            'archive_permission_denied': 'History could not be saved because folder access was denied. Check the app’s filesystem permissions.',
-            'archive_write_failed': 'History could not be saved locally. Existing records are preserved; saving will retry automatically.',
-            'archive_validation_failed': 'History failed an archive integrity or identity check. Existing records are preserved; the failed batch was not acknowledged.',
+            'archive_sync_rejected': n_('The server rejected the history sync request. Update the app and backend, then reconnect.'),
+            'archive_owner_changed': n_('History sync stopped because the signed-in account changed. Reconnect to resume.'),
+            'archive_gap': n_('Some history is no longer available from the server. The missing range is marked in the archive.'),
+            'archive_blocked': n_('The server history buffer is full. Saved records are being acknowledged so sync can continue.'),
+            'archive_disk_full': n_('History could not be saved because the disk is full. Free disk space; saving will retry automatically.'),
+            'archive_permission_denied': n_('History could not be saved because folder access was denied. Check the app’s filesystem permissions.'),
+            'archive_write_failed': n_('History could not be saved locally. Existing records are preserved; saving will retry automatically.'),
+            'archive_validation_failed': n_('History failed an archive integrity or identity check. Existing records are preserved; the failed batch was not acknowledged.'),
         }
         from mixar.modules.common.notifications import get_notification_store
-        get_notification_store().push('warning', 'Agent history needs attention',
-            body=bodies.get(code, bodies['archive_write_failed']))
+        get_notification_store().push('warning', n_('Agent history needs attention'),
+            body=bodies.get(code, bodies['archive_write_failed']), id=SYNC_NOTICE_ID)
+
+    def _recovered(self):
+        self.last_error = None
+        # A replacement sync worker must also clear its predecessor's warning.
+        from mixar.modules.common.notifications import get_notification_store
+        get_notification_store().dismiss(SYNC_NOTICE_ID)
 
     def _capture_scene_ids(self):
         from mixar.modules.space_mixie_chat.core.main_thread_executor import run_on_main_thread
@@ -127,7 +177,7 @@ class ArchiveSync:
             reply = []
             def received(value):
                 reply.append(value); ready.set()
-            known = sorted(set(self.scene_ids) | set(store.known_sessions(self.owner) if self.owner else []))
+            known = self._known_sessions()
             start = self.discovery_offset % max(1, len(known))
             known = known[start:] + known[:start]
             self.discovery_offset += 32
@@ -165,6 +215,7 @@ class ArchiveSync:
                 if self.owner and self.owner != owner:
                     self._notice('archive_owner_changed'); return
                 self.owner = owner
+                self._refile_claimed(owner, result.get('claimed_owner_ids'))
                 acknowledgements = []
                 healthy = True
                 for packet in result.get('sessions', []):
@@ -194,15 +245,15 @@ class ArchiveSync:
                                 'archive_permission_denied' if exc.errno in (errno.EACCES, errno.EPERM) else
                                 'archive_write_failed')
                         self._notice(code)
-                    except ValueError:
+                    except ValueError as exc:
                         healthy = False
-                        self._notice('archive_validation_failed')
+                        self._notice('archive_validation_failed', reason=_reason(exc))
                     except Exception:
                         # No path, payload or exception text in logs or RPC replies.
                         healthy = False
                         self._notice('archive_write_failed')
                 if healthy:
-                    self.last_error = None
+                    self._recovered()
             failures = 0 if self.last_error is None else failures + 1
             self._pause(failures)
 
@@ -214,7 +265,10 @@ class ArchiveSync:
                 else:
                     result = store.read(self.owner, params['session_id'],
                         message_id=params.get('message_id'), task_id=params.get('task_id'),
-                        image_id=params.get('image_id'), limit=params.get('limit', 10))
+                        image_id=params.get('image_id'), limit=params.get('limit', 10),
+                        roles=params.get('roles'), tools=params.get('tools'),
+                        oldest_first=bool(params.get('oldest_first')),
+                        offset=params.get('offset') or 0, max_chars=params.get('max_chars'))
             except Exception:
                 result = {'status': 'unavailable'}
             if request_id and self.client.is_connected:

@@ -7,6 +7,8 @@
 #include "DNA_windowmanager_types.h"
 #include "RNA_access.hh"
 
+#include "agent_ui_layout.hh"
+
 namespace blender {
 namespace {
 PointerRNA pointer(PointerRNA owner, const char *name)
@@ -52,7 +54,7 @@ std::vector<AgentReference> agent_bubble_reference_items(Scene *scene, wmWindowM
   PointerRNA scene_ptr = RNA_id_pointer_create(&scene->id);
   PointerRNA wm_ptr = RNA_id_pointer_create(&wm->id);
   const std::string active = enum_id(wm_ptr, "mixar_bubble_tab");
-  if (active == "AGENT") {
+  if (agent_ui_tab_shows_chat(agent_ui_tab_from_identifier(active.c_str()))) {
     if (RNA_struct_find_property(&scene_ptr, "mixie_chat_pending_attachments")) {
       RNA_BEGIN (&scene_ptr, item, "mixie_chat_pending_attachments") {
         items.push_back({RNA_string_get(&item, "image_path"),
@@ -60,6 +62,27 @@ std::vector<AgentReference> agent_bubble_reference_items(Scene *scene, wmWindowM
                          enum_id(item, "image_source"),
                          RNA_struct_find_property(&item, "scribble_view") &&
                              !RNA_string_get(&item, "scribble_view").empty()});
+      }
+      RNA_END;
+    }
+    /* Context folders stay attached across turns; `path` is the opaque
+     * folder id the remove button hands back (agent_bubble_references.cc). */
+    if (RNA_struct_find_property(&scene_ptr, "mixie_context_folders")) {
+      RNA_BEGIN (&scene_ptr, item, "mixie_context_folders") {
+        items.push_back({RNA_string_get(&item, "folder_id"), RNA_string_get(&item, "name"), "FOLDER"});
+      }
+      RNA_END;
+    }
+    /* Single context files (videos, documents, …) are chips too; `path` is the
+     * file id and `kind` picks the glyph. They reach the agent as one synthetic
+     * "Attached files" folder (context_folder/core/files.py). */
+    if (RNA_struct_find_property(&scene_ptr, "mixie_context_files")) {
+      RNA_BEGIN (&scene_ptr, item, "mixie_context_files") {
+        items.push_back({RNA_string_get(&item, "file_id"),
+                         RNA_string_get(&item, "name"),
+                         "CONTEXT_FILE",
+                         /*sketch*/ false,
+                         RNA_string_get(&item, "kind")});
       }
       RNA_END;
     }

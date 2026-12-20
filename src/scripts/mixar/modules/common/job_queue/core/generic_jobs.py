@@ -15,9 +15,10 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_
 from .job import FAILED_BACKEND_STATUSES, Job, JobState
 from .image_results import download_images_to_moodboard
-from .helpers import extract_image_name, extract_image_urls
+from .helpers import extract_image_name, extract_image_urls, extract_svg_urls
 
 logger = get_logger(__name__)
 
@@ -48,7 +49,7 @@ class AsyncGLBJob(Job):
     job_type: str = ""
     model: str = ""
     payload: dict = field(default_factory=dict)
-    fail_message: str = "Generation failed"
+    fail_message: str = n_("Generation failed")
     _on_imported_hook: Optional[Callable] = field(default=None, repr=False)
     # Extra glTF import operator kwargs (GLB only). Animate uses this to
     # keep Tripo rigged/animated imports from collapsing — see model_io.
@@ -143,7 +144,7 @@ class SyncImageJob(Job):
     job_type: str = ""
     model: str = ""
     payload: dict = field(default_factory=dict)
-    fail_message: str = "Generation failed"
+    fail_message: str = n_("Generation failed")
     name_prefix: str = "image"
     prompt_text: str = ""
     undo_message: str = ""
@@ -152,6 +153,8 @@ class SyncImageJob(Job):
     _on_imported_hook: Optional[Callable] = field(default=None, repr=False)
 
     _image_urls: List[str] = field(default_factory=list, repr=False)
+    # Vector files an ``svg`` image task returned beside its PNG preview.
+    svg_urls: List[str] = field(default_factory=list, repr=False)
     # Backend-suggested display name (model-generated for Gemini image gen).
     # Used only when no explicit base_name was provided.
     _server_image_name: str = field(default="", repr=False)
@@ -183,6 +186,7 @@ class SyncImageJob(Job):
         if status == "DONE" and isinstance(result, dict):
             self._image_urls = extract_image_urls(result)
             self._server_image_name = extract_image_name(result)
+            self.svg_urls = extract_svg_urls(result)
 
         if not self.backend_job_id and not self._image_urls:
             raise ValueError("Enqueue response missing job_id")
@@ -211,9 +215,10 @@ class SyncImageJob(Job):
             if isinstance(result, dict):
                 self._image_urls = extract_image_urls(result)
                 self._server_image_name = extract_image_name(result)
+                self.svg_urls = extract_svg_urls(result)
             return ("DONE", [])
         if status in FAILED_BACKEND_STATUSES:
-            self.error = inner.get("error", self.fail_message)
+            self.error = (inner.get("error") or self.fail_message)
             self.user_message = (
                 inner.get("user_message", "") or self.fail_message
             )
@@ -245,6 +250,7 @@ class SyncImageJob(Job):
             base_name=self.base_name or self._server_image_name,
             scene_name=self.scene_name,
             should_apply=lambda: self.state == JobState.RUNNING_DOWNLOAD,
+            session_id=str((self.agent_ref or {}).get("session_id") or ""),
         )
         return True
 
@@ -364,7 +370,11 @@ class StreamingVideoJob(AsyncGLBJob):
                     return
                 self._staged_video_keys.append(key)
             self._upload_index += 1
-            self.submit(on_success, on_error)
+            # A main-thread timer runs this after QueueManager's submitting_as
+            # block has ended: the deferred enqueue re-states the job's origin.
+            from mixar.modules.common.api.services.job_queue_service import submitting_as
+            with submitting_as(getattr(self, "origin", "")):
+                self.submit(on_success, on_error)
 
         get_job_queue_service().stage_media(
             media_kind=media_kind,

@@ -18,9 +18,13 @@ degrades to "checksum only" instead of refusing to update at all.
 
 Both checks shell out to the platform tools (``Get-AuthenticodeSignature``
 / ``codesign``); a tool that cannot be run is reported as
-:data:`UNVERIFIED`, never as a failure.
+:data:`UNVERIFIED`, never as a failure. ``UNVERIFIED`` keeps Restart &
+Update working on a dev build; an install nobody asked for (on quit, at
+launch) needs ``VERIFIED`` with a pinned signer
+(:func:`silent_install.silent_refusal`).
 """
 
+import ntpath
 import os
 import subprocess
 import sys
@@ -58,11 +62,14 @@ def _run(argv):
 # Windows — Authenticode
 # ============================================================================
 
+# A str.format template: PowerShell's own braces are doubled. (Single ones
+# made every check raise KeyError, so Windows never got past UNVERIFIED.)
 _PS_SIGNER = (
     "$ErrorActionPreference='Stop';"
     "$s=Get-AuthenticodeSignature -LiteralPath {path};"
     "Write-Output $s.Status;"
-    "if($s.SignerCertificate){Write-Output $s.SignerCertificate.Subject}"
+    "if($s.SignerCertificate){{Write-Output $s.SignerCertificate.Subject;"
+    "Write-Output $s.SignerCertificate.Thumbprint}}"
 )
 
 
@@ -71,10 +78,16 @@ def _ps_quote(path):
     return "'" + str(path).replace("'", "''") + "'"
 
 
+def _powershell():
+    from .app_paths import windows_system_dir
+
+    return ntpath.join(windows_system_dir(), "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
 def _authenticode(path):
-    """Return (status, signer_subject) for *path*, or None if unavailable."""
+    """Return (status, signer_subject, signer_thumbprint) for *path*, or None."""
     result = _run([
-        "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        _powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-Command", _PS_SIGNER.format(path=_ps_quote(path)),
     ])
     if result is None:
@@ -86,7 +99,8 @@ def _authenticode(path):
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     if not lines:
         return None
-    return lines[0], (lines[1] if len(lines) > 1 else "")
+    lines += ["", ""]
+    return lines[0], lines[1], lines[2]
 
 
 def _verify_windows(installer_path, running_binary):
@@ -94,22 +108,25 @@ def _verify_windows(installer_path, running_binary):
     staged = _authenticode(installer_path)
 
     if staged is None:
-        return UNVERIFIED, "Authenticode check unavailable"
+        return UNVERIFIED, "Authenticode check unavailable", ""
 
-    status, subject = staged
+    status, subject, thumbprint = staged
     if status != "Valid":
         if running is None or running[0] != "Valid":
             # An unsigned dev build updating to an unsigned dev installer
             # is a legitimate local workflow; only refuse when the running
             # app proves releases are supposed to be signed.
-            return UNVERIFIED, f"Installer signature status: {status}"
-        return REJECTED, f"Installer is not validly signed ({status})"
+            return UNVERIFIED, f"Installer signature status: {status}", ""
+        return REJECTED, f"Installer is not validly signed ({status})", ""
 
     if running and running[0] == "Valid" and running[1] and subject:
         if running[1] != subject:
-            return REJECTED, "Installer was signed by a different publisher"
+            return REJECTED, "Installer was signed by a different publisher", ""
 
-    return VERIFIED, subject
+    # The subject matched the running app's; the helper pins this exact
+    # certificate, so a file swapped in the shared staging directory after
+    # this check fails its re-verify even when validly signed by someone else.
+    return VERIFIED, subject, thumbprint
 
 
 # ============================================================================
@@ -133,9 +150,23 @@ def team_id(path):
 
 
 def _verify_macos(installer_path, bundle_path):
+    """``(verdict, detail, running_team)``.
+
+    ``VERIFIED`` only for a validly signed disk image whose Team ID is the
+    running app's, which must have one: ``running_team`` is then that
+    non-empty Team ID, the pin installs nobody asked for require. It is
+    read here on the download thread so starting the helper (on quit, in
+    particular) never waits for ``codesign``.
+
+    A running app without a readable Team ID (an unsigned dev build, or
+    ``codesign -dv`` failing on it) has nothing to pin an update to:
+    ``UNVERIFIED``. Restart & Update may still install it — the helper then
+    re-reads the installed app's own Team ID and requires it when there is
+    one — but nothing installs it silently.
+    """
     result = _run(["codesign", "--verify", "--strict", str(installer_path)])
     if result is None:
-        return UNVERIFIED, "codesign unavailable"
+        return UNVERIFIED, "codesign unavailable", ""
 
     code, output = result
     running_team = team_id(bundle_path) if bundle_path else None
@@ -144,14 +175,19 @@ def _verify_macos(installer_path, bundle_path):
         if not running_team:
             # Unsigned local build — the checksum is all we have and all
             # that is warranted.
-            return UNVERIFIED, "Disk image is unsigned"
-        return REJECTED, f"Disk image failed signature verification: {output[:200]}"
+            return UNVERIFIED, "Disk image is unsigned", ""
+        return REJECTED, f"Disk image failed signature verification: {output[:200]}", ""
 
     staged_team = team_id(installer_path)
-    if running_team and staged_team and running_team != staged_team:
-        return REJECTED, "Disk image was signed by a different Apple team"
+    if staged_team is None:
+        return UNVERIFIED, "Disk image Team ID unreadable", ""
+    if running_team and staged_team != running_team:
+        # Another team, or a signature with no team at all (ad hoc).
+        return REJECTED, "Disk image was not signed by this app's Apple team", ""
+    if not running_team:
+        return UNVERIFIED, "This app has no readable Team ID to pin the update to", ""
 
-    return VERIFIED, staged_team or ""
+    return VERIFIED, staged_team, running_team
 
 
 # ============================================================================
@@ -171,9 +207,13 @@ def verify_installer(installer_path, bundle_path="", running_binary=""):
             this module stays free of ``bpy``.
 
     Returns:
-        ``(VERIFIED | UNVERIFIED | REJECTED, detail)``.  Only ``REJECTED``
-        must block the install; ``UNVERIFIED`` means no verdict was
-        available and the checksum stands alone.
+        ``(VERIFIED | UNVERIFIED | REJECTED, detail, signer)``.
+        Only ``REJECTED`` must block Restart & Update; ``UNVERIFIED`` means
+        no verdict was available and the checksum stands alone (never
+        enough for a silent install). ``signer`` is the identity the
+        helper's re-check pins (``VERIFIED`` only, else ``""``): the
+        verified Authenticode certificate's thumbprint on Windows, the
+        running app's Team ID on macOS (never empty when ``VERIFIED``).
     """
     try:
         if os.name == "nt":
@@ -182,6 +222,6 @@ def verify_installer(installer_path, bundle_path="", running_binary=""):
             return _verify_macos(installer_path, bundle_path)
     except Exception as e:  # noqa: BLE001 - verification must never crash
         logger.error("Installer verification error: %s", e, exc_info=True)
-        return UNVERIFIED, "Verification error"
+        return UNVERIFIED, "Verification error", ""
 
-    return UNVERIFIED, "No signature verification on this platform"
+    return UNVERIFIED, "No signature verification on this platform", ""

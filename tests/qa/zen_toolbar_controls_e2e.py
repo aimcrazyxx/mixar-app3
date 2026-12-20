@@ -26,7 +26,19 @@ def snap(qa, name):
 def settings_query(qa):
     if qa.find(**HEADER, prop='engine')['widgets']:
         return HEADER
-    qa.click(**HEADER, text='Render Settings')
+    if qa.find(**HEADER, text='Render Settings')['widgets']:
+        qa.click(**HEADER, text='Render Settings')
+    else:
+        # Narrow tiers show the render popover as an icon; it is the header's
+        # first popover in every tier.
+        qa.eval("""
+def open_render():
+    pops = drv.find(area_type='VIEW_3D', region_type='HEADER', but_type='Popover')
+    yield from drv.click_steps(pops[0])
+    yield .3
+    return True
+result = open_render()
+""")
     return {'popup': True}
 
 
@@ -111,10 +123,10 @@ def sky_and_drawer(qa):
     scale = qa.eval('result=bpy.context.preferences.system.ui_scale')
     assert all((w['rect'][2] - w['rect'][0]) / scale >= 38 for w in buttons), buttons
     original = qa.eval(SETUP + 'result=scene.world.name if scene.world else None')
-    qa.click(**query, op='MIXAR_OT_zen_set_sky', text='ON')
+    qa.click(**query, op='MIXAR_OT_zen_set_sky')
     assert qa.eval(SETUP + 'result=scene.world == scene.mixar_zen_sky.sky_world')
     snap(qa, 'sky-on')
-    qa.click(**query, op='MIXAR_OT_zen_set_sky', text='OFF')
+    qa.click(**query, op='MIXAR_OT_zen_set_sky')
     assert qa.eval(SETUP + 'result=scene.world.name if scene.world else None') == original
     dismiss(qa, query)
     qa.click(surface='moodboard_drawer_grip')

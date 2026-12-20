@@ -204,7 +204,9 @@ def _windows_script(**overrides):
 def test_windows_helper_waits_for_the_app_to_exit():
     script = _windows_script()
 
-    assert 'tasklist /NH /FO CSV /FI "PID eq %PID%"' in script
+    # Unquoted on both sides of the pipe: SYS32 never needs quotes, and a
+    # mis-parsed pipe would read as "exited" and install over the app.
+    assert '%SYS32%\\tasklist.exe /NH /FO CSV /FI "PID eq %PID%" 2>nul | %SYS32%\\find.exe' in script
     assert "goto waitloop" in script
     # A user who cancels the quit must not be updated out from under them.
     assert ":timeout" in script
@@ -224,7 +226,7 @@ def test_windows_helper_relaunches_even_when_the_install_fails():
     script = _windows_script()
 
     install_marker = script.index(":installed")
-    relaunch = script.index('start "" "C:\\Program Files\\Mixar\\mixar-launcher.exe"')
+    relaunch = script.index('start "" "%RELAUNCH1%"')
     assert relaunch > install_marker
     assert "goto relaunched" in script
 
@@ -250,16 +252,21 @@ def test_windows_helper_signature_recheck_fails_closed():
     assert 'goto signature_ok' not in verify.replace(
         'if "%ERRORLEVEL%"=="0" goto signature_ok', "")
     # A refusal still relaunches the app and records why.
-    assert "stage=verify" in verify
-    assert "goto relaunchonly" in verify
+    assert "call :result verify signature" in verify
+    assert "goto finish" in verify
 
 
 def test_windows_helper_writes_a_result_for_the_relaunched_app():
     script = _windows_script()
 
-    assert "update-result.txt" in script
-    assert "stage=install" in script
-    assert "exit=%INSTALL_EXIT%" in script
+    assert win_installer.helper_environment(
+        installer_path=r"C:\ProgramData\Mixar\Updates\Mixar-3.4.0.msi",
+        staging_dir=r"C:\ProgramData\Mixar\Updates", version="3.4.0",
+        relaunch_candidates=[])["RESULT"].endswith("update-result.txt")
+    assert 'move /y "%RESULTTMP%" "%RESULT%"' in script
+    assert "call :result install %INSTALL_EXIT%" in script
+    assert ">>\"%RESULTTMP%\" echo stage=%~1" in script
+    assert ">>\"%RESULTTMP%\" echo exit=%~2" in script
 
 
 def test_windows_helper_refuses_paths_that_break_batch_quoting(tmp_path):
@@ -318,9 +325,11 @@ def test_macos_helper_restores_the_old_bundle_if_the_swap_fails():
 def test_macos_helper_checks_the_signing_team_before_replacing_anything():
     script = _macos_script()
 
-    verify_at = script.index("codesign --verify")
+    team_at = script.index('INSTALLED_TEAM=$(team_of "$TARGET")')
+    verify_at = script.index('"$CODESIGN" --verify --strict "$SOURCE"')
     swap_at = script.index('mv "$TARGET" "$OLD"')
-    assert verify_at < swap_at
+    assert team_at < verify_at < swap_at
+    assert "CODESIGN=/usr/bin/codesign" in script
     assert "ABCDE12345" in script
 
 
@@ -356,25 +365,10 @@ def test_consume_result_reads_and_clears(tmp_path):
     result = installer.consume_result(str(tmp_path))
 
     assert result == {"version": "3.4.0", "stage": "install", "exit": "0"}
-    assert installer.result_is_success(result) is True
+    assert installer.classify_result(result, "3.4.0")["outcome"] == "success"
     # Cleared on read: a one-off failure must not be reported forever.
     assert not result_file.exists()
     assert installer.consume_result(str(tmp_path)) is None
-
-
-def test_reboot_required_counts_as_success():
-    assert installer.result_is_success(
-        {"version": "3.4.0", "stage": "install", "exit": "3010"},
-    ) is True
-
-
-def test_cancelled_and_aborted_installs_are_failures():
-    assert installer.result_is_success(
-        {"version": "3.4.0", "stage": "install", "exit": "1602"},
-    ) is False
-    assert installer.result_is_success(
-        {"version": "3.4.0", "stage": "wait", "exit": "timeout"},
-    ) is False
 
 
 # ---------------------------------------------------------------------------

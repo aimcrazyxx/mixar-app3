@@ -21,6 +21,7 @@ from bpy.props import (
 from bpy.types import PropertyGroup
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_, rpt_
 from ...core.ui_utils import bump_layout_epoch, redraw_chat_areas
 from .chat_slot_types import (
     MixieChatTodoItem,
@@ -29,6 +30,7 @@ from .chat_slot_types import (
     MixieChatStepItem,
 )
 from ...constants import SESSION_STATE_ITEMS, CHAT_INPUT_MAXLEN, FEEDBACK_STATUS_SENDING
+from ...core import composer_limit
 
 logger = get_logger(__name__)
 
@@ -275,13 +277,17 @@ class MixieChatMessage(PropertyGroup):
     export_scope: StringProperty(default="", maxlen=16, options={'SKIP_SAVE'})
     export_extension: StringProperty(default="", maxlen=8, options={'SKIP_SAVE'})
     export_suggested_filename: StringProperty(default="", maxlen=96, options={'SKIP_SAVE'})
+    # The backend's request id for this file_save question: the picked
+    # folder is remembered under it so a retried export_scene in the same
+    # request never opens a second picker. An id, never a path.
+    export_request_id: StringProperty(default="", maxlen=128, options={'SKIP_SAVE'})
     # #1251 import picker: comma-separated extensions offered by the native
     # open dialog. Picker configuration only — never a path.
     import_formats: StringProperty(default="", maxlen=120, options={'SKIP_SAVE'})
-    # USER bubbles only: a short delivery note the renderer appends to the
-    # sender label ("You (queued)"). Set when a message is sent as an
-    # interjection into a streaming turn, cleared by the backend's `joined`
-    # ack, replaced by "could not be delivered" when the ack never comes.
+    # Never written: user bubbles carry no delivery label, neither for a
+    # held or steered send nor for a failure (a refused or undelivered
+    # message is explained by one agent message, core/send_failure.py).
+    # mixie_chat_sender_label still reads it and draws nothing when empty.
     delivery_hint: StringProperty(default="", maxlen=32, options={'SKIP_SAVE'})
 
     # Collection slots
@@ -420,6 +426,44 @@ classes = (
 )
 
 
+_draft_full_notified = False
+
+
+def _notify_when_draft_full(text: str) -> None:
+    """Say so once when the composer buffer is full.
+
+    The native text editor drops keystrokes past the RNA ``maxlen`` without
+    any feedback, which reads as the app eating input. One stable toast per
+    fill; it re-arms as soon as the draft has room again.
+    """
+    global _draft_full_notified
+    try:
+        full = composer_limit.is_full(text, CHAT_INPUT_MAXLEN)
+    except Exception:  # noqa: BLE001
+        return
+    if not full:
+        _draft_full_notified = False
+        return
+    if _draft_full_notified:
+        return
+    _draft_full_notified = True
+    try:
+        from mixar.modules.common.analytics.essential_events import capture_composer_cap_hit
+        capture_composer_cap_hit("typed", len(text.encode("utf-8")))
+    except Exception:  # noqa: BLE001 — telemetry is fail-open
+        pass
+    try:
+        from mixar.modules.common.notifications import get_notification_store
+        get_notification_store().push(
+            "warning", n_("Message box is full"),
+            body=n_("The message box is full ({kb} KB). Shorten the draft, or send it "
+                    "and continue in the next message.").format(kb=CHAT_INPUT_MAXLEN // 1024),
+            ttl_ms=6000, id="mixie_chat_input_full",
+        )
+    except Exception:  # noqa: BLE001 — the cap itself is enforced by RNA
+        logger.debug("draft-full notice skipped", exc_info=True)
+
+
 def on_chat_input_changed(self, context):
     """Auto-submit when Enter is pressed (detected by \\x1F marker).
 
@@ -440,6 +484,8 @@ def on_chat_input_changed(self, context):
         )
         return
 
+    _notify_when_draft_full(self.mixie_chat_input)
+
     # An emptied composer can't have an active @-mention token. Interactive
     # edits are handled by the C++ detection hooks; this covers programmatic
     # clears (send/new-session) so the dropdown never lingers.
@@ -449,18 +495,47 @@ def on_chat_input_changed(self, context):
     except AttributeError:
         pass  # mention props not registered (isolated tests)
 
+    if not self.mixie_chat_input.strip():
+        _end_refine_draft(self)
+
+
+def _end_refine_draft(scene):
+    """An emptied composer ends the draft Refine / Revert was working on.
+
+    Every send clears the input, so this is where a sent message's Revert
+    stash is dropped — it must never come back into the next draft — and
+    where the epoch moves, orphaning a refinement still in flight so its late
+    answer cannot refill the empty composer. The slot itself lives in
+    ``moodboard/core/prompt_refine_chat.py``; it is addressed by property
+    name here so the chat does not import the moodboard.
+    """
+    try:
+        # Nothing stashed and nothing in flight: no write, so an ordinary
+        # send does not touch RNA (each write notifies and tags the scene).
+        if not (scene.mixie_chat_prompt_refined or scene.mixie_chat_prompt_refining):
+            return
+        scene.mixie_chat_prompt_refine_epoch += 1
+        scene.mixie_chat_prompt_pre_refine = ""
+        scene.mixie_chat_prompt_refined = False
+        scene.mixie_chat_prompt_refining = False
+    except AttributeError:
+        pass  # refine props not registered (isolated tests)
+
 
 def _execute_send_message():
     """Execute send_message (called from timer to avoid calling bpy.ops in property update).
 
-    Enter is never swallowed silently: when the send predicate refuses (a turn
-    is running and no run is open to join), the draft stays in the composer
-    and the reason is reported.
+    Enter asks the Send operator's own predicate (``can_compose``): a busy
+    turn holds the message (core/held_sends.py), never refuses it. When the
+    predicate does refuse, the draft stays and the reason is reported.
     """
     try:
-        from ...core.composer_send import can_send
-        allowed, reason = can_send(bpy.context.scene)
-        if not allowed:
+        from ...core.composer_send import can_compose
+        from ..operators.auth_ops import guest_seat_pending
+        allowed, reason = can_compose(bpy.context.scene)
+        # Signed out while a refused guest session is retried: the operator
+        # says why in the chat (its poll admits the same case).
+        if not allowed and not guest_seat_pending():
             _report_send_refused(reason)
             return
         if hasattr(bpy.ops.mixie_chat, 'send_message'):
@@ -481,7 +556,7 @@ def _report_send_refused(reason: str) -> None:
         from mixar.modules.common.notifications import get_notification_store
         # One stable id: repeated Enters replace the toast, never stack it.
         get_notification_store().push(
-            "warning", "Message not sent", body=reason,
+            "warning", n_("Message not sent"), body=reason,
             ttl_ms=6000, id="mixie_chat_send_refused",
         )
     except Exception:  # noqa: BLE001 — the log line above still records it
@@ -585,34 +660,34 @@ def _has_mesh_selection(scene, context):
 
 _GENERATE_TYPE_HINTS = {
     'depth_to_image': (
-        "Enter a render prompt. Mixie will use the current scene's depth "
-        "as the guide.",
+        n_("Enter a render prompt. Mixie will use the current scene's depth "
+           "as the guide."),
         _has_prompt,
     ),
     'pbr_gen': (
-        "Please enter your prompt and select the mesh objects in the "
-        "3D viewport before hitting send.",
+        n_("Please enter your prompt and select the mesh objects in the "
+           "3D viewport before hitting send."),
         lambda scene, context: (
             _has_prompt(scene, context) and _has_mesh_selection(scene, context)
         ),
     ),
     'model_3d': (
-        "Attach a reference image or select one in the moodboard, then "
-        "hit send. A prompt is optional.",
+        n_("Attach a reference image or select one in the moodboard, then "
+           "hit send. A prompt is optional."),
         _has_input_image,
     ),
     'image_to_3d': (
-        "Attach a reference image or select one in the moodboard, then "
-        "hit send. A prompt is optional.",
+        n_("Attach a reference image or select one in the moodboard, then "
+           "hit send. A prompt is optional."),
         _has_input_image,
     ),
     'hunyuan_rapid': (
-        "Attach a reference image or enter a prompt, then hit send.",
+        n_("Attach a reference image or enter a prompt, then hit send."),
         _has_prompt_or_image,
     ),
     'scene_reconstruction': (
-        "Attach an image to reconstruct it into a 3D scene, or enter a "
-        "prompt to generate one from a description. You can also combine both.",
+        n_("Attach an image to reconstruct it into a 3D scene, or enter a "
+           "prompt to generate one from a description. You can also combine both."),
         _has_prompt_or_image,
     ),
 }
@@ -664,10 +739,10 @@ def _ask_model_choice(scene, service_key):
     msg = scene.mixie_chat_messages.add()
     msg.sender = 'AGENT'
     msg.bubble_id = MODEL_ASK_BUBBLE_PREFIX + str(uuid.uuid4())
-    msg.text = (
-        f"Which model should I use for {get_display_label(service_key)}? "
-        f"Tap one below — or just hit send to use {default_label}."
-    )
+    msg.text = rpt_(
+        "Which model should I use for {service}? "
+        "Tap one below — or just hit send to use {model}."
+    ).format(service=get_display_label(service_key), model=default_label)
     for model in models:
         slug = model.get("slug")
         if not slug:
@@ -707,7 +782,7 @@ def on_generate_type_changed(self, context):
         if show:
             msg = scene.mixie_chat_messages.add()
             msg.sender = 'AGENT'
-            msg.text = hint
+            msg.text = rpt_(hint)
             posted = True
 
     try:
@@ -733,6 +808,16 @@ def _on_chat_mode_changed(self, context):
             library_browse.schedule_show_all()
         except Exception:
             pass
+
+
+def _mirror_model_picker(self, _context):
+    """Signing in / out or becoming a guest changes what the island's model
+    card offers (Mixar's models need an account): re-mirror it."""
+    try:
+        from mixar.modules.byok.core import picker_mirror
+        picker_mirror.apply_to_wm(self)
+    except Exception:
+        pass
 
 
 def register():
@@ -763,6 +848,38 @@ def register():
         maxlen=CHAT_INPUT_MAXLEN,
         options={'TEXTEDIT_UPDATE'},  # Triggers update callback on each keystroke
         update=on_chat_input_changed,  # Detects Enter key via \x1F marker
+    )
+
+    # Refine / Revert state for the composer (the moodboard engine's ChatSlot,
+    # moodboard/core/prompt_refine_chat.py). On the Scene because the island
+    # painting the buttons is C++. SKIP_SAVE: a pre-refine draft is a
+    # this-session affordance, and an interrupted refinement must not reload
+    # as permanently in flight.
+    bpy.types.Scene.mixie_chat_prompt_pre_refine = StringProperty(
+        name="Prompt Before Refine",
+        default="",
+        maxlen=CHAT_INPUT_MAXLEN,
+        options={'SKIP_SAVE'},
+    )
+    # Separate from a non-empty stash, matching the canvas node's props.
+    bpy.types.Scene.mixie_chat_prompt_refined = BoolProperty(
+        name="Prompt Refined",
+        description="The chat draft was refined and can be reverted",
+        default=False,
+        options={'SKIP_SAVE'},
+    )
+    bpy.types.Scene.mixie_chat_prompt_refining = BoolProperty(
+        name="Refining Prompt",
+        description="A refinement of the chat draft is in flight",
+        default=False,
+        options={'SKIP_SAVE'},
+    )
+    # Bumped whenever the composer empties; a refinement started in an
+    # earlier draft reads dead and drops its answer.
+    bpy.types.Scene.mixie_chat_prompt_refine_epoch = IntProperty(
+        name="Refine Draft Epoch",
+        default=0,
+        options={'SKIP_SAVE', 'HIDDEN'},
     )
 
     bpy.types.Scene.mixie_chat_messages = CollectionProperty(
@@ -845,7 +962,8 @@ def register():
         name="Mixie Is Busy",
         description="True when the agent is processing a request (BUSY state)",
         default=False,
-        options={'SKIP_SAVE'},  # Never persist — always False on startup
+        # Saved with the scene (SKIP_SAVE is an operator-property option and
+        # does nothing here); file_handlers settles it on every file load.
     )
 
     bpy.types.Scene.mixie_chat_layout_epoch = IntProperty(
@@ -875,7 +993,8 @@ def register():
         description="Current agent session state for this scene",
         items=SESSION_STATE_ITEMS,
         default='OFFLINE',
-        options={'SKIP_SAVE'},  # Never persist — always OFFLINE on startup
+        # Saved with the scene; file_handlers.settle_loaded_scenes sets every
+        # loaded tab IDLE (connected) or OFFLINE, so no saved turn shows BUSY.
     )
 
     # A backend run spans turns: the orchestrator may answer "in progress"
@@ -888,13 +1007,13 @@ def register():
         name="Agent Run Open",
         description="True while the backend run behind this chat is still open",
         default=False,
-        options={'SKIP_SAVE'},  # Never persist — runs don't survive a file load
+        # Saved with the scene; runs don't survive a file load, so
+        # file_handlers.settle_loaded_scenes closes it (and the id) on load.
     )
     bpy.types.Scene.mixie_run_id = StringProperty(
         name="Agent Run ID",
         description="Identifier of the open backend run (empty when closed)",
         default="",
-        options={'SKIP_SAVE'},
     )
 
     # Chat mode captured when the currently running turn started —
@@ -908,7 +1027,8 @@ def register():
         name="Active Turn Mode",
         description="Chat mode the currently running turn was started in",
         default="",
-        options={'SKIP_SAVE'},  # Never persist — turns don't survive a file load
+        # Saved with the scene; cleared by the load-time settle (set_state
+        # clears it whenever the turn leaves an active state).
     )
 
     bpy.types.Scene.mixie_chat_generate_type = EnumProperty(
@@ -948,16 +1068,12 @@ def register():
         default='SONNET',
     )
 
-    # Login/Account properties
-    bpy.types.Scene.mixie_chat_user_id = StringProperty(
-        name="User ID",
-        description="User ID for Mixie Chat login",
-        default="",
-        maxlen=256,
-        options={'SKIP_SAVE'},  # Prevent leaking email in .blend files
-    )
+    from ...core.account_identity import register as register_account_identity, session_value
+    register_account_identity()
 
-    # Security: password and login state on WindowManager (session-only, never saved to .blend)
+    # Security: password and login state on WindowManager. A WindowManager IS
+    # saved to (and adopted from) a file; the sign-in flags read through
+    # `session_value`, so a file never carries them into another session.
     bpy.types.WindowManager.mixie_chat_password = StringProperty(
         name="Password",
         description="Password for Mixie Chat login",
@@ -970,6 +1086,18 @@ def register():
         name="Is Logged In",
         description="Whether user is currently logged in",
         default=False,
+        update=_mirror_model_picker,
+        **session_value("mixie_chat_is_logged_in"),
+    )
+
+    # Mirrors /auth/me's is_guest: logged in on a guest account (no sign-in
+    # yet). The top bar reads "Guest", paid features ask to sign in.
+    bpy.types.WindowManager.mixie_chat_is_guest = BoolProperty(
+        name="Is Guest",
+        description="Whether the current session is a guest account",
+        default=False,
+        update=_mirror_model_picker,
+        **session_value("mixie_chat_is_guest"),
     )
 
     bpy.types.WindowManager.mixie_chat_is_logging_in = BoolProperty(
@@ -989,6 +1117,7 @@ def register():
         name="Session Expired",
         description="Session expired — re-login required",
         default=False,
+        **session_value("mixie_chat_session_expired"),
     )
 
     bpy.types.Scene.mixie_chat_credits = IntProperty(
@@ -1054,6 +1183,8 @@ def register():
 
 
 def unregister():
+    from ...core.account_identity import unregister as unregister_account_identity
+    unregister_account_identity()
     # Remove file load handler
     from ...core.file_handlers import unregister as unregister_file_handlers
     unregister_file_handlers()
@@ -1093,6 +1224,8 @@ def unregister():
         'mixie_run_open', 'mixie_run_id',
         'mixie_chat_mode', 'mixie_addon_project_id', 'mixie_addon_project_name',
         'mixie_chat_pending_attachments', 'mixie_chat_messages', 'mixie_chat_input',
+        'mixie_chat_prompt_pre_refine', 'mixie_chat_prompt_refined',
+        'mixie_chat_prompt_refining', 'mixie_chat_prompt_refine_epoch',
     ):
         if hasattr(bpy.types.Scene, attr):
             delattr(bpy.types.Scene, attr)
@@ -1103,7 +1236,7 @@ def unregister():
         'mixie_chat_quick_prompt_mode', 'mixie_chat_quick_prompt_input',
         'mixie_chat_session_expired', 'mixie_chat_login_error',
         'mixie_chat_is_logging_in', 'mixie_chat_is_logged_in',
-        'mixie_chat_password',
+        'mixie_chat_is_guest', 'mixie_chat_password',
     ):
         if hasattr(bpy.types.WindowManager, attr):
             delattr(bpy.types.WindowManager, attr)

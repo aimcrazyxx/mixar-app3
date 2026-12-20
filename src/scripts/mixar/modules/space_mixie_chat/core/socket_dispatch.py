@@ -12,9 +12,12 @@ Handles bidirectional RPC:
 - Tool lifecycle notifications (agent.tool_start, agent.tool_end)
 """
 
+import time
+
 from mixar.config.logging_config import get_logger
 from typing import Optional
 
+from ...context_folder.constants import RPC_PREFIX as CONTEXT_FOLDER_RPC_PREFIX
 from ..constants import JSONRPCMethod
 
 try:
@@ -24,20 +27,38 @@ except ImportError:
 
 logger = get_logger(__name__)
 
+SESSION_REVOKED = -32019
+
 
 class SocketDispatch:
     def _handle_message(self, msg: dict) -> None:
         """Handle incoming JSON-RPC message."""
         # Check if it's a response (to our ping, handshake, or send_request)
         if "result" in msg or "error" in msg:
+            error = msg.get("error")
+            if isinstance(error, dict) and error.get("code") == SESSION_REVOKED and self._connected:
+                # Leave the reader after this callback. The normal reconnect path
+                # refreshes on its worker and hands a definitive rejection to sign-in.
+                self._auth.record_failure(self._socket_token)
+                self._connected = False
+                self._diag.end("session_revoked")
             msg_id = msg.get("id")
             if msg_id:
+                # The server read something we sent: the only proof the
+                # upstream works (its own pings and events prove downstream).
+                self._last_reply_time = time.time()
                 with self._pending_lock:
                     cb = self._pending_callbacks.pop(msg_id, None)
                     self._pending_deadlines.pop(msg_id, None)
                 if cb is not None:
                     try:
-                        payload = msg.get("result") if "result" in msg else msg.get("error")
+                        # An error response also carries ``"result": null``
+                        # (the server serialises every field), so test the
+                        # error first: JSON-RPC never sets both, and a
+                        # refused turn command (the guest door: rate limit,
+                        # kill switch) delivered as ``None`` here was never
+                        # settled — the chat sat BUSY until a relaunch.
+                        payload = error if isinstance(error, dict) else msg.get("result")
                         cb(payload)
                     except Exception as e:
                         logger.error(f"Error in response callback for {msg_id}: {e}")
@@ -60,6 +81,15 @@ class SocketDispatch:
         elif method == JSONRPCMethod.BLENDER_LIVENESS:
             self._handle_liveness(request_id)
 
+        elif method in ("mcp.begin_operation", "mcp.end_operation"):
+            from mixar.modules.mcp_bridge.core.rpc import handle_request
+            if getattr(self, "_role", None):
+                if request_id:
+                    self.queue_response(request_id, {"success": False,
+                        "error_type": "capability_unavailable", "error": "MCP requires a desktop instance"})
+            else:
+                handle_request(self, method, params, request_id)
+
         elif method == JSONRPCMethod.AGENT_SANDBOX_CONTROL:
             self._handle_sandbox_control(params, request_id)
 
@@ -71,6 +101,12 @@ class SocketDispatch:
 
         elif isinstance(method, str) and method.startswith(JSONRPCMethod.AGENT_EXECUTION_PREFIX):
             self._handle_execution_request(method, params, request_id)
+
+        elif isinstance(method, str) and method.startswith(CONTEXT_FOLDER_RPC_PREFIX):
+            self._handle_context_folder_request(method, params, request_id)
+
+        elif method == JSONRPCMethod.MOODBOARD_VIEW_VIDEO:
+            self._handle_moodboard_video_request(params, request_id)
 
         elif method == JSONRPCMethod.AGENT_TOOL_START:
             if self._on_tool_start:
@@ -152,6 +188,24 @@ class SocketDispatch:
         if request_id:
             self.queue_response(request_id, result)
 
+    def _handle_context_folder_request(
+        self, method: str, params: dict, request_id: Optional[str]
+    ) -> None:
+        """Answer a context-folder read on a worker thread (no bpy). Access is
+        decided by the session's grants, never by the request alone."""
+        if not request_id:
+            return
+        try:
+            from mixar.modules.context_folder.core.rpc import handle_request
+
+            handle_request(method, params, lambda result: self.queue_response(request_id, result))
+        except Exception as exc:  # noqa: BLE001 - must always answer
+            logger.error("context folder request failed: %s", exc)
+            self.queue_response(request_id, {"success": False, "error": {
+                "code": "capability_unavailable",
+                "message": "Context folders are unavailable in this client",
+            }})
+
     def _handle_addon_project_request(
         self, method: str, params: dict, request_id: Optional[str]
     ) -> None:
@@ -200,6 +254,13 @@ class SocketDispatch:
         # Optional v3 task envelope (harness v3 PR 1). Passed as a keyword
         # ONLY when present so older five-positional callbacks keep working.
         envelope = params.get("envelope")
+
+        from mixar.modules.mcp_bridge.core.lease import authorize_script
+        refusal = authorize_script(session_id, agent_ctx)
+        if refusal is not None:
+            if request_id:
+                self.queue_response(request_id, refusal)
+            return
 
         if self._on_script_execute:
             try:
@@ -272,6 +333,27 @@ class SocketDispatch:
             }
         if request_id and result is not None:
             self.queue_response(request_id, result)
+
+    def _handle_moodboard_video_request(self, params: dict, request_id: Optional[str]) -> None:
+        """Sample a Moodboard video as frames: the name resolves on the main
+        thread (bpy), the decode runs on a worker; the reply is deferred."""
+        if not request_id:
+            return
+        try:
+            from mixar.modules.moodboard.core.video_rpc import handle_request
+            from .main_thread_executor import run_on_main_thread
+
+            handle_request(
+                JSONRPCMethod.MOODBOARD_VIEW_VIDEO, params,
+                lambda result: self.queue_response(request_id, result),
+                run_on_main_thread=run_on_main_thread,
+            )
+        except Exception as exc:  # noqa: BLE001 - must always answer
+            logger.error("moodboard video request failed: %s", exc)
+            self.queue_response(request_id, {"success": False, "error": {
+                "code": "capability_unavailable",
+                "message": "Moodboard video is unavailable in this client",
+            }})
 
     def _handle_sandbox_control(self, params: dict, request_id: Optional[str]) -> None:
         """Handle a server-initiated agent.sandbox_control request (parent side).

@@ -10,7 +10,6 @@ from unittest.mock import MagicMock
 
 def _install_bpy_stubs():
     """Install minimal bpy stub hierarchy into sys.modules."""
-    bpy_mock = MagicMock(name='bpy')
     # Register top-level and all known sub-modules that Mixar code imports.
     stub_names = [
         'bpy', 'bpy.types', 'bpy.props', 'bpy.utils', 'bpy.app',
@@ -33,9 +32,14 @@ def _install_bpy_stubs():
     # @persistent must stay a transparent decorator, or every decorated
     # handler imports as a MagicMock and can never be exercised in tests.
     sys.modules['bpy.app.handlers'].persistent = lambda func: func
-    # Ensure top-level 'bpy' is the same mock (not two separate ones)
-    if 'bpy' not in sys.modules:
-        sys.modules['bpy'] = bpy_mock
+    # Keep frequently patched RNA namespaces on the mock itself. Pytest
+    # restores instance attributes from __dict__; deleting a dynamic
+    # MagicMock child during teardown otherwise hides it from later tests.
+    bpy = sys.modules['bpy']
+    bpy.context = sys.modules['bpy.context']
+    bpy.data = sys.modules['bpy.data']
+    bpy.data.objects.get = MagicMock(name="bpy.data.objects.get")
+    bpy.app.timers.is_registered = MagicMock(name="bpy.app.timers.is_registered")
 
 
 _install_bpy_stubs()
@@ -62,3 +66,33 @@ def _preload_real_optional_modules():
 
 
 _preload_real_optional_modules()
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_byok_credential_state():
+    """Leave no BYOK state behind a test.
+
+    `modules/byok/core/credential_state` is process-global. Several suites
+    apply an ``byok_active: true`` payload and never clear it, and from then
+    on every transport test ran with BYOK "active": `turn_transport._send`
+    then resolves the device key on a worker thread (a real keyring read on
+    the developer's machine) instead of dispatching synchronously, so sends
+    that a test inspects right after the call had not happened yet. Reset
+    after each test; the key-store user scope goes with it.
+    """
+    yield
+    state = sys.modules.get("mixar.modules.byok.core.credential_state")
+    if state is not None:
+        try:
+            state.clear()
+        except Exception:  # noqa: BLE001 — never fail teardown over the mirror
+            pass
+    store = sys.modules.get("mixar.modules.byok.core.key_store")
+    if store is not None:
+        try:
+            store.forget_user()
+        except Exception:  # noqa: BLE001
+            pass

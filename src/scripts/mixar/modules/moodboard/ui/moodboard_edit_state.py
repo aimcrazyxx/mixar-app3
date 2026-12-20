@@ -10,6 +10,7 @@ Defines PropertyGroups for tracking image editing tool state.
 """
 
 from bpy.types import PropertyGroup
+from mixar.modules.common.core.theme_colors import annotation_color_get, annotation_color_set
 from bpy.props import (
     FloatProperty,
     IntProperty,
@@ -76,9 +77,11 @@ class MoodboardEditToolState(PropertyGroup):
     annotation_color: FloatVectorProperty(
         name="Color",
         description="Color and opacity for new annotation strokes",
-        subtype='COLOR',
+        subtype='COLOR_GAMMA',
         size=4,
         default=ANNOTATION_COLOR_DEFAULT,
+        get=annotation_color_get,
+        set=annotation_color_set,
         min=0.0,
         max=1.0,
     )
@@ -109,6 +112,17 @@ class MoodboardEditToolState(PropertyGroup):
         options={'SKIP_SAVE'},
     )
 
+    # The queued / in-flight Magic Select click, image-relative (0-1). The
+    # C++ tool painter draws a marker there that pulses while `_pending`.
+    magic_select_point_x: FloatProperty(name="Magic Select Point X", default=0.0)
+    magic_select_point_y: FloatProperty(name="Magic Select Point Y", default=0.0)
+    magic_select_has_point: BoolProperty(
+        name="Magic Select Has Point",
+        description="A click is queued or being segmented; draw its marker",
+        default=False,
+        options={'SKIP_SAVE'},
+    )
+
     # Box Select SAM state
     box_select_pending: BoolProperty(
         name="Box Select SAM Pending",
@@ -118,7 +132,7 @@ class MoodboardEditToolState(PropertyGroup):
     )
     box_select_has_selection: BoolProperty(
         name="Box Select Has Selection",
-        description="Whether a valid box selection exists for SAM processing",
+        description="Whether a valid box selection exists for AI segmentation",
         default=False,
         options={'SKIP_SAVE'},
     )
@@ -132,7 +146,7 @@ class MoodboardEditToolState(PropertyGroup):
     )
     lasso_select_has_selection: BoolProperty(
         name="Lasso Select Has Selection",
-        description="Whether a valid lasso selection exists for SAM refinement",
+        description="Whether a valid lasso selection exists for AI refinement",
         default=False,
         options={'SKIP_SAVE'},
     )

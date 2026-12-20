@@ -6,6 +6,7 @@
 import json
 import math
 
+from mixar.modules.common.i18n import n_, tip_
 from ..constants import PARAMETER_HELP_BY_LABEL
 
 
@@ -33,45 +34,52 @@ def _display(value, choices):
         if str(choice['value']) == str(value):
             return str(choice.get('label') or choice['value'])
     if isinstance(value, bool):
-        return 'On' if value else 'Off'
+        return tip_('On') if value else tip_('Off')
     if isinstance(value, float):
         return f'{value:g}'
-    return str(value) if value != '' else 'Empty'
+    return str(value) if value != '' else tip_('Empty')
+
+
+def _sentence(text):
+    text = text.strip()
+    return text if text.endswith(('.', '!', '?')) else text + '.'
 
 
 def parameter_help(parameter, spec=None):
-    """Explain purpose and valid input without inventing model capabilities."""
+    """One hover tooltip: what the field does, then its valid input.
+
+    The dropdown already lists an enum's options, so they are not repeated.
+    Never invents a range or default the saved schema does not carry.
+    """
     spec = spec if isinstance(spec, dict) else {}
     label = parameter.label or parameter.name.replace('_', ' ').title()
     kind = parameter.parameter_type
     description = str(getattr(parameter, 'description', '') or '').strip()
     if not description:
-        description = PARAMETER_HELP_BY_LABEL.get(' '.join(label.lower().split()), '')
+        description = tip_(PARAMETER_HELP_BY_LABEL.get(' '.join(label.lower().split()), ''))
     if not description:
-        description = {
-            'ENUM': 'Choose one of the options supported by this model.',
-            'BOOLEAN': 'Turn this model setting on or off.',
-            'INTEGER': 'Enter a whole number for this model setting.',
-            'FLOAT': 'Enter a number for this model setting; decimal values are allowed.',
-            'STRING': 'Enter text for this model setting.',
-        }.get(kind, 'Configure this setting for the selected model.')
-    parts = [label, description]
+        description = tip_({
+            'ENUM': n_('Choose one of the options supported by this model.'),
+            'BOOLEAN': n_('Turn this model setting on or off.'),
+            'INTEGER': n_('Enter a whole number for this model setting.'),
+            'FLOAT': n_('Enter a number for this model setting; decimal values are allowed.'),
+            'STRING': n_('Enter text for this model setting.'),
+        }.get(kind, n_('Configure this setting for the selected model.')))
+    parts = [description]
     choices = _choices(parameter)
-    if kind == 'ENUM' and choices:
-        parts.append('Options: ' + ', '.join(_display(c['value'], choices) for c in choices))
     if kind in {'INTEGER', 'FLOAT'}:
         low, high = parameter.minimum, parameter.maximum
         if low <= high:
             has_low = math.isfinite(low) and low > -1e17
             has_high = math.isfinite(high) and high < 1e17
             if has_low and has_high:
-                parts.append(f'Range: {low:g} to {high:g}')
+                parts.append(tip_('Range: {low:g} to {high:g}').format(low=low, high=high))
             elif has_low:
-                parts.append(f'Minimum: {low:g}')
+                parts.append(tip_('Minimum: {low:g}').format(low=low))
             elif has_high:
-                parts.append(f'Maximum: {high:g}')
+                parts.append(tip_('Maximum: {high:g}').format(high=high))
     if 'default' in spec and spec['default'] is not None:
-        parts.append('Default: ' + _display(spec['default'], choices))
+        parts.append(tip_('Default: {value}').format(value=_display(spec['default'], choices)))
     if getattr(parameter, 'required', False):
-        parts.append('Required for generation.')
-    return '\n\n'.join(parts)
+        parts.append(tip_('Required for generation'))
+    return ' '.join(_sentence(part) for part in parts)

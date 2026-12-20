@@ -3,9 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """No-credit Video-only references: native pickers, tabs, removal and Send.
 
-Run on an isolated offline Dev QA app with a cached generation catalog.
-Requires ffmpeg for a disposable movie fixture. QA_CATALOG_FIXTURE can point
-to a previously cached catalog JSON for offline Splat/Video controls. QA_HARNESS, MIXAR_QA_PORT and
+Run on an isolated Dev QA app with a synthetic local generation catalog.
+Requires ffmpeg for a disposable movie fixture. QA_HARNESS, MIXAR_QA_PORT and
 QA_SCENARIO_OUT select the harness, app and local-only evidence directory.
 Only the chat transport is probed; no generation or backend request is sent.
 """
@@ -19,7 +18,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(os.environ['QA_HARNESS']) / 'scenarios'))
 from lib import run_scenario
-from generation_reference_column_e2e import TABS, capture
+from generation_reference_column_e2e import TABS, capture, open_picker
 from reference_drop_ux_e2e import SCENE, batch_drop, pause
 
 VIDEO_UPLOAD = 'MIXAR_OT_pane_video_upload_reference'
@@ -40,15 +39,19 @@ def tab(qa, key):
 
 
 def picker(qa, out, op, path, *, video=False, confirm=True):
-    qa.click(area_type='AGENT_BUBBLE', op=op)
+    open_picker(qa, op)
     qa.wait("bool(drv.find(area_type='FILE_BROWSER',prop='directory'))", timeout=8)
     selected = qa.eval("h=drv.find(area_type='FILE_BROWSER',prop='directory')[0]\n"
                        "p=h['_area'].spaces.active.params\n"
                        f"p.directory={str(path.parent).encode()!r}\np.filename={path.name!r}\n"
                        "result={'glob':p.filter_glob,'movies':p.use_filter_movie}")
     glob = selected['glob'].lower()
-    assert ('*.mp4' in glob) == video, selected
-    assert '*.png' in glob, selected
+    if op == OTHER_UPLOADS['AGENT']:
+        # The Agent picker lists every file: non-images become context-file chips.
+        assert glob == '', selected
+    else:
+        assert ('*.mp4' in glob) == video, selected
+        assert '*.png' in glob, selected
     # Commit the native field to finish File Browser directory navigation;
     # assigning RNA alone leaves its asynchronous file list at Loading.
     qa.click(area_type='FILE_BROWSER', prop='directory')
@@ -89,10 +92,18 @@ def non_video_mode(qa, out, mode, movie):
     pause(qa)
     assert movie.name not in references(qa), (mode, references(qa))
     assert qa.eval(f'result=not {SCENE}.mixie_chat_pending_attachments')
+    if mode == 'AGENT':
+        # The Agent picker turns a movie into a context-file chip (never a pill);
+        # detach it so the later steps start clean.
+        qa.wait(f'{movie.name!r} in [w["text"] for w in drv.find(surface="reference_file")]', timeout=8)
+        qa.click(area_type='AGENT_BUBBLE', op='MIXIE_CHAT_OT_remove_context_file')
+        qa.wait(f'not {SCENE}.mixie_context_files', timeout=5)
 
 
 def restored_draft(qa, out, movie):
     tab(qa, 'AGENT')
+    readiness = qa.eval(f'from mixar.modules.space_mixie_chat.core.composer_send import can_send; result=can_send({SCENE})')
+    assert readiness[0], ('probe connection must allow a clean draft before video guards', readiness)
     qa.cmd('set_text', widget={'area_type':'AGENT_BUBBLE','prop':'mixie_chat_input'},
            text='Keep this draft while I remove the video', enter=False)
     for source, path in [('BLEND_DATA', movie.name), ('FILE', str(movie))]:
@@ -103,7 +114,7 @@ def restored_draft(qa, out, movie):
         qa.wait("bool(drv.find(surface='reference_preview'))", timeout=6)
         result = qa.eval("from mixar.modules.space_mixie_chat.core.composer_send import can_send\n"
                          f"result=can_send({SCENE})")
-        assert result[0] is False and 'Video mode' in result[1], result
+        assert result[0] is False and 'context' in result[1], result  # legacy pill guard
         # Clicking the native disabled action cannot create a user message.
         qa.click(area_type='AGENT_BUBBLE', op='MIXIE_CHAT_OT_send_message')
         assert qa.eval('import chat_send_probe as probe; result=len(probe.calls)') == 0
@@ -111,20 +122,31 @@ def restored_draft(qa, out, movie):
         capture(qa, out, 'blocked-'+source.lower())
         qa.click(area_type='AGENT_BUBBLE', op='MIXIE_CHAT_OT_remove_attachment')
         qa.wait(f'not {SCENE}.mixie_chat_pending_attachments', timeout=5)
-    assert qa.eval(f'from mixar.modules.space_mixie_chat.core.composer_send import can_send; result=can_send({SCENE})[0]') is True
+    readiness = qa.eval(f'from mixar.modules.space_mixie_chat.core.composer_send import can_send; result=can_send({SCENE})')
+    assert readiness[0], ('draft remained blocked after removing video', readiness)
 
 
-def from_blend_rejection(qa, movie):
+def from_blend_context_file(qa, movie):
+    # A movie datablock is listed and routes to a context-file chip, not a pill.
     result = qa.eval("from mixar.modules.space_mixie_chat.core.image_utils import get_blend_images\n"
-                     f"assert {movie.name!r} not in [i['name'] for i in get_blend_images()]\n"
+                     f"assert {movie.name!r} in [i['name'] for i in get_blend_images()]\n"
                      "h=drv.find(area_type='AGENT_BUBBLE',text='Agent chat')[0]\n"
                      "with bpy.context.temp_override(window=h['_win']):\n"
                      f"    status=bpy.ops.mixie_chat.add_image_from_blend(dropped_image_name={movie.name!r})\n"
                      "result=list(status)")
-    assert result == ['CANCELLED'], result
+    assert result == ['FINISHED'], result
     assert qa.eval(f'result=not {SCENE}.mixie_chat_pending_attachments')
+    qa.wait(f'{movie.name!r} in [i.name for i in {SCENE}.mixie_context_files]', timeout=5)
+    qa.click(area_type='AGENT_BUBBLE', op='MIXIE_CHAT_OT_remove_context_file')
+    qa.wait(f'not {SCENE}.mixie_context_files', timeout=5)
 
 
+from catalog_fixture import with_catalog_fixture
+from offline_transport_fixture import with_offline_transport
+
+
+@with_offline_transport
+@with_catalog_fixture
 def run(qa):
     out = Path(os.environ.get('QA_SCENARIO_OUT', '/tmp/video-reference-modes')).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -139,18 +161,21 @@ def run(qa):
     qa.wait("bpy.types.Operator.bl_rna_get_subclass_py('MIXAR_OT_pane_video_upload_reference') is not None",
             timeout=30)
     qa.eval("import os, sys\nassert os.environ.get('MIXAR_QA')=='1'\n"
-            "from mixar.config import get_config\n"
-            "assert get_config()['backend_url'].startswith('http://127.0.0.1:')\n"
             f"assert not {SCENE}.mixie_moodboard_images, 'Use a fresh isolated QA scene'\n"
             f"sys.path.insert(0,{str(Path(__file__).resolve().parent)!r})\n"
-            "import chat_send_probe as probe\nprobe.install()\nresult=True")
+            # Process-only: park the real reconnect worker before synthetic readiness.
+            # Otherwise the offline fence disconnects it and late callbacks set OFFLINE.
+            "from mixar.modules.space_mixie_chat.core.connection_manager import get_connection_manager\n"
+            "get_connection_manager().disconnect(update_session_state=False)\n"
+            "import chat_send_probe as probe\nprobe.install()\n"
+            "assert probe.originals, 'No isolated send transport installed'\nresult=True")
     try:
-        catalog_path = os.environ.get('QA_CATALOG_FIXTURE')
-        qa.eval("from mixar.bootstrap import generation_catalog_cache as c\n"
-                "from mixar.bootstrap.generation_catalog import storage, consumers\n"
-                + (f"import json\nstorage.save(None,json.load(open({catalog_path!r}))['data'])\n"
-                   "assert c._load_from_disk()\n" if catalog_path else "assert c.is_loaded()\n")
-                + "consumers.notify_catalog_swapped()\nresult=True")
+        qa.step('splat_catalog_native_schema', qa.eval,
+                "from mixar.modules.common.generation_params.core.engine import get_param_group\n"
+                "group=get_param_group('world_labs','qa-world_labs')\n"
+                "assert group is not None, 'missing Splat parameter group'\n"
+                "assert all(group.bl_rna.properties[p].type=='ENUM' for p in ('p_mode','p_lod'))\n"
+                "result={'mode':group.p_mode,'lod':group.p_lod}")
         tab(qa, 'VIDEO')
         qa.step('video-native-picker-and-import', picker, qa, out, VIDEO_UPLOAD, movie, video=True)
         qa.wait(f'{movie.name!r} in [w["text"] for w in drv.find(surface="reference_preview")]', timeout=8)
@@ -175,13 +200,19 @@ def run(qa):
         qa.wait("not drv.find(surface='reference_preview')", timeout=5)
         tab(qa, 'AGENT')
         qa.wait(f'not {SCENE}.mixie_chat_pending_attachments', timeout=5)
-        qa.step('agent-native-video-drop-refused', batch_drop, qa, [movie], chat=True)
+        qa.step('agent-native-video-drop-attaches-context-file', batch_drop, qa, [movie], chat=True)
         assert qa.eval(f'result=not {SCENE}.mixie_chat_pending_attachments')
-        qa.step('agent-from-blend-refused', from_blend_rejection, qa, movie)
+        qa.wait(f'{movie.name!r} in [i.name for i in {SCENE}.mixie_context_files]', timeout=8)
+        qa.click(area_type='AGENT_BUBBLE', op='MIXIE_CHAT_OT_remove_context_file')
+        qa.wait(f'not {SCENE}.mixie_context_files', timeout=5)
+        qa.step('agent-from-blend-attaches-context-file', from_blend_context_file, qa, movie)
         qa.step('restored-video-drafts-cannot-send', restored_draft, qa, out, movie)
-        assert qa.eval('import chat_send_probe as probe; result=len(probe.calls)') == 0
+        recorded_submissions = qa.eval('import chat_send_probe as probe; result=len(probe.calls)')
+        assert recorded_submissions == 0
         verdict = {'video_picker':True,'video_preview':True,'non_video_modes':list(OTHER_UPLOADS),
-                   'movie_removal':True,'agent_send_guard':True,'backend_calls':0}
+                   'movie_removal':True,'agent_send_guard':True,
+                   'recorded_chat_submissions':recorded_submissions,
+                   'provider_execution':'not exercised; queue and external writes blocked'}
         (out/'verdict.json').write_text(json.dumps(verdict, indent=2)+'\n')
         return verdict
     finally:

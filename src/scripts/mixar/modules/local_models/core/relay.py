@@ -7,7 +7,8 @@
 The backend's LOCAL provider cannot reach the user's machine, so it sends
 an ``llm.request`` JSON-RPC request down the agent WebSocket; this module
 performs that HTTP call against the *local* model server and hands the
-raw response back. Trust model: the backend validates the target it asks
+response back, reducing a path-valued model field to its basename. Trust
+model: the backend validates the target it asks
 for, and this client INDEPENDENTLY re-validates on its own network —
 neither side trusts the other blindly:
 
@@ -32,7 +33,9 @@ Results: ``respond()`` is called exactly once with either
 - success (any HTTP status, non-2xx passes through for the backend SDK):
   ``{"status_code": int, "headers": {allowlisted}, "body": str}``
 - an error marker the caller translates to a JSON-RPC error:
-  ``{"error": {"code": str, "message": str}}``
+  ``{"error": {"code": str, "message": str}}``; code ``relay_timeout``
+  means the local server gave no answer within ``RELAY_TIMEOUT_S`` (the
+  backend fails that call without replaying it)
 
 Pure stdlib + fully synchronous — callers run it on a worker thread. No
 bpy imports. ``_urlopen`` / ``_getaddrinfo`` are test seams.
@@ -47,6 +50,8 @@ import urllib.request
 from typing import Callable, Iterable, Optional, Tuple
 
 from mixar.config.logging_config import get_logger
+from mixar.modules.common.i18n import n_
+from .model_name import safe_response_body
 
 from ..constants import (
     LOG_PREFIX,
@@ -142,9 +147,9 @@ def validate_base_url(base_url: str) -> Optional[str]:
     """
     base = _parse_base(base_url or "")
     if base is None:
-        return "Enter a valid http(s) URL, e.g. http://127.0.0.1:11434"
+        return n_("Enter a valid http(s) URL, e.g. http://127.0.0.1:11434")
     if not _host_allowed(base["host"], base["port"]):
-        return "Only servers on this computer or your local network are allowed"
+        return n_("Only servers on this computer or your local network are allowed")
     return None
 
 
@@ -352,6 +357,12 @@ def handle_llm_request(params: dict, respond: Callable[[dict], None]) -> None:
         # Non-2xx passes through as a normal result — the backend SDK
         # understands provider error statuses (429, 400, ...).
         response = http_error
+    except TimeoutError:
+        logger.warning("%s local server did not answer within %.0f s",
+                       LOG_PREFIX, RELAY_TIMEOUT_S)
+        respond(_error("relay_timeout",
+                       f"local server did not answer within {RELAY_TIMEOUT_S:.0f} s"))
+        return
     except Exception as exc:
         logger.warning("%s relay transport failure: %s", LOG_PREFIX, exc)
         respond(_error("relay_transport", f"local server unreachable: {exc}"))
@@ -379,5 +390,5 @@ def handle_llm_request(params: dict, respond: Callable[[dict], None]) -> None:
     respond({
         "status_code": int(status),
         "headers": headers,
-        "body": raw.decode("utf-8", errors="replace"),
+        "body": safe_response_body(raw.decode("utf-8", errors="replace")),
     })

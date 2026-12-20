@@ -140,6 +140,17 @@ def get_runtime_version() -> Optional[str]:
     return version
 
 
+def get_runtime_blender_version() -> Optional[str]:
+    """Upstream Blender version of the running binary (``bpy.app.version``),
+    for the agent handshake; ``None`` outside Blender."""
+    try:
+        import bpy
+
+        return ".".join(str(c) for c in bpy.app.version) or None
+    except Exception:
+        return None
+
+
 # ============================================================================
 # Parse API response
 # ============================================================================
@@ -163,7 +174,7 @@ def parse_update_response(raw: dict) -> Optional[UpdateInfo]:
         return None
 
     latest_version = data.get("latest_version", "") or ""
-    if not _SEMVER_RE.match(latest_version):
+    if not isinstance(latest_version, str) or not _SEMVER_RE.match(latest_version):
         logger.error("Rejecting update: malformed latest_version %r", latest_version)
         return None
 
